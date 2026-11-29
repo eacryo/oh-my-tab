@@ -92,6 +92,9 @@ enum WindowRefreshRequest {
 
 struct WindowRefreshResult {
     generation: u64,
+    /// When this request started, before the MRU map was cloned. A state entry newer than this was
+    /// bumped after the pass looked, so a prune must not drop it (see `merge_refreshed_mru`).
+    started_at: Instant,
     space_transition_generation: u64,
     /// The scope-observation pass this result's windows were collected in. The guard publishes on
     /// acceptance and discards on every other path, so a superseded or prewarm collection can never
@@ -138,6 +141,42 @@ static POLICY_FULL_RETRIES: AtomicU32 = AtomicU32::new(0);
 const POLICY_FULL_RETRY_LIMIT: u32 = 3;
 static WINDOW_REFRESH_RESULT: LazyLock<Mutex<Option<WindowRefreshResult>>> =
     LazyLock::new(|| Mutex::new(None));
+
+/// Merge one refresh's MRU result into the live map so a prune actually lands.
+///
+/// The worker prunes entries whose window no longer exists, but the main thread must neither
+/// replace `state.mru` with the result (a bump after the request started would be lost) nor start
+/// from `state.mru` and only insert (which is what kept every pruned entry alive forever). A state
+/// entry survives when the result still has the key (live, or refreshed by this pass) or when it was
+/// bumped after this pass started looking; otherwise the pass's prune decided the window is gone.
+fn merge_refreshed_mru(
+    state: &MruMap,
+    refreshed: MruMap,
+    started_at: Instant,
+    prune: bool,
+) -> MruMap {
+    if !prune {
+        // A directed pass looked at one app's windows only, so a key missing from its map is not
+        // evidence that the window is gone. Merge newer timestamps and leave everything else alone.
+        let mut merged = state.clone();
+        for (key, timestamp) in refreshed {
+            if merged.get(&key).is_none_or(|current| *current < timestamp) {
+                merged.insert(key, timestamp);
+            }
+        }
+        return merged;
+    }
+    let mut merged = refreshed;
+    for (key, timestamp) in state {
+        if !merged.contains_key(key) && *timestamp <= started_at {
+            continue;
+        }
+        if merged.get(key).is_none_or(|current| *current < *timestamp) {
+            merged.insert(*key, *timestamp);
+        }
+    }
+    merged
+}
 static LIFECYCLE_BACKSTOP_STARTED: OnceLock<()> = OnceLock::new();
 static DEFERRED_REFRESH_HANDOFF_TOKEN: AtomicU64 = AtomicU64::new(0);
 static DEFERRED_REFRESH_HANDOFF_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
@@ -551,6 +590,9 @@ fn start_window_refresh(
     in_flight: InFlightGuard,
     space_transition_generation: u64,
 ) {
+    // Captured before the clone: an MRU bump after this instant is newer than anything this pass
+    // can see, so the apply must keep it even when the pass pruned the key.
+    let started_at = Instant::now();
     // Return without state: the guard resets the flag on Drop instead of leaving it stuck.
     let Some((generation, mru)) = with_tab_state(|state_opt| {
         let state = state_opt.as_ref()?;
@@ -658,6 +700,7 @@ fn start_window_refresh(
             let candidates_complete = pass.candidates_complete;
             *WINDOW_REFRESH_RESULT.lock().unwrap() = Some(WindowRefreshResult {
                 generation,
+                started_at,
                 space_transition_generation,
                 scope_pass,
                 ax_pid_evidence,
@@ -870,17 +913,11 @@ fn apply_window_refresh_inner(in_flight: InFlightGuard) {
             // the candidates do not (a focus change must not make one app's windows the whole list,
             // which the 0.12s deadline or a fast release could then show or commit).
             let mru_update = result.mru;
+            let started_at = result.started_at;
+            let prune = result.replace_pid.is_none() && result.candidates_complete;
             with_tab_state(|state_opt| {
                 if let Some(state) = state_opt.as_mut() {
-                    for (key, timestamp) in mru_update {
-                        if state
-                            .mru
-                            .get(&key)
-                            .is_none_or(|current| *current < timestamp)
-                        {
-                            state.mru.insert(key, timestamp);
-                        }
-                    }
+                    state.mru = merge_refreshed_mru(&state.mru, mru_update, started_at, prune);
                 }
             });
             if let Some(pass) = scope_pass {
@@ -930,12 +967,8 @@ fn apply_window_refresh_inner(in_flight: InFlightGuard) {
                     .windows
                     .get(state.selected)
                     .map(|window| (window.pid, window.window_id));
-                let mut mru = state.mru.clone();
-                for (key, timestamp) in result.mru {
-                    if mru.get(&key).is_none_or(|current| *current < timestamp) {
-                        mru.insert(key, timestamp);
-                    }
-                }
+                let prune = result.replace_pid.is_none() && result.candidates_complete;
+                let mru = merge_refreshed_mru(&state.mru, result.mru, result.started_at, prune);
                 let replace_pid = result.replace_pid;
                 let active_key = result.active_key;
                 // A directed refresh replaces only the target PID; cards and ordering memory for every
@@ -1342,16 +1375,80 @@ pub(crate) fn best_effort_bump_focus_key(state: &mut AppState, pid: i32, cgwid: 
 #[cfg(test)]
 mod tests {
     use super::{
-        merge_refreshed_windows, policy_apply_decision, preserve_existing_window_order,
-        promoted_request_under_invalidation, run_apply_with_in_flight_guard,
-        selection_index_after_refresh, PolicyApply, WindowRefreshReason, WindowRefreshRequest,
-        WindowRefreshResult,
+        merge_refreshed_mru, merge_refreshed_windows, policy_apply_decision,
+        preserve_existing_window_order, promoted_request_under_invalidation,
+        run_apply_with_in_flight_guard, selection_index_after_refresh, PolicyApply,
+        WindowRefreshReason, WindowRefreshRequest, WindowRefreshResult,
     };
     use crate::window_collector::WindowInfo;
     use std::collections::HashMap;
     use std::sync::{LazyLock, Mutex};
+    use std::time::{Duration, Instant};
 
     static IN_FLIGHT_TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+    #[test]
+    fn the_pass_prune_reaches_the_live_mru_without_losing_a_later_bump() {
+        let now = Instant::now();
+        let started = now.checked_sub(Duration::from_millis(100)).unwrap();
+        let old = started.checked_sub(Duration::from_secs(10)).unwrap();
+        let mut state = HashMap::new();
+        state.insert((1, 10), old); // dead: the pass pruned it
+        state.insert((2, 20), old); // live
+        state.insert((3, 30), now); // bumped after the pass started looking
+        let mut refreshed = HashMap::new();
+        refreshed.insert((2, 20), old);
+        refreshed.insert((4, 40), old); // discovered by this pass
+
+        let merged = merge_refreshed_mru(&state, refreshed, started, true);
+        assert!(
+            !merged.contains_key(&(1, 10)),
+            "the pruned entry must not survive in the live map"
+        );
+        assert_eq!(
+            merged.get(&(2, 20)),
+            Some(&old),
+            "a live entry is carried by the result"
+        );
+        assert_eq!(
+            merged.get(&(3, 30)),
+            Some(&now),
+            "a bump after the request started must survive the prune"
+        );
+        assert_eq!(
+            merged.get(&(4, 40)),
+            Some(&old),
+            "a window first seen by this pass is kept"
+        );
+    }
+
+    #[test]
+    fn a_directed_pass_never_deletes_mru_entries() {
+        let now = Instant::now();
+        let started = now.checked_sub(Duration::from_millis(100)).unwrap();
+        let old = started.checked_sub(Duration::from_secs(10)).unwrap();
+        let mut state = HashMap::new();
+        state.insert((1, 10), old);
+        // A directed pass for the same pid while its window was momentarily transparent: the key
+        // is absent from its map, but that is not proof the window is gone.
+        let refreshed = HashMap::new();
+        let merged = merge_refreshed_mru(&state, refreshed, started, false);
+        assert_eq!(merged.get(&(1, 10)), Some(&old));
+    }
+
+    #[test]
+    fn a_newer_state_timestamp_wins_over_the_pass_value() {
+        let now = Instant::now();
+        let started = now.checked_sub(Duration::from_millis(100)).unwrap();
+        let pass_value = started.checked_sub(Duration::from_secs(1)).unwrap();
+        let mut state = HashMap::new();
+        state.insert((1, 10), now);
+        let mut refreshed = HashMap::new();
+        refreshed.insert((1, 10), pass_value);
+
+        let merged = merge_refreshed_mru(&state, refreshed, started, true);
+        assert_eq!(merged.get(&(1, 10)), Some(&now));
+    }
 
     /// A policy invalidation must NOT take the result that a main-thread callback may already have
     /// been posted for. Taking it left that callback with nothing to consume: it handed the in-flight
@@ -1369,6 +1466,7 @@ mod tests {
         let generation_before = WINDOW_REFRESH_GENERATION.load(Ordering::Acquire);
         *WINDOW_REFRESH_RESULT.lock().unwrap() = Some(WindowRefreshResult {
             generation: generation_before,
+            started_at: Instant::now(),
             space_transition_generation: 0,
             scope_pass: None,
             ax_pid_evidence: None,
@@ -1527,6 +1625,7 @@ mod tests {
         WINDOW_REFRESH_IN_FLIGHT.store(true, Ordering::Release);
         *WINDOW_REFRESH_RESULT.lock().unwrap() = Some(WindowRefreshResult {
             generation,
+            started_at: Instant::now(),
             space_transition_generation: 0,
             // No observations: these tests exercise the deferred-handoff bookkeeping.
             scope_pass: None,
@@ -1548,6 +1647,7 @@ mod tests {
         WINDOW_REFRESH_IN_FLIGHT.store(true, Ordering::Release);
         *WINDOW_REFRESH_RESULT.lock().unwrap() = Some(WindowRefreshResult {
             generation,
+            started_at: Instant::now(),
             space_transition_generation: 0,
             // No observations: these tests exercise the deferred-handoff bookkeeping.
             scope_pass: None,

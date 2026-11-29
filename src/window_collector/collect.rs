@@ -24,6 +24,7 @@ fn ax_partial_after_chunk_exception(chunk: &[i32]) -> AxPartial {
         ax_empty_pids: HashSet::new(),
         ax_recovered_wid_to_info: HashMap::new(),
         ax_failed_pids: chunk.to_vec(),
+        ax_confirmed_pids: HashSet::new(),
         ax_wid_to_info: HashMap::new(),
         titleless_pids: HashSet::new(),
         ax_work_ms: 0,
@@ -44,6 +45,9 @@ struct AxPartial {
     /// applied before publication.
     ax_recovered_wid_to_info: HashMap<i32, HashMap<u32, AxWindowInfo>>,
     ax_failed_pids: Vec<i32>,
+    /// Pids whose authoritative AX window list was read this pass and whose discovery was complete.
+    /// Only these can support "a window that is absent is gone" in the MRU prune.
+    ax_confirmed_pids: HashSet<i32>,
     ax_wid_to_info: HashMap<i32, HashMap<u32, AxWindowInfo>>,
     titleless_pids: HashSet<i32>,
     /// Sum of AX query work time for this chunk (diagnostics; wall clock is measured by the caller).
@@ -82,6 +86,7 @@ unsafe fn ax_collect_chunk(
         ax_empty_pids: HashSet::new(),
         ax_recovered_wid_to_info: HashMap::new(),
         ax_failed_pids: Vec::new(),
+        ax_confirmed_pids: HashSet::new(),
         ax_wid_to_info: HashMap::new(),
         titleless_pids: HashSet::new(),
         ax_work_ms: 0,
@@ -111,10 +116,10 @@ unsafe fn ax_collect_chunk(
         // app's published list to decide whether that list is COMPLETE: an answer naming fewer
         // windows, or a different set, still has gaps that only AXChildren can fill.
         let cg_layer0 = cg_layer0_ids.get(&pid).cloned().unwrap_or_default();
-        let ax_wins = match objc2::exception::catch(std::panic::AssertUnwindSafe(|| {
-            get_ax_windows_for_pid_with_identity(pid, process_start_time_us, &cg_layer0)
+        let ax_query = match objc2::exception::catch(std::panic::AssertUnwindSafe(|| {
+            query_ax_windows_for_pid(pid, process_start_time_us, &cg_layer0)
         })) {
-            Ok(windows) => windows,
+            Ok(query) => query,
             Err(exception) => {
                 log_info!(
                     "[collect] ax exception: pid={} app=\"{}\" {:?}",
@@ -125,6 +130,13 @@ unsafe fn ax_collect_chunk(
                 None
             }
         };
+        if ax_query
+            .as_ref()
+            .is_some_and(|query| query.primary_windows_available && !query.discovery_incomplete)
+        {
+            partial.ax_confirmed_pids.insert(pid);
+        }
+        let ax_wins = ax_query.map(|query| query.windows);
         let pid_ms = t_pid.elapsed().as_millis();
         partial.ax_work_ms += pid_ms;
         // Log only slow AX queries; successful queries stay silent to avoid flooding every summon.
@@ -1969,6 +1981,7 @@ pub(crate) fn collect_windows_with_frontmost_bump(
     // Aggregate AX query failures once per collection so CG fallback remains diagnosable
     // without restoring noisy per-app success logs.
     let mut ax_failed_pids: Vec<i32> = Vec::new();
+    let mut ax_confirmed_pids: HashSet<i32> = HashSet::new();
     // Apps whose AX windows are ALL untitled (e.g. Microsoft To Do, which has a
     // custom title bar and an empty AXTitle). Their titleless windows are real
     // main windows and must not be dropped as popups.
@@ -2026,6 +2039,7 @@ pub(crate) fn collect_windows_with_frontmost_bump(
             ax_empty_pids.extend(p.ax_empty_pids);
             ax_recovered_wid_to_info.extend(p.ax_recovered_wid_to_info);
             ax_failed_pids.extend(p.ax_failed_pids);
+            ax_confirmed_pids.extend(p.ax_confirmed_pids);
             ax_wid_to_info.extend(p.ax_wid_to_info);
             titleless_pids.extend(p.titleless_pids);
         }
@@ -2751,7 +2765,7 @@ pub(crate) fn collect_windows_with_frontmost_bump(
         &ax_recovered_wid_to_info,
     );
 
-    let pruned = prune_mru(mru, &live_set);
+    let pruned = prune_mru(mru, &live_set, &ax_confirmed_pids);
     // Pruning is observable (debug tier): logged only when entries were dropped, so a
     // normal summon stays silent.
     if pruned > 0 {

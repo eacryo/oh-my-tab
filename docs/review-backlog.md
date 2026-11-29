@@ -779,3 +779,7 @@ Gate: `scripts/gate.sh --offline` -> 75 (INCOMPLETE), six headless tiers PASSED.
 - **窗口采集提速：首召唤定时器取消缺少连续召唤的 M2 断言**（switcher-collect-speed 轮，R6 LOW，2026-11-29，**延后**：测试仪器）。`schedule_first_summon_timeout` 现在先用 `cancelPreviousPerformRequestsWithTarget:` 撤销旧的 `handleFirstSummonTimeout:` 再排程，R6 的静态复审认可这在主线程调度下足够，无需召唤代次。但现有基础 E2E 只注入一次热键，无法捕获将来移除取消调用导致的回归。
   **为什么延后：** 需要 M2 场景覆盖“首次刷新先完成、旧期限前再次召唤”，并断言旧期限不会显示面板或提交目标；现有 `scripts/e2e/switch-basic.sh` 只驱动一次召唤。
   **重新审视的触发条件：** 下一次改动首召唤定时器或 `scripts/e2e/switch-basic.sh` 时，补“旧期限不得消费下一轮”的断言。
+
+- **MRU 剪枝落地：应用关闭最后一扇窗口后，旧键保留到进程退出**（mru-prune-landing 轮，R3 MEDIUM，2026-11-29，**延后**）。新的裁剪只删除“本轮完整读到权威 AX 窗口列表”的进程的死键。一个应用关掉最后一扇窗口但仍运行时，它没有任何 CG 行，不会进入 AX 查询名单，因而永远不是 confirmed；它的 MRU 键会留到进程退出。窗口销毁事件目前只清缩略图、AX 缓存和窗口识别记录（`window_refresh` 的销毁处理），不清 MRU。若该应用之后新开的窗口复用了同一个 CGWindowID，初始化会沿用旧时间戳。改动前所有死键都会永久保留，所以这是剩余缺口而非新回归。
+  **为什么延后：** 正确修法需要两件事：一是用“已确认归属”的销毁事件删除 MRU 键；二是给 MRU 加 tombstone/epoch，防止销毁之前启动、销毁之后才 apply 的那一轮把旧键写回（缩略图 scope pass 已有类似的 epoch 模型可复用）。这属于窗口销毁状态机的独立改动，不应塞进本次“让裁剪落地”的修复。
+  **重新审视的触发条件：** 下一次改动 `window_refresh` 的窗口销毁处理或 MRU 合并路径时；或收到“关掉某应用最后一扇窗口后重新开窗，顺序不对”的报告时。

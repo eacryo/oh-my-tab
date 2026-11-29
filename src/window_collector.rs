@@ -563,9 +563,20 @@ pub(crate) fn window_public_bounds(window_id: u32) -> Option<(f64, f64, f64, f64
 
 /// Prune MRU entries not in the live window set (prevents CGWindowID-reuse inheriting a dead
 /// timestamp); returns how many were dropped.
-fn prune_mru(mru: &mut MruMap, live_set: &HashSet<(i32, u32)>) -> usize {
+///
+/// Only a pid whose authoritative AX window list was read completely this pass (`confirmed_pids`)
+/// can support "the window is absent, so it is gone". For every other process -- an AX failure, a
+/// partial recovery, a hidden app the policy did not query, or an app with no CG row at all -- a
+/// missing key is not proof, so its history survives until a pass that can actually ask the app.
+fn prune_mru(
+    mru: &mut MruMap,
+    live_set: &HashSet<(i32, u32)>,
+    confirmed_pids: &HashSet<i32>,
+) -> usize {
     let before = mru.len();
-    mru.retain(|k, _| live_set.contains(k));
+    mru.retain(|&(pid, window_id), _| {
+        live_set.contains(&(pid, window_id)) || !confirmed_pids.contains(&pid)
+    });
     before - mru.len()
 }
 
@@ -2112,13 +2123,36 @@ mod tests {
         mru.insert((2, 200), now); // dead entry
         mru.insert((3, 300), now); // dead entry
         let live: HashSet<(i32, u32)> = [(1, 100), (4, 400)].into_iter().collect();
-        let pruned = prune_mru(&mut mru, &live);
+        let confirmed: HashSet<i32> = [1, 2, 3].into_iter().collect();
+        let pruned = prune_mru(&mut mru, &live, &confirmed);
         assert_eq!(pruned, 2);
         assert!(mru.contains_key(&(1, 100)));
         assert_eq!(mru.len(), 1);
         // Nothing to drop -> 0 and the map is untouched.
-        assert_eq!(prune_mru(&mut mru, &live), 0);
+        assert_eq!(prune_mru(&mut mru, &live, &confirmed), 0);
         assert_eq!(mru.len(), 1);
+    }
+
+    #[test]
+    fn prune_mru_keeps_windows_of_pids_this_pass_could_not_confirm() {
+        let now = Instant::now();
+        let mut mru = MruMap::from([((7, 100), now), ((7, 101), now), ((8, 200), now)]);
+        let live: HashSet<(i32, u32)> = [(8, 200)].into_iter().collect();
+        let confirmed: HashSet<i32> = [8].into_iter().collect();
+        let pruned = prune_mru(&mut mru, &live, &confirmed);
+        assert_eq!(
+            pruned, 0,
+            "an AX failure or a partial answer is not proof the window is gone"
+        );
+        assert_eq!(mru.len(), 3);
+
+        // Once the pass can confirm pid 7's window set, its dead keys go.
+        let confirmed: HashSet<i32> = [7, 8].into_iter().collect();
+        let pruned = prune_mru(&mut mru, &live, &confirmed);
+        assert_eq!(pruned, 2);
+        assert!(!mru.contains_key(&(7, 100)));
+        assert!(!mru.contains_key(&(7, 101)));
+        assert!(mru.contains_key(&(8, 200)));
     }
 
     #[test]

@@ -1609,9 +1609,15 @@ pub(crate) struct AxWindowStateScan {
     pub(crate) discovery_incomplete: bool,
 }
 
-struct AxWindowQuery {
-    windows: Vec<AxWindowInfo>,
-    discovery_incomplete: bool,
+pub(super) struct AxWindowQuery {
+    pub(super) windows: Vec<AxWindowInfo>,
+    pub(super) discovery_incomplete: bool,
+    /// Whether the authoritative `kAXWindows` list itself was read and every entry's WindowServer
+    /// id resolved. A recovered key/main set can still miss an orderOut'd window that the primary
+    /// list would have named, and a primary entry whose id failed to read is dropped from this
+    /// pass's set; only a pass with this flag (and no incomplete discovery) may treat a missing
+    /// window as destroyed.
+    pub(super) primary_windows_available: bool,
 }
 
 /// All standard AX windows for a PID: (cgwid, title, minimized). Shared between
@@ -2086,6 +2092,17 @@ pub(super) fn get_ax_windows_for_pid_with_identity(
     process_start_time_us: Option<u64>,
     cg_layer0_windows: &HashSet<u32>,
 ) -> Option<Vec<AxWindowInfo>> {
+    query_ax_windows_for_pid(pid, process_start_time_us, cg_layer0_windows)
+        .map(|query| query.windows)
+}
+
+/// The same query, with the completeness evidence the MRU prune needs to tell "this window is
+/// gone" from "this pass could not ask the app about it".
+pub(super) fn query_ax_windows_for_pid(
+    pid: i32,
+    process_start_time_us: Option<u64>,
+    cg_layer0_windows: &HashSet<u32>,
+) -> Option<AxWindowQuery> {
     query_ax_window_info(
         pid,
         process_start_time_us,
@@ -2094,7 +2111,6 @@ pub(super) fn get_ax_windows_for_pid_with_identity(
         false,
         true,
     )
-    .map(|query| query.windows)
 }
 
 fn query_ax_window_info(
@@ -2110,6 +2126,9 @@ fn query_ax_window_info(
             return Some(AxWindowQuery {
                 windows,
                 discovery_incomplete: false,
+                // A cache hit does not carry the primary-read flag; the next uncached pass decides
+                // whether a missing window can be treated as gone.
+                primary_windows_available: false,
             });
         }
     }
@@ -2188,13 +2207,21 @@ fn query_ax_window_info(
             _ => None,
         };
         let mut published: Vec<(u32, AXUIElementRef)> = Vec::new();
+        // An entry in the authoritative list whose WindowServer id cannot be resolved is dropped
+        // from this pass's set. That is not proof the window is gone (the id read failed, not the
+        // window), so it also makes the list unusable as "deletion evidence" for the MRU prune.
+        let mut primary_ids_unresolved = false;
         if let Some(array) = windows_array {
             let count = CFArrayGetCount(array);
             published.reserve(count as usize);
             for i in 0..count {
                 let element = CFArrayGetValueAtIndex(array, i);
-                if !element.is_null() {
-                    published.push((ax_window_cgwid(element).unwrap_or(0), element));
+                if element.is_null() {
+                    continue;
+                }
+                match ax_window_cgwid(element) {
+                    Some(cgwid) if cgwid != 0 => published.push((cgwid, element)),
+                    _ => primary_ids_unresolved = true,
                 }
             }
         }
@@ -2429,6 +2456,7 @@ fn query_ax_window_info(
         Some(AxWindowQuery {
             windows: results,
             discovery_incomplete,
+            primary_windows_available: windows_array.is_some() && !primary_ids_unresolved,
         })
     }
 }
