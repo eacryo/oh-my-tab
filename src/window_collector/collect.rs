@@ -1735,6 +1735,51 @@ pub(crate) struct CollectionPass {
     pub(crate) candidates_complete: bool,
 }
 
+/// Whether a CG window must be in the SkyLight membership request.
+///
+/// Two admission paths can turn a CG window into a card without AX naming it: the shape-gated
+/// CG-only path (`cg_only_window_admissible`: layer 0 and substantial) and the fallback for an app
+/// whose AX query failed (`AxUnavailable`: any onscreen window the user can see). Every window AX
+/// publishes or recovers is unioned into the request separately. A window that passes none of these
+/// can never be a card, and querying membership for it is pure cost: one cursor helper service owns
+/// thousands of 0x0 surfaces, which used to dominate the ~2.4k-id request and add ~70ms per pass.
+fn membership_candidate(layer: i32, bounds: (f64, f64, f64, f64), onscreen: bool) -> bool {
+    layer == 0 && (onscreen || custom_window_is_substantial(bounds))
+}
+
+/// Window ids whose WindowServer row carries the native-fullscreen Space bit.
+///
+/// `query_space_membership` can attribute that bit to a Space only when it also has membership for
+/// the window, so a row that is the only fullscreen evidence must stay in the request even when the
+/// window itself is not card-shaped.
+fn fullscreen_space_evidence_ids(rows: &HashMap<u32, WsWindowRow>) -> Vec<u32> {
+    rows.iter()
+        .filter(|(_, row)| {
+            row.space_type_mask
+                .is_some_and(|mask| mask & crate::skylight::SPACE_TYPE_MASK_FULLSCREEN != 0)
+        })
+        .map(|(window_id, _)| *window_id)
+        .collect()
+}
+
+/// Union a CG window-id list with every window id AX published or recovered, then sort/dedup once.
+fn with_ax_window_ids(
+    mut ids: Vec<u32>,
+    ax_windows: &HashMap<i32, HashMap<u32, AxWindowInfo>>,
+    recovered: &HashMap<i32, HashMap<u32, AxWindowInfo>>,
+) -> Vec<u32> {
+    ids.extend(
+        ax_windows
+            .values()
+            .chain(recovered.values())
+            .flat_map(|windows| windows.keys().copied()),
+    );
+    ids.retain(|window_id| *window_id != 0);
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
 pub(crate) fn collect_windows_with_frontmost_bump(
     mru: &mut MruMap,
     bump_frontmost: bool,
@@ -1804,7 +1849,13 @@ pub(crate) fn collect_windows_with_frontmost_bump(
     let mut cg_window_bounds: HashMap<(i32, u32), (f64, f64, f64, f64)> = HashMap::new();
     // pid -> app name (for the slow-AX log).
     let mut pid_names: HashMap<i32, String> = HashMap::new();
+    // Every CG window id: the row query still needs all of them (parentage feeds the onscreen set
+    // the Space-transition observer compares). Only the membership query is narrowed below.
     let mut cg_window_ids = Vec::new();
+    // Only windows that can become a card on their own reach the membership query; AX-named
+    // windows are unioned in after the AX phase, so nothing AX publishes is lost. See
+    // `membership_candidate`.
+    let mut membership_cg_ids = Vec::new();
     // Window id -> the owner the CG enumeration recorded, used to verify the WindowServer rows.
     let mut cg_window_owners: HashMap<u32, i32> = HashMap::new();
     for i in 0..count {
@@ -1819,12 +1870,14 @@ pub(crate) fn collect_windows_with_frontmost_bump(
         let layer = cf_dict_get_i32(dict, CgKey::Layer).unwrap_or(999);
         let cgwid = cf_dict_get_u32(dict, CgKey::Number).unwrap_or(0);
         if cgwid != 0 {
+            let bounds = cf_dict_get_bounds(dict, CgKey::Bounds).unwrap_or_default();
+            let onscreen = cf_dict_get_bool(dict, CgKey::IsOnscreen).unwrap_or(false);
             cg_window_layers.insert((owner_pid, cgwid), layer);
-            cg_window_bounds.insert(
-                (owner_pid, cgwid),
-                cf_dict_get_bounds(dict, CgKey::Bounds).unwrap_or_default(),
-            );
+            cg_window_bounds.insert((owner_pid, cgwid), bounds);
             cg_window_ids.push(cgwid);
+            if membership_candidate(layer, bounds, onscreen) {
+                membership_cg_ids.push(cgwid);
+            }
             cg_window_owners.insert(cgwid, owner_pid);
         }
         let owner_name = cf_dict_get_string(dict, CgKey::OwnerName).unwrap_or_default();
@@ -1834,6 +1887,17 @@ pub(crate) fn collect_windows_with_frontmost_bump(
         pid_names.insert(owner_pid, owner_name);
         pids.insert(owner_pid);
     }
+    // The capture pipeline can hold a frame or a job for a window that is not a card (a
+    // Dock-preview card, a window that just left the card set). Its capture-time desktop re-check
+    // still needs a fresh Space observation, so those ids join the membership request too -- but
+    // only when this pass's CG snapshot still owns the id: a closed window has no row, and a
+    // per-window membership query for an unknown id can fail into the legacy Space path.
+    membership_cg_ids.extend(
+        crate::thumbnail::tracked_window_keys()
+            .into_iter()
+            .filter(|(pid, window_id)| cg_window_owners.get(window_id) == Some(pid))
+            .map(|(_, window_id)| window_id),
+    );
     // Drop app extensions before any AX work: their windows are ordinary layer-0 surfaces, so no
     // window rule can reject them, but the process is not activatable and the card never opens
     // (see `app_identity::is_extension_process`). System Settings panes ("锁屏", "显示器", "VPN")
@@ -1999,16 +2063,15 @@ pub(crate) fn collect_windows_with_frontmost_bump(
     ax_recovered_wid_to_info.retain(|pid, _| unsafe { !process_cannot_be_activated(*pid) });
     let _: () = unsafe { msg_send![pool, drain] };
 
-    let mut membership_window_ids = cg_window_ids.clone();
-    membership_window_ids.extend(
-        ax_wid_to_info
-            .values()
-            .chain(ax_recovered_wid_to_info.values())
-            .flat_map(|windows| windows.keys().copied()),
+    // The row query covers every CG window plus every AX-named one; the membership query covers
+    // only what can become a card. Both unions are sorted/deduped once.
+    let row_window_ids =
+        with_ax_window_ids(cg_window_ids, &ax_wid_to_info, &ax_recovered_wid_to_info);
+    let mut membership_window_ids = with_ax_window_ids(
+        membership_cg_ids,
+        &ax_wid_to_info,
+        &ax_recovered_wid_to_info,
     );
-    membership_window_ids.retain(|window_id| *window_id != 0);
-    membership_window_ids.sort_unstable();
-    membership_window_ids.dedup();
     // One WindowServer row query for the whole pass, over the union of the CG and AX window ids;
     // Space membership, parentage and the state decode below all read this same snapshot. The
     // expected owner comes from the CG enumeration, extended with the AX maps so a window the CG
@@ -2034,10 +2097,13 @@ pub(crate) fn collect_windows_with_frontmost_bump(
         );
     }
     let rows = rows_with_verified_owner(
-        skylight::window_rows(&membership_window_ids),
+        skylight::window_rows(&row_window_ids),
         &expected_owners,
         &conflicted_owners,
     );
+    membership_window_ids.extend(fullscreen_space_evidence_ids(&rows));
+    membership_window_ids.sort_unstable();
+    membership_window_ids.dedup();
     let parent_ids: HashMap<u32, u32> = rows
         .iter()
         .filter_map(|(window_id, row)| row.parent_id.map(|parent| (*window_id, parent)))
@@ -3803,5 +3869,63 @@ mod space_gate_tests {
             !admits_space_scope(MembershipScope::Unknown, policy(false, true, true, true)),
             "an unknown Space is never admitted"
         );
+    }
+}
+
+#[cfg(test)]
+mod collection_speed_tests {
+    use super::*;
+
+    #[test]
+    fn membership_candidate_keeps_only_windows_that_can_be_cards() {
+        assert!(membership_candidate(0, (10.0, 20.0, 800.0, 600.0), false));
+        assert!(membership_candidate(0, (0.0, 0.0, 100.0, 50.0), false));
+        assert!(
+            membership_candidate(0, (0.0, 0.0, 80.0, 60.0), true),
+            "an onscreen window of an AX-failed app is admitted by the AxUnavailable fallback"
+        );
+        assert!(
+            !membership_candidate(0, (0.0, 0.0, 80.0, 60.0), false),
+            "the same window off screen can only come back through a shape-gated path"
+        );
+        assert!(
+            !membership_candidate(0, (0.0, 0.0, 64.0, 64.0), false),
+            "a 64x64 surface cannot pass the CG-only admission shape rule"
+        );
+        assert!(
+            !membership_candidate(0, (0.0, 0.0, 0.0, 0.0), false),
+            "the cursor helper's 0x0 surfaces must stay out of the membership request"
+        );
+        assert!(!membership_candidate(3, (0.0, 0.0, 800.0, 600.0), true));
+        assert!(!membership_candidate(0, (0.0, 0.0, f64::NAN, 600.0), false));
+    }
+
+    #[test]
+    fn fullscreen_space_evidence_keeps_masked_rows_in_the_request() {
+        let mut rows = HashMap::new();
+        rows.insert(
+            7,
+            WsWindowRow {
+                window_id: 7,
+                space_type_mask: Some(crate::skylight::SPACE_TYPE_MASK_FULLSCREEN),
+                ..Default::default()
+            },
+        );
+        rows.insert(
+            8,
+            WsWindowRow {
+                window_id: 8,
+                space_type_mask: Some(0x1),
+                ..Default::default()
+            },
+        );
+        rows.insert(
+            9,
+            WsWindowRow {
+                window_id: 9,
+                ..Default::default()
+            },
+        );
+        assert_eq!(fullscreen_space_evidence_ids(&rows), vec![7]);
     }
 }

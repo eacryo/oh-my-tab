@@ -543,6 +543,18 @@ pub(super) fn forget_process_scope(pid: i32) {
     prune_forget_marks(&mut evidence);
 }
 
+/// Window keys with a cached frame. A cached frame can outlive the card that created it, so the
+/// collector keeps these keys in its Space-membership request.
+pub(super) fn cached_window_keys() -> Vec<(i32, u32)> {
+    CACHE
+        .lock()
+        .unwrap()
+        .keys()
+        .into_iter()
+        .map(|key| (key.pid, key.wid))
+        .collect()
+}
+
 /// Whether the cache already holds a frame for this window (used by the A2 snapshot to assert that
 /// a card keeps its last thumbnail after the window moves to another desktop).
 pub(super) fn cached_frame_available(key: &ThumbKey) -> bool {

@@ -828,6 +828,17 @@ pub(super) fn pid_generation_now(pid: i32) -> u64 {
     CAPTURE_STATE.lock().unwrap().pid_generation(pid)
 }
 
+/// Window keys with a queued or running capture job.
+pub(super) fn pending_window_keys() -> Vec<(i32, u32)> {
+    CAPTURE_STATE
+        .lock()
+        .unwrap()
+        .desired
+        .keys()
+        .map(|key| (key.pid, key.wid))
+        .collect()
+}
+
 /// How many capture jobs the ledger currently has running, for the Dock preview's in-flight budget.
 pub(super) fn in_flight_now() -> usize {
     CAPTURE_STATE.lock().unwrap().in_flight()

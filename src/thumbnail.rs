@@ -278,6 +278,25 @@ pub(crate) fn stage_window_scope(pid: i32, wid: u32, on_other_desktop: bool) {
     cache::stage_window_scope(pid, wid, on_other_desktop);
 }
 
+/// Window keys the capture pipeline still tracks: frames it has cached plus jobs it has queued or
+/// running. A window can have a frame or a job while it is not a card (a Dock-preview card, a
+/// window that just left the card set), and the capture-time desktop re-check still needs a fresh
+/// Space observation for it. The collector unions these keys into its membership request.
+pub(crate) fn tracked_window_keys() -> Vec<(i32, u32)> {
+    tracked_window_keys_with(capture::pending_window_keys, cache::cached_window_keys)
+}
+
+/// Read the queue before the cache. A finished job writes its frame into the cache *before* it
+/// leaves `desired`, so this order sees a key being handed over on at least one of the two reads.
+fn tracked_window_keys_with(
+    pending: impl FnOnce() -> Vec<(i32, u32)>,
+    cached: impl FnOnce() -> Vec<(i32, u32)>,
+) -> Vec<(i32, u32)> {
+    let mut keys = pending();
+    keys.extend(cached());
+    keys
+}
+
 /// Drop the other-desktop evidence for a window that no longer exists.
 pub(crate) fn forget_window_scope(pid: i32, wid: u32) {
     cache::forget_window_scope(pid, wid);
@@ -526,6 +545,23 @@ mod tests {
     use super::*;
     static FOCUSED_PREWARM_LIFECYCLE_TEST_LOCK: LazyLock<Mutex<()>> =
         LazyLock::new(|| Mutex::new(()));
+
+    #[test]
+    fn tracked_keys_read_the_queue_before_the_cache() {
+        let order = std::cell::RefCell::new(Vec::new());
+        let keys = tracked_window_keys_with(
+            || {
+                order.borrow_mut().push("pending");
+                vec![(1, 7)]
+            },
+            || {
+                order.borrow_mut().push("cache");
+                vec![(2, 8)]
+            },
+        );
+        assert_eq!(*order.borrow(), vec!["pending", "cache"]);
+        assert_eq!(keys, vec![(1, 7), (2, 8)]);
+    }
 
     #[test]
     fn only_a_denied_to_granted_flip_triggers_the_backfill() {

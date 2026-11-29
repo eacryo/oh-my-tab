@@ -161,6 +161,15 @@ fn schedule_first_summon_timeout() {
         let Some(controller) = *crate::CONTROLLER.lock().unwrap() else {
             return;
         };
+        // A refresh that completes before the deadline clears `pending_first_show` but cannot
+        // cancel this request, so a timer left over from an earlier summon could fire during the
+        // next one and consume its pending state early. Cancel it before scheduling.
+        let _: () = msg_send![
+            class!(NSObject),
+            cancelPreviousPerformRequestsWithTarget: controller.0,
+            selector: sel!(handleFirstSummonTimeout:),
+            object: std::ptr::null::<AnyObject>()
+        ];
         let _: () = msg_send![
             controller.0,
             performSelector: sel!(handleFirstSummonTimeout:),

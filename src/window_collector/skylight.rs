@@ -281,7 +281,7 @@ fn query_skylight(
             .filter_map(|(window_id, row)| row.space_type_mask.map(|mask| (*window_id, mask)))
         {
             snapshot.window_space_type_masks.insert(window_id, mask);
-            let kind = if mask & 0x20 != 0 {
+            let kind = if mask & crate::skylight::SPACE_TYPE_MASK_FULLSCREEN != 0 {
                 crate::space_groups::SpaceKind::Fullscreen
             } else if mask & 0x1 != 0 {
                 crate::space_groups::SpaceKind::Ordinary

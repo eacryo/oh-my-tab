@@ -163,6 +163,11 @@ pub(crate) struct WsWindowRow {
     pub(crate) parent_id: Option<u32>,
 }
 
+/// The `space_type_mask` bit that marks a window as living on a native fullscreen Space. The
+/// membership pass uses it to correct a Space's kind; the collector keeps such rows in the
+/// membership request so the evidence is never filtered out as "not a card".
+pub(crate) const SPACE_TYPE_MASK_FULLSCREEN: u64 = 0x20;
+
 /// The single batched query behind every row consumer. `None` = the connection, a base symbol or
 /// the CF scaffolding failed (the failures each caller used to give up on); `Some(empty)` = no ids.
 fn query_rows_once(window_ids: &[u32]) -> Option<HashMap<u32, WsWindowRow>> {
