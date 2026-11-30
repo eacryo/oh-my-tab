@@ -78,6 +78,18 @@ extern "C" {
         key: *const c_void,
         application_id: *const c_void,
     ) -> *const c_void;
+    /// The documented way to read a domain other than the current application's: `CopyAppValue`
+    /// only promises the current application's domain, and the global domain needs the
+    /// (kCFPreferencesAnyApplication, user, host) triple.
+    pub(crate) fn CFPreferencesCopyValue(
+        key: *const c_void,
+        application_id: *const c_void,
+        user_name: *const c_void,
+        host_name: *const c_void,
+    ) -> *const c_void;
+    pub(crate) static kCFPreferencesAnyApplication: *const c_void;
+    pub(crate) static kCFPreferencesCurrentUser: *const c_void;
+    pub(crate) static kCFPreferencesAnyHost: *const c_void;
     pub(crate) fn CFStringGetCString(
         string: *const c_void,
         buffer: *mut c_char,

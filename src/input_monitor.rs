@@ -106,6 +106,9 @@ fn is_self_inflicted_disable(
 fn supervise() {
     let mut next_reconcile = Instant::now() + Duration::from_secs(2);
     loop {
+        // The mouse tap must never make a CoreFoundation call: it reads this preference as an
+        // atomic, refreshed here (200 ms is far below the time a user notices the toggle).
+        crate::mouse::scrolling::refresh_natural_scroll();
         let trusted = crate::ffi::has_accessibility_permission();
         let previous = ACCESSIBILITY_TRUSTED.swap(trusted, Ordering::SeqCst);
 

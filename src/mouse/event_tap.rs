@@ -229,6 +229,25 @@ unsafe fn mouse_event_tap_callback_inner(
         // Attribution: CGEvent -> producing device -> (VID, PID). None on failure (falls back to
         // the "All Mice" profile).
         let dev_key = device::device_from_cgevent(event);
+        // An injected pointer POSTS its events, so its delta skipped the HID system's natural-scroll
+        // flip that a physical wheel's delta carries. Normalize it before any direction handling, or
+        // the user's reverse toggle would land on the opposite side for this source. Only a source
+        // known to forward the remote direction unchanged is corrected (RustDesk); another injector
+        // keeps the pre-correction behaviour.
+        let (dy, dx) = if dev_key == Some(device::VIRTUAL_DEVICE_KEY) {
+            crate::mouse::scrolling::normalize_injected(
+                dy,
+                dx,
+                crate::mouse::scrolling::compensate_injected(
+                    device::injected_source_pid(event)
+                        .map(device::injector_forwards_raw_delta)
+                        .unwrap_or(false),
+                    crate::mouse::scrolling::natural_scroll_enabled(),
+                ),
+            )
+        } else {
+            (dy, dx)
+        };
         // Resolve the effective config for this device (merging "All Mice" + per-device profiles).
         let resolved = resolve::resolve(dev_key);
 
@@ -492,6 +511,10 @@ pub(crate) fn start() -> thread::JoinHandle<()> {
             as *mut c_void;
         // Enumerate connected devices once at startup (also lazily re-done on attribution failure).
         device::ensure_enumerated();
+        // Prime the scroll-direction preference off the tap callback: its first read loads
+        // CFPreferences, which must not stall the first injected wheel event. The supervisor loop
+        // keeps it current afterwards.
+        crate::mouse::scrolling::refresh_natural_scroll();
         // Modifier baseline: whatever the user is holding now is the starting physical state. Only
         // the seed uses it; every later event carries its own flags.
         crate::mouse::gesture::runtime::seed_modifiers(event_tap::CGEventSourceFlagsState(0) as u32);

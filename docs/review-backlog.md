@@ -783,3 +783,7 @@ Gate: `scripts/gate.sh --offline` -> 75 (INCOMPLETE), six headless tiers PASSED.
 - **MRU 剪枝落地：应用关闭最后一扇窗口后，旧键保留到进程退出**（mru-prune-landing 轮，R3 MEDIUM，2026-11-29，**延后**）。新的裁剪只删除“本轮完整读到权威 AX 窗口列表”的进程的死键。一个应用关掉最后一扇窗口但仍运行时，它没有任何 CG 行，不会进入 AX 查询名单，因而永远不是 confirmed；它的 MRU 键会留到进程退出。窗口销毁事件目前只清缩略图、AX 缓存和窗口识别记录（`window_refresh` 的销毁处理），不清 MRU。若该应用之后新开的窗口复用了同一个 CGWindowID，初始化会沿用旧时间戳。改动前所有死键都会永久保留，所以这是剩余缺口而非新回归。
   **为什么延后：** 正确修法需要两件事：一是用“已确认归属”的销毁事件删除 MRU 键；二是给 MRU 加 tombstone/epoch，防止销毁之前启动、销毁之后才 apply 的那一轮把旧键写回（缩略图 scope pass 已有类似的 epoch 模型可复用）。这属于窗口销毁状态机的独立改动，不应塞进本次“让裁剪落地”的修复。
   **重新审视的触发条件：** 下一次改动 `window_refresh` 的窗口销毁处理或 MRU 合并路径时；或收到“关掉某应用最后一扇窗口后重新开窗，顺序不对”的报告时。
+
+- **注入型指针的滚动方向只补偿有证据的来源（RustDesk）**（rustdesk-scroll-direction 轮，R2 MEDIUM——**接受为设计限制**）。`compensate_injected` 只对「来源约定已知」且「系统确实翻转物理滚轮」两者同时成立时生效：`injector_forwards_raw_delta()` 由注入进程 worker 在非 HID 线程解析 bundle id / 名称后发布（RustDesk 命中 `com.carriez.rustdesk` 或名称含 rustdesk），未知来源保留修正前的行为。除 RustDesk 之外的软件 KVM 若也原样转发方向，用户仍会看到修正前的（方向相反的）反转语义。
+  **为什么这样处理：** 注入事件上没有字段能说明发送端是否已按本机偏好预翻转，也不能从事件本身推断其约定；对未知来源一律翻转会改变目前正常工作的配置。把识别范围限定在有实测证据的来源，是唯一不会引入回归的做法。
+  **重新审视的触发条件：** 收到其它软件 KVM（Deskflow、Synergy、Barrier 等）注入滚轮方向错误的报告时：在 `rustdesk_identity` 旁边补一条身份判定并加单测，同时补一条「未知来源不补偿」的回归断言；若将来事件携带来源约定字段，则改为读取该字段而不是靠进程身份。

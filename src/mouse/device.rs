@@ -29,7 +29,7 @@ use objc2::runtime::AnyObject;
 use objc2::{class, msg_send, sel};
 use std::collections::HashMap;
 use std::ffi::{c_void, CString};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -230,6 +230,23 @@ fn publish(snapshot: DeviceSnapshot) -> u64 {
 static INJECTOR_PID: Mutex<Option<i32>> = Mutex::new(None);
 static INJECTOR_NOTICE_WORKER: OnceLock<Option<Sender<i32>>> = OnceLock::new();
 
+/// Which injector the convention below belongs to, and whether that injector forwards the remote's
+/// wheel direction unchanged. RustDesk does (measured: with natural scrolling on, its stream lands on
+/// the native side of the virtual profile's reverse switch), so its deltas need the HID-convention
+/// correction; any other injector keeps the pre-correction behaviour, because the convention is only
+/// applied where it is evidenced. Written by the injector worker, read from the HID tap.
+///
+/// The pid is part of the answer: the worker resolves it off the tap thread, and an injector can be
+/// replaced while it looks. A mismatched pid reads as "unknown" (no correction) rather than as the
+/// previous injector's convention.
+static INJECTOR_IDENTITY_PID: AtomicI32 = AtomicI32::new(0);
+static INJECTOR_FORWARDS_RAW_DELTA: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn injector_forwards_raw_delta(pid: i32) -> bool {
+    INJECTOR_IDENTITY_PID.load(Ordering::Acquire) == pid
+        && INJECTOR_FORWARDS_RAW_DELTA.load(Ordering::Acquire)
+}
+
 fn injector_notice_sender() -> Option<&'static Sender<i32>> {
     INJECTOR_NOTICE_WORKER
         .get_or_init(|| {
@@ -242,6 +259,15 @@ fn injector_notice_sender() -> Option<&'static Sender<i32>> {
                         if *INJECTOR_PID.lock().unwrap() != Some(pid) {
                             continue;
                         }
+                        // The lookup runs here, never on the tap thread; the flag it publishes is a
+                        // plain atomic read there.
+                        // Flag before pid: a reader that matches the pid is then guaranteed to
+                        // see this injector's flag, and not the previous one's.
+                        INJECTOR_FORWARDS_RAW_DELTA.store(
+                            unsafe { injector_is_rustdesk(pid, &name) },
+                            Ordering::Release,
+                        );
+                        INJECTOR_IDENTITY_PID.store(pid, Ordering::Release);
                         log_debug!(
                             "[device] virtual pointer detected: pid={} name={:?}; device picker now offers its own profile.",
                             pid,
@@ -302,6 +328,41 @@ unsafe fn injector_display_name(pid: i32) -> Option<String> {
         return Some(friendly);
     }
     Some(path.rsplit('/').next().unwrap_or(path.as_str()).to_string())
+}
+
+/// Whether the injecting process is RustDesk, identified by its bundle id or its name (a renamed
+/// fork keeps `rustdesk` in the executable name). Runs on the injector worker only.
+unsafe fn injector_is_rustdesk(pid: i32, name: &str) -> bool {
+    rustdesk_identity(&running_app_bundle_id(pid).unwrap_or_default(), name)
+}
+
+/// The identity test itself, kept pure so it is testable without a live process: the bundle id is
+/// authoritative, while a renamed build (or a process without a bundle) is recognized from its name.
+fn rustdesk_identity(bundle: &str, name: &str) -> bool {
+    bundle.eq_ignore_ascii_case("com.carriez.rustdesk")
+        || bundle.to_ascii_lowercase().contains("rustdesk")
+        || name.to_ascii_lowercase().contains("rustdesk")
+}
+
+/// A GUI app's bundle identifier; empty for a process that has no bundle.
+unsafe fn running_app_bundle_id(pid: i32) -> Option<String> {
+    let pool: *mut AnyObject = msg_send![class!(NSAutoreleasePool), new];
+    let app: *mut AnyObject = msg_send![
+        class!(NSRunningApplication),
+        runningApplicationWithProcessIdentifier: pid
+    ];
+    let identifier: *mut AnyObject = if app.is_null() {
+        std::ptr::null_mut()
+    } else {
+        msg_send![app, bundleIdentifier]
+    };
+    let bundle = if identifier.is_null() {
+        None
+    } else {
+        Some(crate::ffi::nsstring_to_rust(identifier))
+    };
+    let _: () = msg_send![pool, drain];
+    bundle
 }
 
 /// A GUI app's localizedName; a non-GUI process (no bundle) yields an empty string or None.
@@ -2829,6 +2890,33 @@ mod tests {
         let mut v = vec![tag, payload.len() as u8];
         v.extend_from_slice(payload);
         v
+    }
+
+    #[test]
+    fn the_published_convention_belongs_to_its_injector() {
+        // A convention resolved for one injector must not be applied to another: the pid is part of
+        // the answer, so a hand-over reads as unknown until the worker has looked at the new one.
+        INJECTOR_FORWARDS_RAW_DELTA.store(true, Ordering::SeqCst);
+        INJECTOR_IDENTITY_PID.store(11, Ordering::SeqCst);
+        assert!(injector_forwards_raw_delta(11));
+        assert!(!injector_forwards_raw_delta(22));
+        // Nothing resolved yet.
+        INJECTOR_IDENTITY_PID.store(0, Ordering::SeqCst);
+        assert!(!injector_forwards_raw_delta(11));
+        INJECTOR_FORWARDS_RAW_DELTA.store(false, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn rustdesk_identity_recognizes_bundle_name_and_renamed_builds() {
+        assert!(rustdesk_identity("com.carriez.rustdesk", "RustDesk"));
+        // A bundle id from a renamed build still carries the name.
+        assert!(rustdesk_identity("com.example.rustdesk-fork", ""));
+        // A process without a bundle (a CLI injector) is judged by its executable name.
+        assert!(rustdesk_identity("", "rustdesk"));
+        // Other software KVMs are not claimed.
+        assert!(!rustdesk_identity("org.deskflow.deskflow", "Deskflow"));
+        assert!(!rustdesk_identity("", "synergy"));
+        assert!(!rustdesk_identity("", ""));
     }
 
     #[test]

@@ -1,17 +1,96 @@
 //! Scroll modes: Default (passthrough + optional reverse), Line (fixed line count), or Smooth.
 //!
-//! Direction semantics: events seen by the HID-level tap already include the system's natural-scroll
-//! flip (applied when HID events are generated), and synthetic events posted to the session layer
-//! are not flipped again by the system. Direction handling therefore only needs the user's reverse
-//! toggle (see should_flip), matching LinearMouse -- no natural-scroll setting is read.
+//! Direction semantics: a physical wheel's delta reaches the HID-level tap already carrying the
+//! system's natural-scroll flip, and events this module posts are not flipped again by the system.
+//! Direction handling therefore only needs the user's reverse toggle (see should_flip), matching
+//! LinearMouse -- the physical path reads no natural-scroll setting.
+//!
+//! An injecting process is the one exception. A software KVM's virtual pointer POSTS its scroll
+//! events, so they never pass the HID system's flip and arrive with the opposite sign from a
+//! physical wheel whenever natural scrolling is on (measured on macOS 27: a wheel event posted at
+//! kCGHIDEventTap with delta +3 reaches a HID tap as +3). `normalize_injected` puts that stream back
+//! into the tap's convention, so one profile means the same direction for both sources. Only an
+//! injector whose convention is evidenced is corrected -- see the function's own note.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::ffi::{
+    kCFPreferencesAnyApplication, kCFPreferencesAnyHost, kCFPreferencesCurrentUser, make_nsstring,
+    release_obj, CFBooleanGetTypeID, CFBooleanGetValue, CFGetTypeID, CFPreferencesCopyValue,
+    CFRelease,
+};
 
 /// Whether to flip the scroll delta: directly the user's reverse toggle.
-/// HID-tap events already carry the system natural-scroll flip and synthetic events aren't flipped
-/// again, so:
+/// A tap delta already carries the system natural-scroll flip and the events this module posts
+/// aren't flipped again, so:
 /// - reverse off -> no flip (passthrough, including natural scrolling)
 /// - reverse on  -> flip (reversed relative to the system)
 pub(crate) fn should_flip(user_reverse: bool) -> bool {
     user_reverse
+}
+
+/// Bring a delta produced by an injecting process into the convention the tap sees for a physical
+/// device: a posted event bypasses the HID system, so with natural scrolling on the same gesture
+/// arrives negated. `compensate` is true only when both halves are known -- the source forwards the
+/// remote direction unchanged, and the system flips physical wheels; otherwise this is the identity.
+///
+/// RustDesk is the source with evidence for the first half (with natural scrolling on, its stream
+/// landed on the native side of the toggle, as reported for the virtual mouse). An injector that
+/// pre-applied this Mac's preference would be normalized twice, and nothing on the event tells the
+/// two apart, so an unknown injector keeps the pre-correction behaviour.
+/// Whether an injected delta needs the HID-convention correction: only when the source is known to
+/// forward the remote direction unchanged AND the system flips physical wheels. Either half missing
+/// leaves the stream alone, which is the pre-correction behaviour.
+pub(crate) fn compensate_injected(source_forwards_raw: bool, natural_scroll: bool) -> bool {
+    source_forwards_raw && natural_scroll
+}
+
+pub(crate) fn normalize_injected(dy: i64, dx: i64, compensate: bool) -> (i64, i64) {
+    if compensate {
+        (-dy, -dx)
+    } else {
+        (dy, dx)
+    }
+}
+
+/// Whether the system-wide "natural scrolling" preference is on. A plain atomic read: the value is
+/// refreshed off the tap thread by `refresh_natural_scroll`, so a HID callback never makes a
+/// CoreFoundation call. A missing key means on, which is macOS's own default.
+pub(crate) fn natural_scroll_enabled() -> bool {
+    NATURAL_SCROLL_ENABLED.load(Ordering::Relaxed)
+}
+
+/// Re-read the system preference into the atomic `natural_scroll_enabled` reads. Called from the
+/// permission supervisor's loop and once when the mouse tap starts -- both outside the callback.
+///
+/// Measured: a `defaults write -g` from another process is visible to the next
+/// `CFPreferencesCopyValue` in a running process, so polling does observe a System Settings change;
+/// the poll interval, not a stale cache, is what bounds the delay.
+pub(crate) fn refresh_natural_scroll() {
+    NATURAL_SCROLL_ENABLED.store(read_natural_scroll_pref(), Ordering::Relaxed);
+}
+
+static NATURAL_SCROLL_ENABLED: AtomicBool = AtomicBool::new(true);
+
+fn read_natural_scroll_pref() -> bool {
+    unsafe {
+        let key = make_nsstring("com.apple.swipescrolldirection");
+        // The global domain: `CopyAppValue` only promises the current application's domain, so the
+        // documented (domain, user, host) triple is what reaches .GlobalPreferences.
+        let value = CFPreferencesCopyValue(
+            key as *const std::ffi::c_void,
+            kCFPreferencesAnyApplication,
+            kCFPreferencesCurrentUser,
+            kCFPreferencesAnyHost,
+        );
+        release_obj(key);
+        if value.is_null() {
+            return true;
+        }
+        let enabled = CFGetTypeID(value) == CFBooleanGetTypeID() && CFBooleanGetValue(value);
+        CFRelease(value);
+        enabled
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -91,6 +170,45 @@ mod tests {
         assert!(!should_flip(false));
         // Flip on -> invert relative to the system.
         assert!(should_flip(true));
+    }
+
+    #[test]
+    fn injected_deltas_are_normalized_to_the_tap_convention() {
+        // Compensating: the HID system flips a physical wheel but not a posted event, so the
+        // injected stream is negated to reach the same convention.
+        assert_eq!(normalize_injected(3, -2, true), (-3, 2));
+        // Not compensating: passed through unchanged.
+        assert_eq!(normalize_injected(3, -2, false), (3, -2));
+        // Zero stays zero either way.
+        assert_eq!(normalize_injected(0, 0, true), (0, 0));
+        assert_eq!(normalize_injected(0, 0, false), (0, 0));
+    }
+
+    #[test]
+    fn compensation_needs_both_the_source_convention_and_the_system_flip() {
+        // The evidenced source with natural scrolling on: corrected.
+        assert!(compensate_injected(true, true));
+        // Natural scrolling off: a posted delta is already in the tap's convention.
+        assert!(!compensate_injected(true, false));
+        // An injector whose convention is unknown keeps the pre-correction behaviour, whatever the
+        // system setting.
+        assert!(!compensate_injected(false, true));
+        assert!(!compensate_injected(false, false));
+    }
+
+    #[test]
+    fn normalization_then_reverse_matches_a_physical_wheel() {
+        // One gesture, two sources, the same profile: the results must agree. A physical wheel
+        // tick arrives already flipped (-3); the injected copy arrives posted (+3).
+        let physical = compute_delta(-3, 0, &resolved(ScrollMode::Default, false, 3));
+        let (dy, dx) = normalize_injected(3, 0, true);
+        let injected = compute_delta(dy, dx, &resolved(ScrollMode::Default, false, 3));
+        assert_eq!(physical, injected);
+        // And with reverse on both still agree, in the other direction.
+        let physical = compute_delta(-3, 0, &resolved(ScrollMode::Default, true, 3));
+        let (dy, dx) = normalize_injected(3, 0, true);
+        let injected = compute_delta(dy, dx, &resolved(ScrollMode::Default, true, 3));
+        assert_eq!(physical, injected);
     }
 
     fn resolved(mode: ScrollMode, reverse: bool, line_count: u32) -> ResolvedMouse {
