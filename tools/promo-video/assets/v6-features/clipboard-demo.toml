@@ -25,36 +25,36 @@ source_app = "Google Chrome"
 
 [[step]]
 action = "clipboard.open"
-at_ms = 8000
+at_ms = 2000
 wait_for = "clipboard.visible"
 timeout_ms = 2500
 
 [[step]]
 action = "clipboard.next"
-at_ms = 10200
+at_ms = 4200
 count = 4
 interval_ms = 650
 
 [[step]]
 action = "clipboard.detail"
-at_ms = 13600
+at_ms = 7600
 wait_for = "clipboard.detail.visible"
 timeout_ms = 1800
 
 [[step]]
 action = "clipboard.detail"
-at_ms = 16600
+at_ms = 10600
 wait_for = "clipboard.detail.hidden"
 timeout_ms = 1800
 
 [[step]]
 action = "clipboard.prev"
-at_ms = 17700
+at_ms = 11700
 count = 2
 interval_ms = 600
 
 [[step]]
 action = "clipboard.close"
-at_ms = 19300
+at_ms = 13300
 wait_for = "clipboard.hidden"
 timeout_ms = 1800

@@ -188,6 +188,8 @@ EOF
 chrome_bin="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 chrome_args=(
   "--user-data-dir=$chrome_profile"
+  --allow-browser-signin=false
+  --disable-sync
   --no-first-run
   --no-default-browser-check
   --disable-session-crashed-bubble
