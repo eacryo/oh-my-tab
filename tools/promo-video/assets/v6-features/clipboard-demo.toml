@@ -1,0 +1,60 @@
+# Clipboard segment for the v6 feature recording. The fixture stands in for the user's real
+# history for the duration of playback and is removed when playback ends; nothing here is written
+# into the real encrypted history.
+
+[[fixture.entry]]
+text = "brew install --cask eacryo/tap/oh-my-tab"
+source_app = "Ghostty"
+pinned = true
+
+[[fixture.entry]]
+text = "https://oh-my-tab.app/zh/"
+source_app = "Google Chrome"
+
+[[fixture.entry]]
+text = "Oh My Tab：用熟悉的 Windows 操作习惯切换 macOS 窗口"
+source_app = "Google Chrome"
+
+[[fixture.entry]]
+text = "scripts/gate.sh --offline"
+source_app = "Ghostty"
+
+[[fixture.entry]]
+text = "窗口切换、剪贴板历史、鼠标手势，一个菜单栏应用搞定。"
+source_app = "Google Chrome"
+
+[[step]]
+action = "clipboard.open"
+at_ms = 8000
+wait_for = "clipboard.visible"
+timeout_ms = 2500
+
+[[step]]
+action = "clipboard.next"
+at_ms = 10200
+count = 4
+interval_ms = 650
+
+[[step]]
+action = "clipboard.detail"
+at_ms = 13600
+wait_for = "clipboard.detail.visible"
+timeout_ms = 1800
+
+[[step]]
+action = "clipboard.detail"
+at_ms = 16600
+wait_for = "clipboard.detail.hidden"
+timeout_ms = 1800
+
+[[step]]
+action = "clipboard.prev"
+at_ms = 17700
+count = 2
+interval_ms = 600
+
+[[step]]
+action = "clipboard.close"
+at_ms = 19300
+wait_for = "clipboard.hidden"
+timeout_ms = 1800

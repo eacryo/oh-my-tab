@@ -1,0 +1,303 @@
+[appearance]
+theme = "light"
+panel_material = "liquid-glass"
+glass_style = "clear"
+corner_radius = 36.0
+
+[layout]
+thumbnails_enabled = true
+focused_thumbnail_prewarm = true
+show_app_name_in_cards = false
+show_footer_title = true
+card_text_size = 15.0
+thumbnail_size = "auto"
+
+[colors.dark]
+status_bar_text = "999999ff"
+app_name = "FFFFFF57"
+win_title = "FFFFFFD1"
+icon_inner_bg = "22224444"
+icon_text = "9999bbff"
+card_bg_sel = "22224444"
+card_border_sel = "5577ccff"
+
+[colors.light]
+status_bar_text = "333333ff"
+app_name = "00000057"
+win_title = "000000D1"
+icon_inner_bg = "F6F7F9FF"
+icon_text = "666688ff"
+card_bg_sel = "FFFFFFE0"
+card_border_sel = "4B7BECC7"
+
+[fonts]
+status_bar_size = 15.0
+status_bar_weight = 0.3
+title_size = 12.0
+title_weight = 0.3
+app_name_size = 10.0
+app_name_weight = 0.0
+
+[keyboard]
+modifier = "command"
+
+[i18n]
+locale = "zh-Hans"
+
+[windows]
+enabled = true
+show_minimized = false
+show_hidden_app_windows = false
+show_other_desktops = false
+excluded_apps = []
+panel_close_enabled = false
+panel_minimize_enabled = false
+panel_hide_enabled = false
+panel_quit_enabled = false
+quit_on_last_window_close = false
+overlay_position = "active_window"
+activation_mode = "hover"
+
+[logging]
+level = "debug"
+file_path = ""
+
+[startup]
+launch_at_login = true
+hide_menu_bar_icon = false
+
+[updates]
+automatically_check = true
+automatically_download = false
+
+[clipboard]
+enabled = true
+shortcut = "alt+v"
+max_entries = 5
+show_source_app = true
+clear_on_quit = false
+separate_clear_all = true
+move_used_to_top = true
+delete_after_paste = false
+clear_system_pasteboard_after_paste = false
+auto_expire_days = 3
+image_rows = 1
+picker_placement = "center"
+pin_follow_selection = true
+paused = false
+
+[[clipboard.excluded_apps]]
+bundle_id = "com.apple.keychainaccess"
+name = "Keychain Access"
+
+[[clipboard.excluded_apps]]
+bundle_id = "com.apple.Passwords"
+name = "Passwords"
+
+[[clipboard.excluded_apps]]
+bundle_id = "com.1password.1password"
+name = "1Password"
+
+[[clipboard.excluded_apps]]
+bundle_id = "com.agilebits.onepassword7"
+name = "1Password 7"
+
+[[clipboard.excluded_apps]]
+bundle_id = "com.bitwarden.desktop"
+name = "Bitwarden"
+
+[[clipboard.excluded_apps]]
+bundle_id = "org.keepassxc.keepassxc"
+name = "KeePassXC"
+
+[mouse]
+enabled = false
+gestures_enabled = false
+gesture_button = 1
+gesture_devices = []
+gesture_show_trail = true
+gesture_show_hint = true
+gesture_excluded_apps = []
+
+[[mouse.gestures]]
+gesture = "L"
+button = 1
+binding = "window.snap_left"
+enabled = true
+
+[[mouse.gestures]]
+gesture = "R"
+button = 1
+binding = "window.snap_right"
+enabled = true
+
+[[mouse.gestures]]
+gesture = "U"
+button = 1
+binding = "window.maximize"
+enabled = true
+
+[[mouse.gestures]]
+gesture = "D"
+button = 1
+binding = "window.minimize"
+enabled = true
+
+[[mouse.gestures]]
+gesture = "UL"
+button = 1
+binding = "window.snap_left"
+enabled = true
+
+[[mouse.gestures]]
+gesture = "UR"
+button = 1
+binding = "window.snap_right"
+enabled = true
+
+[[mouse.gestures]]
+gesture = "LU"
+button = 1
+binding = "window.maximize"
+enabled = true
+
+[[mouse.gestures]]
+gesture = "RU"
+button = 1
+binding = "window.minimize"
+enabled = true
+
+[[mouse.gestures]]
+gesture = "DL"
+button = 1
+binding = "switcher"
+enabled = true
+
+[[mouse.gestures]]
+gesture = "DR"
+button = 1
+binding = "window.snap_left"
+enabled = true
+
+[[mouse.gestures]]
+gesture = "UD"
+button = 1
+binding = "window.snap_right"
+enabled = true
+
+[[mouse.profiles]]
+reverse_scroll = true
+scroll_mode = "line"
+line_count = 4
+
+[mouse.profiles.pointer]
+disable_acceleration = true
+
+[mouse.profiles.button_mappings]
+3 = "switcher"
+
+[key_bindings]
+enabled = true
+
+[[key_bindings.items]]
+action = "window.snap_up"
+trigger = "option+up"
+enabled = true
+
+[[key_bindings.items]]
+action = "window.snap_down"
+trigger = "option+down"
+enabled = true
+
+[[key_bindings.items]]
+action = "window.snap_left"
+trigger = "option+left"
+enabled = true
+
+[[key_bindings.items]]
+action = "window.snap_right"
+trigger = "option+right"
+enabled = true
+
+[[key_bindings.items]]
+action = "window.display_up"
+trigger = "option+shift+up"
+enabled = true
+
+[[key_bindings.items]]
+action = "window.display_down"
+trigger = "option+shift+down"
+enabled = true
+
+[[key_bindings.items]]
+action = "window.display_left"
+trigger = "option+shift+left"
+enabled = true
+
+[[key_bindings.items]]
+action = "window.display_right"
+trigger = "option+shift+right"
+enabled = true
+
+[[key_bindings.items]]
+action = "quick.open_settings"
+trigger = "option+i"
+enabled = true
+
+[[key_bindings.items]]
+action = "quick.open_finder"
+trigger = "option+e"
+enabled = true
+
+[[key_bindings.items]]
+action = "quick.show_desktop"
+trigger = "option+d"
+enabled = true
+
+[[key_bindings.items]]
+action = "quick.lock_screen"
+trigger = "option+l"
+enabled = true
+
+[[key_bindings.items]]
+action = "quick.locate_pointer"
+trigger = "double-control"
+enabled = true
+
+[keystroke_display]
+enabled = true
+mode = "all"
+tap_level = "session"
+display_position = "caret"
+initial_position = "top"
+max_extent_percent = 50
+
+[keystroke_display.position]
+x = 587.0
+y = 848.0
+
+[finder_menu]
+enabled = false
+layout = "submenu"
+copy_path = true
+copy_sha256 = true
+new_file_types = [
+    "md",
+    "txt",
+    "json",
+]
+terminals = ["com.mitchellh.ghostty"]
+
+[dock_preview]
+enabled = false
+cards_per_row = 6
+quit_on_last_window_close = false
+peek_on_hover = true
+frontmost_icon_click_action = "off"
+restore_minimized_on_icon_click = false
+cmd_right_click_quit = false
+excluded_apps = []
+list_mode = false
+
+[window_state]
+settings_page = "switcher"
