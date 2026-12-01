@@ -316,8 +316,9 @@ variant; private variant overrides are development-only and explicitly requested
 The picker's rounded clip applies to its content view, leaving the system glass layer unmasked
 so the native edge can extend beyond its bounds.
 For the clipboard picker, a narrow drawn bevel supplements that native edge: `CLIPBOARD_EDGE_*`
-tokens define a 0.5pt dark outer ring and a 0.5pt inner gradient from `#FFFFFF18` at the bottom to
-`#FFFFFF70` at the top. The outer ring is `#00000045` in both modes. The decoration sits on the
+tokens define a 0.5pt dark outer ring and a 0.5pt directional inner rim. The rim runs from a weaker
+lower-right fill light through the shared shade to a brighter upper-left key light (`#FFFFFF70` in light
+mode, scaled down in dark mode). The outer ring is `#00000045` in both modes. The decoration sits on the
 outer carrier, extending 0.5pt beyond the material so the native highlight cannot cover the dark silhouette.
 These are design inputs, not measured contrast results (`rg 'CLIPBOARD_EDGE_' src/theme.rs`).
 The decoration ignores hit testing and draws only on Liquid Glass; frost and opaque keep the shared outline.

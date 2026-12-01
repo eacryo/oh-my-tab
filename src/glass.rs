@@ -1489,6 +1489,20 @@ fn bevel_profile(hud: bool, style: &str) -> (f64, u32) {
     }
 }
 
+/// The three stops of the directional rim. The key light is the caller's highlight token; the
+/// bottom-right fill is deliberately weaker, and the mid-edge shade keeps the unlit span present.
+/// Dark mode scales the white light down so the rim stays a reflection rather than a painted border.
+fn bevel_rim_stops(highlight: u32, dark: bool) -> (u32, u32, u32) {
+    let scale_alpha = |hex: u32, numerator: u32, denominator: u32| {
+        (hex & 0xFFFF_FF00) | (((hex & 0xFF) * numerator / denominator) & 0xFF)
+    };
+    if dark {
+        (scale_alpha(highlight, 3, 7), 0xFFFF_FF18, 0xFFFF_FF0C)
+    } else {
+        (highlight, 0xFFFF_FF30, crate::theme::CLIPBOARD_EDGE_SHADE)
+    }
+}
+
 extern "C" fn panel_bevel_draw(view: *mut AnyObject, _cmd: Sel, _dirty: NSRect) {
     crate::callback_guard::void("panel_bevel_draw", || unsafe {
         draw_panel_bevel(view, false)
@@ -1534,12 +1548,27 @@ unsafe fn draw_panel_bevel(view: *mut AnyObject, hud: bool) {
     let _: () = msg_send![color, setFill];
     let _: () = msg_send![outer, fill];
     let inner = ring(CLIPBOARD_EDGE_OUTER_WIDTH, inner_width);
+    let dark = crate::theme::ui_palette().dark;
+    let (key, fill, shade) = bevel_rim_stops(highlight, dark);
+    let colors: *mut AnyObject = msg_send![class!(NSMutableArray), array];
+    for hex in [fill, shade, key] {
+        let _: () = msg_send![colors, addObject: crate::ffi::hex_to_ns_color(hex)];
+    }
+    let locations: *mut AnyObject = msg_send![class!(NSMutableArray), array];
+    for location in [0.0f64, 0.55, 1.0] {
+        let number: *mut AnyObject = msg_send![class!(NSNumber), numberWithDouble: location];
+        let _: () = msg_send![locations, addObject: number];
+    }
+    let color_space: *mut AnyObject = msg_send![class!(NSColorSpace), deviceRGBColorSpace];
     let gradient: *mut AnyObject = msg_send![class!(NSGradient), alloc];
     let gradient: *mut AnyObject = msg_send![gradient,
-        initWithStartingColor: crate::ffi::hex_to_ns_color(CLIPBOARD_EDGE_SHADE),
-        endingColor: crate::ffi::hex_to_ns_color(highlight)
+        initWithColors: colors,
+        atLocations: locations,
+        colorSpace: color_space
     ];
-    let _: () = msg_send![gradient, drawInBezierPath: inner, angle: 90.0f64];
+    // 135 degrees runs from the lower-right fill light toward the upper-left key light. The ring
+    // itself is only 0.5-1.25pt wide, so the brightest reflection remains inside the native edge.
+    let _: () = msg_send![gradient, drawInBezierPath: inner, angle: 135.0f64];
     release_obj(gradient);
 }
 
@@ -2780,6 +2809,17 @@ mod tests {
             let survivor: *mut AnyObject = msg_send![layers, objectAtIndex: 0usize];
             assert_eq!(survivor, unrelated);
         });
+    }
+
+    #[test]
+    fn directional_bevel_has_a_key_fill_and_shade_in_order() {
+        let (key, fill, shade) = super::bevel_rim_stops(0xFFFF_FF70, false);
+        assert_eq!(key, 0xFFFF_FF70);
+        assert!((fill & 0xFF) > (shade & 0xFF));
+        assert!((key & 0xFF) > (fill & 0xFF));
+        let (dark_key, dark_fill, dark_shade) = super::bevel_rim_stops(0xFFFF_FF70, true);
+        assert!((dark_key & 0xFF) < (key & 0xFF));
+        assert!((dark_fill & 0xFF) > (dark_shade & 0xFF));
     }
 
     #[test]
