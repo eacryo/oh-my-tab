@@ -10,12 +10,21 @@ static PICKER_PANEL_VEIL: MainThreadSlot<Option<ObjPtr>> = unsafe { MainThreadSl
 /// Whether the pinned picker has lost key status and needs to counter Liquid Glass's passive look.
 static PICKER_GLASS_INACTIVE: AtomicBool = AtomicBool::new(false);
 
+fn clear_glass_active() -> bool {
+    crate::glass::PanelMaterial::effective() == crate::glass::PanelMaterial::LiquidGlass
+        && crate::config::effective_glass_style() == "clear"
+}
+
 fn picker_inactive_compensation_alpha() -> u32 {
-    if PICKER_GLASS_INACTIVE.load(Ordering::SeqCst) {
+    if PICKER_GLASS_INACTIVE.load(Ordering::SeqCst) && !clear_glass_active() {
         crate::glass::INACTIVE_GLASS_COMPENSATION_ALPHA
     } else {
         0
     }
+}
+
+fn picker_panel_veil_hidden() -> bool {
+    clipboard_palette().dark || clear_glass_active()
 }
 
 /// Follow the picker's key state while pinned. Liquid Glass chooses a passive appearance after the
@@ -1206,8 +1215,13 @@ pub(crate) fn picker_backdrop_options() -> crate::glass::BackdropOptions {
 /// It keeps the same elevation as the picker: the pair reads as one group only while both cast the
 /// same depth, and the detail sits on the same desktop edge. It has no outline request of its own --
 /// the shared installer's rule applies unchanged (frost/opaque stroke, Liquid Glass rim).
-pub(crate) const fn detail_backdrop_options() -> crate::glass::BackdropOptions {
-    crate::glass::BackdropOptions::new(Some(crate::glass::INACTIVE_GLASS_COMPENSATION_ALPHA))
+pub(crate) fn detail_backdrop_options() -> crate::glass::BackdropOptions {
+    let alpha = if clear_glass_active() {
+        0
+    } else {
+        crate::glass::INACTIVE_GLASS_COMPENSATION_ALPHA
+    };
+    crate::glass::BackdropOptions::new(Some(alpha))
         .with_elevation(Some(crate::theme::ELEVATION_HIGH))
 }
 
@@ -1223,6 +1237,9 @@ pub(crate) unsafe fn apply_glass_properties() {
     }
     if let Some(backdrop) = *PICKER_BACKDROP.lock().unwrap() {
         crate::glass::apply_live_properties(backdrop, picker_backdrop_options());
+    }
+    if let Some(veil) = *PICKER_PANEL_VEIL.lock().unwrap() {
+        let _: () = msg_send![veil.0, setHidden: picker_panel_veil_hidden()];
     }
     if let Some(backdrop) = *DETAIL_BACKDROP.lock().unwrap() {
         crate::glass::apply_live_properties(backdrop, detail_backdrop_options());
@@ -1293,7 +1310,7 @@ pub(crate) unsafe fn apply_theme() {
     // The panel wash is a light-mode-only surface; it is always installed, so a switch to or
     // from dark only toggles visibility.
     if let Some(veil) = *PICKER_PANEL_VEIL.lock().unwrap() {
-        let _: () = msg_send![veil.0, setHidden: clipboard_palette().dark];
+        let _: () = msg_send![veil.0, setHidden: picker_panel_veil_hidden()];
     }
     if let Some(buttons) = *CLEAR_HISTORY_ACTION_BUTTONS.lock().unwrap() {
         for button in buttons {
@@ -1576,7 +1593,7 @@ pub(super) unsafe fn ensure_picker_window() {
     if !veil_layer.is_null() {
         crate::ffi::layer_set_background(veil_layer, crate::ffi::hex_to_cg_color(0xFFFF_FF1F));
     }
-    let _: () = msg_send![veil, setHidden: clipboard_palette().dark];
+    let _: () = msg_send![veil, setHidden: picker_panel_veil_hidden()];
     // The veil is the first subview installed, so a plain addSubview already
     // puts it under everything the panel builds afterwards.
     let _: () = msg_send![content_parent, addSubview: veil];

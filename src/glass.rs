@@ -464,15 +464,13 @@ unsafe fn build_backdrop(
             let _: () = msg_send![glass, setAlphaValue: tuning.opacity];
             let blur_radius = tuning.blur_radius;
             let blur_saturation = tuning.saturation;
-            let underlay_active = blur_radius > 0.0;
             // `_variant` is private, and forcing 0 is not the same as leaving it alone: measured, a glass
             // view with `_variant` set to 0 renders as a transparent, unblurred overlay, while the system's
             // own Command+Tab look (and alt-tab-macos's `.regular` look, which never sets `_variant`) blurs.
             // So the property is only touched when a variant is asked for explicitly, which today means the
             // development-only `--glass-variant=`; the shipped path leaves the system's own choice alone.
             if crate::dev_flags::value("glass-variant").is_some() {
-                let variant = if underlay_active { 19 } else { tuning.variant };
-                apply_glass_variant(glass, variant);
+                apply_glass_variant(glass, tuning.variant);
             }
             // Keep a stable, non-clipping host in both looks. Live regular/clear changes can then
             // add or remove the owned blur layer without rebuilding content or touching system layers.
@@ -544,7 +542,6 @@ unsafe fn build_backdrop(
             };
 
             let _: () = msg_send![glass, setContentView: content];
-            sync_clear_veil(content);
             // Clip application content independently of the system's edge rendering.
             let _: () = msg_send![glass, setWantsLayer: true];
             let glass_layer: *mut AnyObject = msg_send![glass, layer];
@@ -866,10 +863,19 @@ const BACKDROP_BLUR_RADIUS: f64 = 12.0;
 /// purple), and multiplying the strength by 255 twice (the alpha collapsed to 20%).
 const GLASS_TINT_LIGHT: &str = "eeeeee66";
 const GLASS_TINT_DARK: &str = "1c1c1e99";
-const CLEAR_GLASS_TINT_LIGHT: &str = "eeeeee00";
+const CLEAR_GLASS_TINT_LIGHT: &str = "eeeeee33";
 const CLEAR_GLASS_TINT_DARK: &str = "1c1c1e33";
-pub(crate) const CLEAR_GLASS_BLUR_RADIUS: f64 = 54.0;
-pub(crate) const CLEAR_GLASS_SATURATION: f64 = 1.78;
+pub(crate) const REGULAR_GLASS_BLUR_RADIUS: f64 = 16.0;
+
+/// The owned blur a style adds beneath the system glass. `regular` is the frosted look; `clear` carries
+/// no owned blur. Unknown values follow the regular fallback, exactly as `glass_style_index` maps them.
+pub(crate) fn default_glass_blur_radius(style: &str) -> f64 {
+    if style == "clear" {
+        0.0
+    } else {
+        REGULAR_GLASS_BLUR_RADIUS
+    }
+}
 
 fn glass_tint_for_style(style: &str, dark: bool) -> &'static str {
     match (style == "clear", dark) {
@@ -2044,18 +2050,12 @@ pub(crate) unsafe fn apply_live_properties(backdrop: InstalledBackdrop, options:
         let _: () = msg_send![glass.0, setStyle: style];
         let _: () = msg_send![glass.0, setTintColor: tint];
         let _: () = msg_send![glass.0, setAlphaValue: tuning.opacity];
-        sync_clear_veil(backdrop.content_parent);
         let blur_radius = tuning.blur_radius;
         let blur_saturation = tuning.saturation;
         // Match construction: live refreshes must preserve the system variant unless
         // the private development override was explicitly requested.
         if crate::dev_flags::value("glass-variant").is_some() {
-            let variant = if blur_radius > 0.0 {
-                19
-            } else {
-                tuning.variant
-            };
-            apply_glass_variant(glass.0, variant);
+            apply_glass_variant(glass.0, tuning.variant);
         }
         // The blur underlay belongs on the material hierarchy, not on the window's content view: with a
         // shadow carrier installed the content view is the carrier, and `apply_blur_underlay` inserts a
@@ -2196,7 +2196,7 @@ unsafe fn make_ca_filter(filter_type: &str) -> *mut AnyObject {
     filter
 }
 
-const OWNED_BLUR_LAYER_NAME: &str = "OhMyTabClearBlur";
+const OWNED_BLUR_LAYER_NAME: &str = "OhMyTabGlassBlur";
 
 unsafe fn owned_blur_layers(parent: *mut AnyObject) -> Vec<*mut AnyObject> {
     let layers: *mut AnyObject = msg_send![parent, sublayers];
@@ -2530,38 +2530,6 @@ pub(crate) unsafe fn floor_veil_count(parent: *mut AnyObject) -> usize {
         .count()
 }
 
-fn clear_veil_enabled(style: &str, dark: bool) -> bool {
-    style == "clear" && !dark
-}
-
-unsafe fn sync_clear_veil(parent: *mut AnyObject) {
-    if parent.is_null() {
-        return;
-    }
-    let candidate: *mut AnyObject = msg_send![parent, viewWithTag: FLOOR_VEIL_TAG];
-    let existing = if !candidate.is_null() {
-        let owner: *mut AnyObject = msg_send![candidate, superview];
-        if owner == parent {
-            candidate
-        } else {
-            std::ptr::null_mut()
-        }
-    } else {
-        std::ptr::null_mut()
-    };
-    if clear_veil_enabled(
-        &crate::config::effective_glass_style(),
-        crate::theme::resolved_is_dark(),
-    ) {
-        if existing.is_null() {
-            let bounds: NSRect = msg_send![parent, bounds];
-            install_floor_veil(parent, bounds.size, FrostVeil::Gradient);
-        }
-    } else if !existing.is_null() {
-        let _: () = msg_send![existing, removeFromSuperview];
-    }
-}
-
 unsafe fn sync_floor_veil(parent: *mut AnyObject) {
     if parent.is_null() {
         return;
@@ -2775,11 +2743,11 @@ mod tests {
             let unrelated: *mut AnyObject = msg_send![class!(CALayer), layer];
             let _: () = msg_send![parent, addSublayer: unrelated];
             let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(640.0, 420.0));
-            super::sync_blur_layer(parent, super::CLEAR_GLASS_BLUR_RADIUS, 1.0, 32.0, frame);
+            super::sync_blur_layer(parent, super::REGULAR_GLASS_BLUR_RADIUS, 1.0, 32.0, frame);
             let first = super::owned_blur_layers(parent);
             assert_eq!(first.len(), 1);
             for _ in 0..8 {
-                super::sync_blur_layer(parent, super::CLEAR_GLASS_BLUR_RADIUS, 1.0, 32.0, frame);
+                super::sync_blur_layer(parent, super::REGULAR_GLASS_BLUR_RADIUS, 1.0, 32.0, frame);
                 assert_eq!(super::owned_blur_layers(parent), first);
             }
             let layers: *mut AnyObject = msg_send![parent, sublayers];
@@ -2819,11 +2787,10 @@ mod tests {
             assert_eq!(regular >> 8, clear >> 8);
             assert!((clear & 0xFF) < (regular & 0xFF));
         }
-        assert_eq!(super::CLEAR_GLASS_BLUR_RADIUS, 54.0);
-        assert_eq!(super::CLEAR_GLASS_SATURATION, 1.78);
-        assert!(super::clear_veil_enabled("clear", false));
-        assert!(!super::clear_veil_enabled("regular", false));
-        assert!(!super::clear_veil_enabled("clear", true));
+        assert_eq!(super::REGULAR_GLASS_BLUR_RADIUS, 16.0);
+        assert_eq!(super::default_glass_blur_radius("clear"), 0.0);
+        assert_eq!(super::default_glass_blur_radius("regular"), 16.0);
+        assert_eq!(super::default_glass_blur_radius("system"), 16.0);
     }
 
     /// Only `clear` selects the clear style. Everything else -- including the `system` value an earlier
