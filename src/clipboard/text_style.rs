@@ -396,7 +396,15 @@ unsafe fn set_header_orb_surface(button: *mut AnyObject, active: bool, hovered: 
     if layer.is_null() {
         return;
     }
-    let fill = if palette.dark {
+    let fill = if crate::glass::clear_liquid_glass_active() {
+        match (palette.dark, active, hovered) {
+            (true, true, _) | (true, _, true) => 0xFFFF_FF4D,
+            (true, false, false) => 0xFFFF_FF33,
+            (false, true, _) => 0xFFFF_FF99,
+            (false, false, true) => 0xFFFF_FF7A,
+            (false, false, false) => 0xFFFF_FF61,
+        }
+    } else if palette.dark {
         if active || hovered {
             palette.hover_bg
         } else {

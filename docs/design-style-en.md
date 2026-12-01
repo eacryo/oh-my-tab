@@ -281,6 +281,13 @@ The floating panels (switcher, clipboard, keystroke display) offer three materia
 Material only ever changes which surface sits behind the panel content — text colors, spacing,
 radius, and the palette remain exactly as specified here.
 
+**Glass nested in glass does not blur again.** Header capsules, orb buttons and embedded glass popovers use
+the clear glass style even when the panel itself is regular: the panel behind them is already the material,
+so a second frosted layer would read as an opaque patch. Their surfaces are faint owned fills instead. In the
+clear panel look those fills are strengthened (the search field is 38% white resting and 58% focused in light
+mode, 20%/30% in dark mode) so the controls keep a readable silhouette without re-adding a panel-wide veil or
+blur. Live clear/regular switches restyle those fills in place.
+
 **The frost's light-mode brightness floor.** Frost composites the desktop through itself, so its own
 surface follows the backdrop: over a dark desktop it lands in the mid-luminance band, where light-mode
 `accent` (`#2F6FED`, WCAG relative luminance 0.18) sits — a selection rim drawn on such a surface

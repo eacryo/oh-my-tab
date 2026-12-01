@@ -11,8 +11,7 @@ static PICKER_PANEL_VEIL: MainThreadSlot<Option<ObjPtr>> = unsafe { MainThreadSl
 static PICKER_GLASS_INACTIVE: AtomicBool = AtomicBool::new(false);
 
 fn clear_glass_active() -> bool {
-    crate::glass::PanelMaterial::effective() == crate::glass::PanelMaterial::LiquidGlass
-        && crate::config::effective_glass_style() == "clear"
+    crate::glass::clear_liquid_glass_active()
 }
 
 fn picker_inactive_compensation_alpha() -> u32 {
@@ -1241,6 +1240,21 @@ pub(crate) unsafe fn apply_glass_properties() {
     if let Some(veil) = *PICKER_PANEL_VEIL.lock().unwrap() {
         let _: () = msg_send![veil.0, setHidden: picker_panel_veil_hidden()];
     }
+    // Nested chrome carries no blur of its own, so its fills are part of the glass-on-glass
+    // material hierarchy and must follow live clear/regular switches too.
+    if let Some(search) = *SEARCH_FIELD.lock().unwrap() {
+        style_search_field(search.0, false);
+    }
+    for button in [
+        *PICKER_OPTIONS_ORB.lock().unwrap(),
+        *PICKER_PIN_BUTTON.lock().unwrap(),
+        *PICKER_PAUSE_BUTTON.lock().unwrap(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        set_settings_button_style(button.0, false);
+    }
     if let Some(backdrop) = *DETAIL_BACKDROP.lock().unwrap() {
         crate::glass::apply_live_properties(backdrop, detail_backdrop_options());
     }
@@ -1395,6 +1409,10 @@ unsafe fn install_glass_chrome(
             let glass: *mut AnyObject = msg_send![cls, alloc];
             let glass: *mut AnyObject = msg_send![glass, initWithFrame: frame];
             let _: () = msg_send![glass, setCornerRadius: radius];
+            // Nested glass must not frost the panel a second time: the panel behind it is already
+            // the material, so the chrome uses the clear style and lets the child's own faint fill
+            // carry its surface while the system still draws the edge specular.
+            let _: () = msg_send![glass, setStyle: 1i64];
             let _: () = msg_send![child, setAutoresizingMask: 18u64];
             let _: () = msg_send![glass, setContentView: child];
             let _: () = msg_send![host, addSubview: glass];

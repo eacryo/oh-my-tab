@@ -966,6 +966,13 @@ pub(crate) fn glass_style_index(style: &str) -> i64 {
     }
 }
 
+/// Whether the panel is Liquid Glass in the transmissive clear look. Nested chrome uses this to
+/// strengthen only its own faint fills; it never re-adds blur or a panel-wide veil.
+pub(crate) fn clear_liquid_glass_active() -> bool {
+    PanelMaterial::effective() == PanelMaterial::LiquidGlass
+        && crate::config::effective_glass_style() == "clear"
+}
+
 pub(crate) fn frost_material() -> i64 {
     // Development channel: `--frost-material=<N>` picks another of NSVisualEffectView's semantic
     // materials for one launch (5 menu, 6 popover, 7 sidebar, 10 header, 11 sheet, 12 window,
@@ -1797,6 +1804,10 @@ pub(crate) unsafe fn install_plain_glass_backdrop(
     let glass: *mut AnyObject = msg_send![cls, alloc];
     let glass: *mut AnyObject = msg_send![glass, initWithFrame: frame];
     let _: () = msg_send![glass, setCornerRadius: corner_radius];
+    // Embedded glass sits on an already-material panel. It uses the clear style even when the panel
+    // itself is regular, because a second frosted layer would read as an opaque patch rather than as
+    // content nested in glass.
+    let _: () = msg_send![glass, setStyle: 1i64];
     let _: () = msg_send![glass, setAutoresizingMask: 18u64];
     let _: () = msg_send![host, addSubview: glass];
     release_obj(glass);

@@ -530,9 +530,14 @@ const PICKER_ROW_SELECTED_LIGHT: u32 = 0x5C52_4829;
 const PICKER_ROW_HOVER_LIGHT: u32 = 0x5C52_481A;
 /// Hairline separators (footer top line and friends): `rgba(52, 42, 30, 0.09)`.
 const PICKER_HAIRLINE_LIGHT: u32 = 0x342A_1E17;
-/// Search field fill: `rgba(255, 255, 255, 0.38)`, focused `rgba(255, 255, 255, 0.58)`.
+/// Search field fill on frosted materials. Clear glass strengthens the same surface without
+/// adding blur: light 38%/58% white, dark 20%/30% white.
 const PICKER_FIELD_BG_LIGHT: u32 = 0xFFFF_FF26;
 const PICKER_FIELD_BG_FOCUS_LIGHT: u32 = 0xFFFF_FF38;
+const PICKER_FIELD_BG_CLEAR_LIGHT: u32 = 0xFFFF_FF61;
+const PICKER_FIELD_BG_FOCUS_CLEAR_LIGHT: u32 = 0xFFFF_FF94;
+const PICKER_FIELD_BG_CLEAR_DARK: u32 = 0xFFFF_FF33;
+const PICKER_FIELD_BG_FOCUS_CLEAR_DARK: u32 = 0xFFFF_FF4D;
 /// The glass edge / field border: `rgba(255, 255, 255, 0.5)`, focused `rgba(255, 255, 255, 0.86)`.
 const PICKER_GLASS_LINE_LIGHT: u32 = 0xFFFF_FF80;
 /// The mock's emphasis colour `#2f6fed`.
@@ -570,6 +575,14 @@ fn picker_hairline() -> u32 {
 /// Search field fill, by focus state (the mock strengthens the fill on focus).
 fn picker_field_fill(focused: bool) -> u32 {
     let palette = clipboard_palette();
+    if crate::glass::clear_liquid_glass_active() {
+        return match (palette.dark, focused) {
+            (true, true) => PICKER_FIELD_BG_FOCUS_CLEAR_DARK,
+            (true, false) => PICKER_FIELD_BG_CLEAR_DARK,
+            (false, true) => PICKER_FIELD_BG_FOCUS_CLEAR_LIGHT,
+            (false, false) => PICKER_FIELD_BG_CLEAR_LIGHT,
+        };
+    }
     if palette.dark {
         palette.field_bg
     } else if focused {
