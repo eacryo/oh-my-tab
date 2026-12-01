@@ -276,7 +276,7 @@ The floating panels (switcher, clipboard, keystroke display) offer three materia
 | --- | --- | --- |
 | `liquid-glass` (default) | `NSGlassEffectView`, `glass_style` sub-option | Degrades to frost on macOS < 26 |
 | `frost` | `NSVisualEffectView`, behind-window, a material pinned per mode (`hudWindow` 13 in light, legacy `ultraDark` 9 in dark); it paints no surface of its own | Neutral system blur; the glass sub-options do not apply |
-| `opaque` | `window_bg` fill, no blur | Also the forced fallback while the system's Reduce Transparency accessibility setting is on |
+| `opaque` | `window_bg` fill, no blur | Also the forced fallback while either the system's Reduce Transparency or Increase Contrast accessibility setting is on |
 
 Material only ever changes which surface sits behind the panel content — text colors, spacing,
 radius, and the palette remain exactly as specified here.

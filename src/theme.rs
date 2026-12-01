@@ -1343,6 +1343,20 @@ pub(crate) fn reduce_transparency_enabled() -> bool {
         }
 }
 
+/// Whether the system's Increase Contrast accessibility setting asks apps to strengthen their
+/// surfaces. Queried on demand for the same reason as Reduce Transparency: panel material is
+/// resolved when a backdrop is built and re-synced when a panel is shown.
+pub(crate) fn increase_contrast_enabled() -> bool {
+    let forced = crate::dev_flags::enabled("increase-contrast");
+    forced
+        || unsafe {
+            let workspace: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
+            !workspace.is_null()
+                && msg_send![workspace, respondsToSelector: objc2::sel!(accessibilityDisplayShouldIncreaseContrast)]
+                && msg_send![workspace, accessibilityDisplayShouldIncreaseContrast]
+        }
+}
+
 pub(crate) const fn animation_allowed(system_reduce_motion: bool, forced: bool) -> bool {
     !system_reduce_motion && !forced
 }

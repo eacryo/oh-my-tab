@@ -234,7 +234,7 @@ disabled `#7E7B83` 3.52:1；primary `#1D1C1A` 14.41:1；secondary `#4F4C48` 7.23
 | --- | --- | --- |
 | `liquid-glass`(默认) | `NSGlassEffectView`,`glass_style`/`glass_tint` 子选项 | macOS < 26 退化为磨砂 |
 | `frost` | `NSVisualEffectView`,behind-window,材质按模式钉死(浅色 `hudWindow` 13、深色 `ultraDark` 9),自身不铺任何表面 | 中性系统模糊;玻璃子选项不适用 |
-| `opaque` | `window_bg` 填充,无模糊 | 系统开启「减弱透明度」时也是强制回退项 |
+| `opaque` | `window_bg` 填充,无模糊 | 系统开启「减弱透明度」或「增强对比度」时都是强制回退项 |
 
 材质只改变面板内容背后的表面——文字颜色、间距、圆角与调色板完全遵循本文其余部分。
 

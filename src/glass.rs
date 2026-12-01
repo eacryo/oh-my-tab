@@ -361,16 +361,33 @@ impl PanelMaterial {
     }
 
     /// The material a new backdrop should use right now: the configured one with the two
-    /// runtime overrides applied — the system's reduce-transparency accessibility setting
-    /// forces opaque, and Liquid Glass degrades to frost where NSGlassEffectView does not
+    /// runtime overrides applied — the system's reduce-transparency or increase-contrast
+    /// accessibility settings force opaque, and Liquid Glass degrades to frost where NSGlassEffectView does not
     /// exist. `build_backdrop` installs exactly this, so show-time syncs can compare
     /// `InstalledBackdrop::material` against it without oscillating.
     pub(crate) fn effective() -> Self {
-        if crate::theme::reduce_transparency_enabled() {
+        Self::with_accessibility(
+            Self::from_config_value(&crate::config::effective_panel_material()),
+            AnyClass::get(c"NSGlassEffectView").is_some(),
+            crate::theme::reduce_transparency_enabled(),
+            crate::theme::increase_contrast_enabled(),
+        )
+    }
+
+    /// Pure material fallback. Increase Contrast takes the same opaque fallback as Reduce
+    /// Transparency: translucent glass cannot guarantee the strengthened separation the setting
+    /// asks for, while opaque panels keep the ordinary high-contrast outline and ink tokens.
+    pub(crate) fn with_accessibility(
+        configured: Option<Self>,
+        glass_supported: bool,
+        reduce_transparency: bool,
+        increase_contrast: bool,
+    ) -> Self {
+        if reduce_transparency || increase_contrast {
             return Self::Opaque;
         }
-        match Self::from_config_value(&crate::config::effective_panel_material()) {
-            Some(Self::LiquidGlass) if AnyClass::get(c"NSGlassEffectView").is_none() => Self::Frost,
+        match configured {
+            Some(Self::LiquidGlass) if !glass_supported => Self::Frost,
             other => other.unwrap_or(Self::LiquidGlass),
         }
     }
@@ -2832,6 +2849,29 @@ mod tests {
             super::BackdropOptions::new(Some(crate::glass::INACTIVE_GLASS_COMPENSATION_ALPHA))
                 .compensation_alpha,
             Some(crate::glass::INACTIVE_GLASS_COMPENSATION_ALPHA)
+        );
+    }
+
+    #[test]
+    fn accessibility_contrast_fallbacks_force_opaque_material() {
+        use super::PanelMaterial as M;
+        for configured in [Some(M::LiquidGlass), Some(M::Frost), Some(M::Opaque), None] {
+            assert_eq!(
+                M::with_accessibility(configured, true, true, false),
+                M::Opaque
+            );
+            assert_eq!(
+                M::with_accessibility(configured, true, false, true),
+                M::Opaque
+            );
+        }
+        assert_eq!(
+            M::with_accessibility(Some(M::LiquidGlass), true, false, false),
+            M::LiquidGlass
+        );
+        assert_eq!(
+            M::with_accessibility(Some(M::LiquidGlass), false, false, false),
+            M::Frost
         );
     }
 
