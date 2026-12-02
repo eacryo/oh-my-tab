@@ -1253,13 +1253,15 @@ pub(crate) unsafe fn apply_glass_properties() {
     }
     for button in [
         *PICKER_OPTIONS_ORB.lock().unwrap(),
-        *PICKER_PIN_BUTTON.lock().unwrap(),
         *PICKER_PAUSE_BUTTON.lock().unwrap(),
     ]
     .into_iter()
     .flatten()
     {
         set_settings_button_style(button.0, false);
+    }
+    if let Some(button) = *PICKER_PIN_BUTTON.lock().unwrap() {
+        set_pin_button_style(button.0, super::is_pinned(), false);
     }
     if let Some(backdrop) = *DETAIL_BACKDROP.lock().unwrap() {
         crate::glass::apply_live_properties(backdrop, detail_backdrop_options());
