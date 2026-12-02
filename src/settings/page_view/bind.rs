@@ -64,6 +64,7 @@ fn settings_ui_slot(ui: &mut SettingsUi, field: ControlField) -> Option<&mut *mu
         ControlField::Theme => &mut ui.theme,
         ControlField::PanelMaterial => &mut ui.panel_material,
         ControlField::GlassStyle => &mut ui.glass_style,
+        ControlField::GlassTintEnabled => &mut ui.glass_tint_enabled,
         ControlField::Locale => &mut ui.locale,
         ControlField::LogLevel => &mut ui.log_level,
         ControlField::LaunchAtLogin => &mut ui.launch_at_login,
@@ -257,6 +258,7 @@ pub(super) fn settings_ui_slot_present(field: ControlField) -> bool {
         ControlField::Theme
             | ControlField::PanelMaterial
             | ControlField::GlassStyle
+            | ControlField::GlassTintEnabled
             | ControlField::Locale
             | ControlField::LogLevel
             | ControlField::LaunchAtLogin

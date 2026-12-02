@@ -21,6 +21,45 @@ pub(crate) const CLIPBOARD_PANEL_RADIUS: f64 = 32.0;
 /// AppKit darkens Liquid Glass in passive panels; this alpha matches the clipboard detail panel.
 pub(crate) const INACTIVE_GLASS_COMPENSATION_ALPHA: u32 = 0x99;
 
+/// The regular look's veil strength for a passive panel in the legacy readable treatment: enough to
+/// keep the bare panel from the passive murk, translucent enough that the glass still reads.
+pub(crate) const PASSIVE_REGULAR_COMPENSATION_ALPHA: u32 = 0x60;
+
+/// The compensation veil for a panel that never becomes key (the keystroke HUD, the Dock preview)
+/// when the legacy readable treatment is enabled. Clear glass carries no alpha even there; its
+/// readability comes from the high-blur underlay and light-mode veil. Regular keeps the tint's RGB at
+/// a partial lift -- full strength covered the panel in an opaque fill, which is what read as "no glass".
+pub(crate) fn passive_glass_compensation_tint(style: &str, dark: bool) -> u32 {
+    let tint = if dark {
+        crate::theme::HUD_GLASS_COMPENSATION_DARK
+    } else {
+        crate::theme::HUD_GLASS_COMPENSATION_LIGHT
+    };
+    if glass_style_index(style) == 1 {
+        tint & 0xFFFF_FF00
+    } else {
+        (tint & 0xFFFF_FF00) | PASSIVE_REGULAR_COMPENSATION_ALPHA
+    }
+}
+
+pub(crate) fn passive_glass_compensation_tint_current(style: &str, dark: bool) -> u32 {
+    passive_glass_compensation_tint(style, dark)
+}
+
+/// Passive panels keep AppKit's inactive glass appearance in the legacy readable treatment. Only pure
+/// clear forces the active appearance: regular must remain the master's passive treatment in both tint
+/// states, while clear's tint-off edge lensing should not come at the cost of the inactive wash.
+fn passive_panel_active_appearance_with_tint(style: &str, tint_enabled: bool) -> bool {
+    style == "clear" && !tint_enabled
+}
+
+pub(crate) fn passive_panel_active_appearance() -> bool {
+    passive_panel_active_appearance_with_tint(
+        &crate::config::effective_glass_style(),
+        glass_tint_enabled(),
+    )
+}
+
 /// The lensing mode small passive Liquid Glass surfaces use. The independent probe shows mode 3 is
 /// the one that restores the bent/reflected edge on a 54pt strip; lower modes are visibly weaker.
 pub(crate) const PASSIVE_GLASS_CONTENT_LENSING: i64 = 3;
@@ -140,6 +179,8 @@ const FROST_MATERIAL_LIGHT: i64 = 13; // hudWindow
 pub(crate) struct BackdropOptions {
     /// Liquid Glass darkens in passive panels; this alpha matches the clipboard detail panel.
     pub(crate) compensation_alpha: Option<u32>,
+    /// Optional RGB for passive compensation when the panel never becomes key.
+    pub(crate) compensation_tint: Option<u32>,
     /// The panel's declared elevation. `None` means the panel casts no shadow, and no shadow carrier is
     /// built at all -- so the material keeps the hierarchy it had before the carrier existed, which is
     /// what makes `--panel-shadow=off` a true baseline for the blur-retention measurement rather than a
@@ -169,6 +210,7 @@ impl BackdropOptions {
     pub(crate) const fn new(compensation_alpha: Option<u32>) -> Self {
         Self {
             compensation_alpha,
+            compensation_tint: None,
             elevation: None,
             native_glass_edge: false,
             content_lensing: None,
@@ -197,6 +239,11 @@ impl BackdropOptions {
 
     pub(crate) const fn with_content_lensing(mut self, lensing: i64) -> Self {
         self.content_lensing = Some(lensing);
+        self
+    }
+
+    pub(crate) const fn with_compensation_tint(mut self, tint: u32) -> Self {
+        self.compensation_tint = Some(tint);
         self
     }
 }
@@ -379,8 +426,9 @@ impl PanelMaterial {
 }
 
 /// The passive-panel material in force now, including the accessibility fallback. Passive panels use
-/// the same material as active ones; their non-key appearance is corrected through the active glass
-/// appearance and content lensing rather than by substituting another material.
+/// the same material as active ones; the legacy readable treatment corrects their non-key appearance
+/// through its compensation veil, while pure tint-off clear uses the active glass appearance and
+/// content lensing rather than substituting another material.
 pub(crate) fn passive_panel_material() -> PanelMaterial {
     PanelMaterial::effective()
 }
@@ -740,12 +788,18 @@ unsafe fn build_backdrop(
             let _: () = msg_send![content, setAutoresizingMask: 18u64];
 
             let (compensation_view, compensation_layer) = if let Some(alpha) = compensation_alpha {
-                install_compensation_fill(content, size, tint_hex, alpha)
+                install_compensation_fill(
+                    content,
+                    size,
+                    options.compensation_tint.unwrap_or(tint_hex),
+                    alpha,
+                )
             } else {
                 (None, None)
             };
 
             let _: () = msg_send![glass, setContentView: content];
+            sync_clear_veil(content);
             // Clip application content independently of the system's edge rendering.
             let _: () = msg_send![glass, setWantsLayer: true];
             let glass_layer: *mut AnyObject = msg_send![glass, layer];
@@ -835,7 +889,12 @@ unsafe fn build_backdrop(
             )];
             let _: () = msg_send![content, setAutoresizingMask: 18u64];
             let (compensation_view, compensation_layer) = if let Some(alpha) = compensation_alpha {
-                install_compensation_fill(content, size, tint_hex, alpha)
+                install_compensation_fill(
+                    content,
+                    size,
+                    options.compensation_tint.unwrap_or(tint_hex),
+                    alpha,
+                )
             } else {
                 (None, None)
             };
@@ -1086,19 +1145,48 @@ const BACKDROP_BLUR_RADIUS: f64 = 12.0;
 /// purple), and multiplying the strength by 255 twice (the alpha collapsed to 20%).
 const GLASS_TINT_LIGHT: &str = "eeeeee66";
 const GLASS_TINT_DARK: &str = "1c1c1e99";
-const CLEAR_GLASS_TINT_LIGHT: &str = "eeeeee33";
+const CLEAR_GLASS_TINT_LIGHT: &str = "eeeeee00";
 const CLEAR_GLASS_TINT_DARK: &str = "1c1c1e33";
 pub(crate) const REGULAR_GLASS_BLUR_RADIUS: f64 = 16.0;
 pub(crate) const CLEAR_GLASS_BLUR_RADIUS: f64 = 4.0;
+pub(crate) const LEGACY_CLEAR_GLASS_BLUR_RADIUS: f64 = 54.0;
+pub(crate) const LEGACY_CLEAR_GLASS_SATURATION: f64 = 1.78;
 
-/// The owned blur a style adds beneath the system glass. `regular` is the frosted look; `clear` carries
-/// only enough blur to soften fine text without turning transmissive glass into frost. Unknown values
+pub(crate) fn glass_tint_enabled() -> bool {
+    crate::config::CONFIG
+        .read()
+        .unwrap()
+        .appearance
+        .glass_tint_enabled
+}
+
+/// The owned blur a style adds beneath the system glass. `regular` is the frosted look. With the
+/// glass tint off, `clear` carries only enough blur to soften fine text without turning transmissive
+/// glass into frost; with it on, clear takes the legacy high-blur readability treatment. Unknown values
 /// follow the regular fallback, exactly as `glass_style_index` maps them.
-pub(crate) fn default_glass_blur_radius(style: &str) -> f64 {
+pub(crate) fn default_glass_blur_radius_with_tint(style: &str, tint_enabled: bool) -> f64 {
     if style == "clear" {
-        CLEAR_GLASS_BLUR_RADIUS
+        if tint_enabled {
+            LEGACY_CLEAR_GLASS_BLUR_RADIUS
+        } else {
+            CLEAR_GLASS_BLUR_RADIUS
+        }
     } else {
         REGULAR_GLASS_BLUR_RADIUS
+    }
+}
+
+pub(crate) fn default_glass_blur_radius(style: &str) -> f64 {
+    default_glass_blur_radius_with_tint(style, glass_tint_enabled())
+}
+
+/// Saturation follows the same split as the blur: the legacy readable clear used a stronger,
+/// saturated frost-like underlay, while the pure clear leaves the backdrop's colour alone.
+pub(crate) fn default_glass_saturation_with_tint(style: &str, tint_enabled: bool) -> f64 {
+    if style == "clear" && tint_enabled {
+        LEGACY_CLEAR_GLASS_SATURATION
+    } else {
+        1.0
     }
 }
 
@@ -1145,6 +1233,14 @@ pub(crate) const FROST_FLOOR_ALPHA: f64 = 0.4;
 /// the panel content that shares this view tree.
 const FLOOR_VEIL_TAG: isize = 0xF10A;
 
+fn tint_hex_with_enabled(hex: u32, style: &str, enabled: bool) -> u32 {
+    if enabled || style != "clear" {
+        hex
+    } else {
+        hex & 0xFFFF_FF00
+    }
+}
+
 /// The tint for the *resolved* mode.
 pub(crate) fn resolved_glass_tint_hex() -> u32 {
     // Development channel: `--glass-tint=<rrggbbaa>` explores the veil without a rebuild. Only a
@@ -1155,11 +1251,9 @@ pub(crate) fn resolved_glass_tint_hex() -> u32 {
             return parsed;
         }
     }
-    let hex = glass_tint_for_style(
-        &crate::config::effective_glass_style(),
-        crate::theme::resolved_is_dark(),
-    );
-    crate::config::parse_hex8(hex)
+    let style = crate::config::effective_glass_style();
+    let hex = glass_tint_for_style(&style, crate::theme::resolved_is_dark());
+    tint_hex_with_enabled(crate::config::parse_hex8(hex), &style, glass_tint_enabled())
 }
 
 /// The `NSGlassEffectViewStyle` for a configured look: `clear` is 1, anything else `regular` (0).
@@ -1756,16 +1850,12 @@ unsafe fn draw_panel_bevel(view: *mut AnyObject) {
     for hex in [fill, shade, key] {
         let _: () = msg_send![colors, addObject: crate::ffi::hex_to_ns_color(hex)];
     }
-    let locations: *mut AnyObject = msg_send![class!(NSMutableArray), array];
-    for location in [0.0f64, 0.55, 1.0] {
-        let number: *mut AnyObject = msg_send![class!(NSNumber), numberWithDouble: location];
-        let _: () = msg_send![locations, addObject: number];
-    }
+    let location_values = [0.0f64, 0.55, 1.0];
     let color_space: *mut AnyObject = msg_send![class!(NSColorSpace), deviceRGBColorSpace];
     let gradient: *mut AnyObject = msg_send![class!(NSGradient), alloc];
     let gradient: *mut AnyObject = msg_send![gradient,
         initWithColors: colors,
-        atLocations: locations,
+        atLocations: location_values.as_ptr(),
         colorSpace: color_space
     ];
     // 135 degrees runs from the lower-right fill light toward the upper-left key light. The ring
@@ -2302,6 +2392,7 @@ pub(crate) unsafe fn apply_live_properties(backdrop: InstalledBackdrop, options:
         {
             apply_glass_content_lensing(glass.0, lensing);
         }
+        sync_clear_veil(backdrop.content_parent);
         // The blur underlay belongs on the material hierarchy, not on the window's content view: with a
         // shadow carrier installed the content view is the carrier, and `apply_blur_underlay` inserts a
         // backdrop layer into whatever it is given.
@@ -2354,9 +2445,12 @@ pub(crate) unsafe fn apply_live_properties(backdrop: InstalledBackdrop, options:
         }
     }
     if let Some(layer) = backdrop.compensation_layer {
-        if let Some(alpha) = options.compensation_alpha {
-            set_compensation_tint(layer.0, tint_hex, alpha);
-        }
+        let alpha = options.compensation_alpha.unwrap_or(0);
+        set_compensation_tint(
+            layer.0,
+            options.compensation_tint.unwrap_or(tint_hex),
+            alpha,
+        );
     }
     // The outline is a palette token, not a material one, so it is the one decoration a live appearance
     // change has to recolour explicitly -- `panel_outline_color` picks the token per material and mode
@@ -2478,14 +2572,14 @@ pub(crate) unsafe fn apply_glass_content_lensing(glass: *mut AnyObject, lensing:
 /// that use this also override `hasActiveAppearance`/`_hasActiveAppearance`; the setter is still needed
 /// because AppKit keeps its own active-appearance state and can recompute it when activation or the
 /// Space changes.
-pub(crate) unsafe fn force_window_active_appearance(window: *mut AnyObject) {
+pub(crate) unsafe fn sync_window_active_appearance(window: *mut AnyObject, active: bool) {
     if window.is_null() {
         return;
     }
     let selector = objc2::sel!(_setHasActiveAppearance:);
     let responds: bool = msg_send![window, respondsToSelector: selector];
     if responds {
-        let _: () = msg_send![window, _setHasActiveAppearance: true];
+        let _: () = msg_send![window, _setHasActiveAppearance: active];
     }
 }
 
@@ -2854,6 +2948,45 @@ pub(crate) unsafe fn floor_veil_count(parent: *mut AnyObject) -> usize {
         .count()
 }
 
+/// Whether clear Liquid Glass carries the legacy light-mode readability veil. That veil is the large
+/// visual difference between the master's clear look and the pure transmissive clear; the tint switch
+/// therefore controls the veil as well as the tint's alpha.
+fn clear_veil_enabled_with_tint(style: &str, dark: bool, tint_enabled: bool) -> bool {
+    style == "clear" && !dark && tint_enabled
+}
+
+fn clear_veil_enabled(style: &str, dark: bool) -> bool {
+    clear_veil_enabled_with_tint(style, dark, glass_tint_enabled())
+}
+
+unsafe fn sync_clear_veil(parent: *mut AnyObject) {
+    if parent.is_null() {
+        return;
+    }
+    let candidate: *mut AnyObject = msg_send![parent, viewWithTag: FLOOR_VEIL_TAG];
+    let existing = if !candidate.is_null() {
+        let owner: *mut AnyObject = msg_send![candidate, superview];
+        if owner == parent {
+            candidate
+        } else {
+            std::ptr::null_mut()
+        }
+    } else {
+        std::ptr::null_mut()
+    };
+    if clear_veil_enabled(
+        &crate::config::effective_glass_style(),
+        crate::theme::resolved_is_dark(),
+    ) {
+        if existing.is_null() {
+            let bounds: NSRect = msg_send![parent, bounds];
+            install_floor_veil(parent, bounds.size, FrostVeil::Gradient);
+        }
+    } else if !existing.is_null() {
+        let _: () = msg_send![existing, removeFromSuperview];
+    }
+}
+
 unsafe fn sync_floor_veil(parent: *mut AnyObject) {
     if parent.is_null() {
         return;
@@ -3058,6 +3191,23 @@ mod tests {
     }
 
     #[test]
+    fn disabling_the_glass_tint_clears_only_clear_alpha() {
+        assert_eq!(
+            super::tint_hex_with_enabled(0xEEEE_EE66, "clear", true),
+            0xEEEE_EE66
+        );
+        assert_eq!(
+            super::tint_hex_with_enabled(0xEEEE_EE66, "clear", false),
+            0xEEEE_EE00
+        );
+        assert_eq!(
+            super::tint_hex_with_enabled(0xEEEE_EE66, "regular", false),
+            0xEEEE_EE66,
+            "regular remains the master's material in both tint states"
+        );
+    }
+
+    #[test]
     fn blur_refresh_reuses_its_layer_and_regular_removes_only_that_layer() {
         use objc2::runtime::AnyObject;
         use objc2::{class, msg_send};
@@ -3101,7 +3251,7 @@ mod tests {
     }
 
     #[test]
-    fn clear_glass_keeps_more_background_color_in_both_themes() {
+    fn clear_glass_splits_pure_and_legacy_readability_treatments() {
         for dark in [false, true] {
             let regular = crate::config::parse_hex8(super::glass_tint_for_style("regular", dark));
             let clear = crate::config::parse_hex8(super::glass_tint_for_style("clear", dark));
@@ -3110,9 +3260,63 @@ mod tests {
         }
         assert_eq!(super::REGULAR_GLASS_BLUR_RADIUS, 16.0);
         assert_eq!(super::CLEAR_GLASS_BLUR_RADIUS, 4.0);
-        assert_eq!(super::default_glass_blur_radius("clear"), 4.0);
-        assert_eq!(super::default_glass_blur_radius("regular"), 16.0);
+        assert_eq!(super::LEGACY_CLEAR_GLASS_BLUR_RADIUS, 54.0);
+        assert_eq!(super::LEGACY_CLEAR_GLASS_SATURATION, 1.78);
+        assert_eq!(
+            super::default_glass_blur_radius_with_tint("clear", false),
+            4.0
+        );
+        assert_eq!(
+            super::default_glass_blur_radius_with_tint("clear", true),
+            54.0
+        );
+        assert_eq!(
+            super::default_glass_blur_radius_with_tint("regular", false),
+            16.0
+        );
+        assert_eq!(
+            super::default_glass_blur_radius_with_tint("regular", true),
+            16.0
+        );
         assert_eq!(super::default_glass_blur_radius("system"), 16.0);
+        assert_eq!(
+            super::default_glass_saturation_with_tint("clear", false),
+            1.0
+        );
+        assert_eq!(
+            super::default_glass_saturation_with_tint("clear", true),
+            1.78
+        );
+        assert_eq!(
+            super::default_glass_saturation_with_tint("regular", true),
+            1.0
+        );
+        assert!(super::clear_veil_enabled_with_tint("clear", false, true));
+        assert!(!super::clear_veil_enabled_with_tint("clear", false, false));
+        assert!(!super::clear_veil_enabled_with_tint("clear", true, true));
+        assert!(!super::clear_veil_enabled_with_tint("regular", false, true));
+    }
+
+    #[test]
+    fn passive_panels_split_their_legacy_and_pure_recipes() {
+        assert!(!super::passive_panel_active_appearance_with_tint(
+            "clear", true
+        ));
+        assert!(super::passive_panel_active_appearance_with_tint(
+            "clear", false
+        ));
+        assert!(!super::passive_panel_active_appearance_with_tint(
+            "regular", false
+        ));
+        assert_eq!(super::PASSIVE_GLASS_CONTENT_LENSING, 3);
+        assert_eq!(super::PASSIVE_REGULAR_COMPENSATION_ALPHA, 0x60);
+        for dark in [false, true] {
+            let clear = super::passive_glass_compensation_tint("clear", dark);
+            let regular = super::passive_glass_compensation_tint("regular", dark);
+            assert_eq!(clear & 0xFF, 0, "clear's readability comes from blur/veil");
+            assert_eq!(regular & 0xFF, 0x60);
+            assert_eq!(regular >> 8, clear >> 8);
+        }
     }
 
     /// Only `clear` selects the clear style. Everything else -- including the `system` value an earlier

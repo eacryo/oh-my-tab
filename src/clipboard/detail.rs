@@ -15,7 +15,8 @@ fn clear_glass_active() -> bool {
 }
 
 fn picker_inactive_compensation_alpha() -> u32 {
-    if PICKER_GLASS_INACTIVE.load(Ordering::SeqCst) && !clear_glass_active() {
+    let pure_clear = clear_glass_active() && !crate::glass::glass_tint_enabled();
+    if PICKER_GLASS_INACTIVE.load(Ordering::SeqCst) && !pure_clear {
         crate::glass::INACTIVE_GLASS_COMPENSATION_ALPHA
     } else {
         0
@@ -23,7 +24,7 @@ fn picker_inactive_compensation_alpha() -> u32 {
 }
 
 fn picker_panel_veil_hidden() -> bool {
-    clipboard_palette().dark || clear_glass_active()
+    clipboard_palette().dark || (clear_glass_active() && !crate::glass::glass_tint_enabled())
 }
 
 /// The installed veil's actual visibility, for the panel smoke: the expectation above is a pure
@@ -1221,7 +1222,8 @@ pub(crate) fn picker_backdrop_options() -> crate::glass::BackdropOptions {
 /// same depth, and the detail sits on the same desktop edge. It has no outline request of its own --
 /// the shared installer's rule applies unchanged (frost/opaque stroke, Liquid Glass rim).
 pub(crate) fn detail_backdrop_options() -> crate::glass::BackdropOptions {
-    let alpha = if clear_glass_active() {
+    let pure_clear = clear_glass_active() && !crate::glass::glass_tint_enabled();
+    let alpha = if pure_clear {
         0
     } else {
         crate::glass::INACTIVE_GLASS_COMPENSATION_ALPHA

@@ -16,6 +16,7 @@ pub(super) enum ControlField {
     Theme,
     PanelMaterial,
     GlassStyle,
+    GlassTintEnabled,
     Locale,
     LogLevel,
     LaunchAtLogin,
@@ -901,6 +902,10 @@ fn apply_control_field(field: ControlField) {
                         _ => "regular",
                     }
                     .into();
+                }
+                ControlField::GlassTintEnabled => {
+                    let state: isize = msg_send![u.glass_tint_enabled, state];
+                    cfg.appearance.glass_tint_enabled = state == 1;
                 }
                 ControlField::Locale => {
                     let idx: isize = msg_send![u.locale, indexOfSelectedItem];
@@ -2326,6 +2331,12 @@ pub(crate) fn refresh_appearance_controls_from_config() {
             let _: () = msg_send![u.panel_material, selectItemAtIndex: material_idx];
             let glass_idx = crate::glass::glass_style_index(&cfg.appearance.glass_style) as isize;
             let _: () = msg_send![u.glass_style, selectItemAtIndex: glass_idx];
+            let tint_state = if cfg.appearance.glass_tint_enabled {
+                1isize
+            } else {
+                0isize
+            };
+            let _: () = msg_send![u.glass_tint_enabled, setState: tint_state];
             update_conditional_rows(u);
         });
     }

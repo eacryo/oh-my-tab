@@ -83,6 +83,16 @@ pub(super) fn general_page_view(input: &PageInput) -> PageView {
         .group(RowGroup::GlassStyle)
         .into_spec(),
     );
+    w.push(
+        switch(
+            "settings.row_glass_tint",
+            ControlField::GlassTintEnabled,
+            cfg.appearance.glass_tint_enabled,
+        )
+        .desc("settings.desc_glass_tint")
+        .group(RowGroup::GlassStyle)
+        .into_spec(),
+    );
     w.card("settings.header_language");
     let locales: Vec<String> = LOCALE_LABELS
         .iter()

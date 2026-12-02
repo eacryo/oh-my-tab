@@ -315,9 +315,11 @@ contract is shared; only the implementation is material-specific where a materia
 
 The clipboard picker, switcher and keystroke HUD follow the configured regular/clear glass style,
 both when created and during live settings changes. The two looks now separate the way their names
-promise: regular is the frosted look, adding a 16pt owned Gaussian blur underlay beneath the system glass;
-clear adds a 4pt owned blur and no brightening veil, so larger background shapes and colours remain visible through
-it while fine text is softened. A stable, non-clipping material host lets live changes reuse or retune that one named
+promise: regular is the frosted look, adding a 16pt owned Gaussian blur underlay beneath the system glass.
+The glass-tint switch gives clear two states. On, it restores the legacy readability material: a 54pt
+owned blur, 1.78 saturation and the light-mode gradient veil. Off, it keeps only a 4pt owned blur and no
+brightening veil, so larger background shapes and colours remain visible through it while fine text is softened.
+A stable, non-clipping material host lets live changes reuse or retune that one named
 underlay without replacing content or changing system-owned filters. Live property refreshes preserve the system's
 variant; private variant overrides are development-only and explicitly requested.
 The picker's rounded clip applies to its content view, leaving the system glass layer unmasked
@@ -336,9 +338,10 @@ without widening the bright rim (`rg -A5 'const CLIPBOARD_CONTACT_SHADOW' src/th
 
 The keystroke HUD shares the picker's glass style, high elevation and contact shadow, but it does
 not use the custom clipboard bevel. It keeps the system `NSGlassEffectView` in both regular and clear
-modes. Because the HUD never becomes key, its window is forced to the active glass appearance and the
-view uses content lensing mode 3; together those restore the small strip's refractive edge without a
-compensation veil or a drawn substitute rim. The panel keeps its compact 16pt corner radius; shadow
+modes. Because the HUD never becomes key, clear glass with the tint on preserves AppKit's passive glass
+appearance and uses the legacy compensation/readability veil. With clear glass's tint off, the window is
+forced to the active glass appearance and the view uses content lensing mode 3, restoring the small
+strip's refractive edge. Regular glass keeps the legacy passive treatment in both switch states. The panel keeps its compact 16pt corner radius; shadow
 padding may extend beyond the screen while the visible panel retains its saved position and edge margin.
 
 The HUD's keycaps are nested glass controls rather than opaque chips. Each keycap sits in a clear
@@ -361,16 +364,18 @@ material-free cell inside the panel 1.000, a plain translucent overlay 0.43,
 `NSVisualEffectView(.hudWindow)` 0.19): every `NSGlassEffectView` configuration collapses that energy to
 0.000-0.003 -- every variant, `regular`/`clear`, glass as the window's content view or as a subview, tinted
 or not, key or non-key panel, same-process and cross-process backdrops. **That fine-texture result does not measure the readability of larger background text.**
-Regular now adds the owned 16pt blur described above; clear carries an owned 4pt blur. The looks are:
+Regular now adds the owned 16pt blur described above; clear carries a 54pt owned blur at 1.78
+saturation with the tint on, and a 4pt owned blur with it off. The looks are:
 
 | Look | `style` | Tint |
 | --- | --- | --- |
-| `regular` (default) | `.regular` (0) | Light `#EEEEEE66`, dark `#1C1C1E99` |
-| `clear` | `.clear` (1) | Light `#EEEEEE33`, dark `#1C1C1E33` |
+| `regular` (default) | `.regular` (0) | Light `#EEEEEE66`, dark `#1C1C1E99`; unchanged by the glass-tint switch |
+| `clear` | `.clear` (1) | With the tint on, zero light alpha and dark `#1C1C1E33`; light-mode readability comes primarily from the gradient veil. Alpha zero with the tint off |
 
 Tint is `RRGGBBAA`; alpha controls the neutral veil while text and controls remain fully opaque.
-Regular retains the measured per-mode tints. Clear uses lighter per-mode tints so the material stays
-transmissive rather than becoming a second frosted surface. These lighter tints are design inputs, not new
+Regular retains the measured per-mode tints. Pure clear carries no neutral veil; the legacy readable
+state also does not rely on a light-mode tint, but on the stronger blur, saturation and veil that restore
+the master branch's look. These lighter tints are design inputs, not new
 contrast measurements. The regular mode's light/dark split is measured,
 not taste: with no text surface on the panel the ink sits on the glass itself, and the light tint in dark mode
 leaves the surface mid-grey, where the palette's caption ink cannot exceed 2.07:1. With the dark tint the same

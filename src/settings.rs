@@ -552,6 +552,7 @@ pub(super) struct SettingsUi {
     theme: *mut AnyObject,          // NSPopUpButton: auto / light / dark
     panel_material: *mut AnyObject, // NSPopUpButton: liquid-glass / frost / opaque
     glass_style: *mut AnyObject,    // NSPopUpButton: regular / clear (liquid glass only)
+    glass_tint_enabled: *mut AnyObject,
     modifier: *mut AnyObject,       // NSPopUpButton: option / command
     locale: *mut AnyObject,         // NSPopUpButton: auto / en / zh-Hans / zh-Hant
     show_minimized: *mut AnyObject, // show minimized windows

@@ -160,16 +160,21 @@ thread_local! {
 static PANEL_BACKDROP: MainThreadSlot<Option<crate::glass::InstalledBackdrop>> =
     unsafe { MainThreadSlot::new(None) };
 
-/// The HUD uses the same effective material as the other panels. Its passive window is forced to
-/// the active glass appearance and content lensing, so clear glass no longer needs a separate
-/// owned-backdrop substitute.
+/// The HUD uses the same effective material as the other panels. Pure tint-off clear forces the
+/// passive window to the active glass appearance and uses content lensing, so clear glass no longer
+/// needs a separate owned-backdrop substitute.
 fn hud_panel_material() -> crate::glass::PanelMaterial {
     crate::glass::PanelMaterial::effective()
 }
 
 /// The HUD never becomes key; compensate its passive glass to match the active clipboard surface.
 pub(crate) fn hud_backdrop_options() -> crate::glass::BackdropOptions {
-    crate::glass::BackdropOptions::new(None)
+    let tint = crate::glass::passive_glass_compensation_tint_current(
+        &crate::config::effective_glass_style(),
+        crate::theme::resolved_is_dark(),
+    );
+    crate::glass::BackdropOptions::new(Some(tint & 0xFF))
+        .with_compensation_tint(tint)
         .with_material(hud_panel_material())
         .with_elevation(Some(crate::theme::ELEVATION_HIGH))
         .with_native_glass_edge()
@@ -179,7 +184,9 @@ pub(crate) fn hud_backdrop_options() -> crate::glass::BackdropOptions {
 // Layout and dragging already clamp the visible panel to its screen. AppKit must not clamp the
 // larger, transparent shadow window again: doing so moves a saved panel away from the screen edge.
 extern "C" fn hud_has_active_appearance(_self: *mut AnyObject, _cmd: Sel) -> Bool {
-    crate::callback_guard::value("hud_has_active_appearance", Bool::YES, || Bool::YES)
+    crate::callback_guard::value("hud_has_active_appearance", Bool::YES, || {
+        Bool::new(crate::glass::passive_panel_active_appearance())
+    })
 }
 
 extern "C" fn hud_constrain_frame(
@@ -209,6 +216,10 @@ fn hud_panel_class() -> *mut AnyObject {
                 );
                 builder.add_method::<AnyObject, _>(
                     sel!(_hasActiveAppearance),
+                    hud_has_active_appearance as extern "C" fn(*mut AnyObject, Sel) -> Bool,
+                );
+                builder.add_method::<AnyObject, _>(
+                    sel!(_hasActiveAppearanceIgnoringKeyFocus),
                     hud_has_active_appearance as extern "C" fn(*mut AnyObject, Sel) -> Bool,
                 );
             },
@@ -1206,6 +1217,40 @@ fn restore_preview_window_level() {
         unsafe {
             let _: () = msg_send![panel, setLevel: level];
         }
+    }
+}
+
+/// Drop the cached panel window so its next render is built with the current passive/active glass
+/// appearance. AppKit caches that rendering state after ordering-in; simply setting the private
+/// appearance flag again does not repaint an existing passive panel. The panel object is the only
+/// owning reference here: its subviews and backdrop hierarchy are retained by the view tree, while
+/// the state slots and `ObjPtr`s are non-owning handles.
+pub(super) unsafe fn drop_cached_panel() {
+    crate::debug_assert_main_thread();
+    let old_panel = PANEL.with(|panel| {
+        let mut state = panel.borrow_mut();
+        state.drag = None;
+        set_grip_mouse_state(&mut state, false, GripCursor::None);
+        let old_panel = state.panel.take();
+        state.badge_container = None;
+        state.grip_view = None;
+        state.settings_view = None;
+        state.visible = false;
+        state.fade_deadline = None;
+        state.pending_target_frame = None;
+        state.last_layout = None;
+        state.last_palette = None;
+        state.latched = false;
+        state.panel_cross_latched = 0.0;
+        state.settings_armed = false;
+        old_panel
+    });
+    *PANEL_BACKDROP.lock().unwrap() = None;
+    if let Some(panel) = old_panel {
+        // `close` removes the window from AppKit's window list as well as from the screen. With
+        // `releasedWhenClosed=false` it does not consume the alloc reference, which is balanced below.
+        let _: () = msg_send![panel, close];
+        release_obj(panel);
     }
 }
 
@@ -2783,7 +2828,10 @@ unsafe fn create_panel(
     ];
     // Before any content is built: the gear's dynamic ink resolves against this appearance.
     apply_panel_appearance(panel);
-    crate::glass::force_window_active_appearance(panel);
+    crate::glass::sync_window_active_appearance(
+        panel,
+        crate::glass::passive_panel_active_appearance(),
+    );
     let _: () = msg_send![panel, setLevel: 3isize];
     let _: () = msg_send![panel, setOpaque: false];
     let _: () = msg_send![panel, setHasShadow: false];
@@ -3365,6 +3413,10 @@ pub(super) unsafe fn apply_glass_properties() {
     let window = PANEL.with(|panel| panel.try_borrow().ok().and_then(|state| state.panel));
     if let Some(window) = window {
         apply_panel_appearance(window);
+        crate::glass::sync_window_active_appearance(
+            window,
+            crate::glass::passive_panel_active_appearance(),
+        );
     }
     let Some(backdrop) = installed_backdrop() else {
         return;

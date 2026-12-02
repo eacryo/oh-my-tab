@@ -44,6 +44,11 @@ pub(crate) unsafe fn apply_backdrop_material() {
     panel::apply_backdrop_material();
 }
 
+/// Drop the cached panel window so the next render uses the current passive/active glass treatment.
+pub(crate) unsafe fn drop_cached_panel() {
+    panel::drop_cached_panel();
+}
+
 /// Repaint and retranslate the key panel's cached controls (the settings gear) after a theme or
 /// locale change. The panel window is reused, so without this the gear keeps the old language and a
 /// stale tint.

@@ -17,6 +17,7 @@ struct ChangeFlags {
     visual: bool,
     settings_appearance: bool,
     panel_material: bool,
+    glass_tint: bool,
     locale: bool,
     modifier: bool,
     startup: bool,
@@ -151,6 +152,7 @@ fn needs_in_place_control_sync(flags: &ChangeFlags) -> bool {
         || flags.gestures
         || flags.key_bindings
         || flags.finder_menu
+        || flags.glass_tint
         || flags.quit_on_last_window_close
         || flags.dock_preview
         || flags.dock_cards_per_row
@@ -206,6 +208,7 @@ fn change_flags(old: &Config, new: &Config, source: ConfigChangeSource) -> Chang
             || old.fonts != new.fonts,
         settings_appearance: appearance_excluding_material_changed(old, new),
         panel_material: old.appearance.panel_material != new.appearance.panel_material,
+        glass_tint: old.appearance.glass_tint_enabled != new.appearance.glass_tint_enabled,
         locale: old.i18n.locale != new.i18n.locale,
         modifier: startup || old.keyboard.modifier != new.keyboard.modifier,
         startup: startup || old.startup.launch_at_login != new.startup.launch_at_login,
@@ -433,6 +436,15 @@ pub(crate) fn apply_config_change(old: &Config, new: &Config, source: ConfigChan
 
     if flags.locale {
         crate::i18n::apply_config_locale(&new.i18n.locale);
+    }
+
+    if flags.glass_tint {
+        // The keystroke panel's passive/active glass appearance is baked into AppKit's rendering
+        // state once the window is ordered in. Unlike the ordinary tint and veil properties, that
+        // part does not repaint in place, so the next key render recreates the cached window.
+        unsafe {
+            crate::keystroke_display::drop_cached_panel();
+        }
     }
 
     if flags.visual || flags.locale {
@@ -951,6 +963,44 @@ mod tests {
         let mut other = old.clone();
         other.clipboard.image_rows = 3;
         assert!(!change_flags(&old, &other, ConfigChangeSource::Settings).clipboard_max_entries);
+    }
+
+    #[test]
+    fn a_glass_tint_change_is_visual_and_synced_in_place() {
+        let base = Config::default();
+        let mut new = base.clone();
+        new.appearance.glass_tint_enabled = !base.appearance.glass_tint_enabled;
+        let flags = change_flags(&base, &new, ConfigChangeSource::Settings);
+        assert!(flags.visual, "the panels repaint with the new tint");
+        assert!(flags.glass_tint, "the tint change is detected on its own");
+        assert!(!flags.panel_material);
+        assert!(!flags.settings_appearance);
+        assert!(!settings_window_rebuild_required(&base, &new));
+        assert!(change_needs_in_place_control_sync(&base, &new));
+    }
+
+    /// AppKit does not repaint a passive panel's active/inactive glass state in place. The tint
+    /// branch therefore drops the cached keystroke window before the ordinary visual refresh; a
+    /// missing call would leave the HUD in the previous recipe until restart.
+    #[test]
+    fn the_glass_tint_branch_recreates_the_cached_hud_before_the_visual_refresh() {
+        let source = include_str!("runtime_config.rs");
+        let body_start = source
+            .find("pub(crate) fn apply_config_change")
+            .expect("apply_config_change is in this file");
+        let body = &source[body_start..];
+        let body_end = body.find("\n#[cfg(test)]").unwrap_or(body.len());
+        let body = &body[..body_end];
+        let branch = body
+            .find("if flags.glass_tint {")
+            .expect("the glass-tint branch exists");
+        let drop = body
+            .find("keystroke_display::drop_cached_panel")
+            .expect("the branch drops the cached HUD window");
+        let refresh = body
+            .find("apply_theme_and_locale_refresh")
+            .expect("the visual refresh exists");
+        assert!(branch < drop && drop < refresh);
     }
 
     /// A panel-material change must not rebuild the settings content -- the material's only

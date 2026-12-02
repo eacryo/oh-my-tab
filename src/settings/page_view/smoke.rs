@@ -62,6 +62,7 @@ pub(crate) unsafe fn headless_settings_ui() -> SettingsUi {
         keychain_access_button: std::ptr::null_mut(),
         theme: std::ptr::null_mut(),
         glass_style: std::ptr::null_mut(),
+        glass_tint_enabled: std::ptr::null_mut(),
         panel_material: std::ptr::null_mut(),
         thumbnails_enabled: std::ptr::null_mut(),
         focused_thumbnail_prewarm: std::ptr::null_mut(),

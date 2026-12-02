@@ -588,6 +588,7 @@ pub struct Appearance {
     /// `glass_style` and the strength knobs are sub-options that only apply to liquid glass.
     pub panel_material: String,
     pub glass_style: String,
+    pub glass_tint_enabled: bool,
     pub corner_radius: f64,
 }
 
@@ -1607,6 +1608,7 @@ impl Default for Appearance {
             theme: "auto".into(),
             panel_material: "liquid-glass".into(),
             glass_style: "regular".into(),
+            glass_tint_enabled: true,
             // Default Liquid Glass overlay tint (RRGGBBAA); the settings page lets users pick another color.
             corner_radius: 32.0,
         }
@@ -2136,6 +2138,12 @@ impl Config {
             }
             if !errs.iter().any(|e| e.starts_with("appearance.glass_style")) {
                 self.appearance.glass_style = other.appearance.glass_style;
+            }
+            if !errs
+                .iter()
+                .any(|e| e.starts_with("appearance.glass_tint_enabled"))
+            {
+                self.appearance.glass_tint_enabled = other.appearance.glass_tint_enabled;
             }
             if !errs
                 .iter()
@@ -3573,7 +3581,9 @@ pub(crate) fn glass_blur_radius_override() -> Option<f64> {
     parse_glass_blur_radius_override(crate::dev_flags::value("glass-blur"))
 }
 
-/// Regular glass adds a measured owned blur underlay; clear adds a smaller owned blur that softens fine text while preserving larger background structure. A launch override tunes either look.
+/// Regular glass adds a measured owned blur underlay. Clear uses the legacy high-blur readability
+/// treatment while the glass tint is enabled, and a small text-softening blur when it is disabled.
+/// A launch override tunes either look.
 pub fn effective_glass_blur_radius() -> f64 {
     glass_blur_radius_override()
         .unwrap_or_else(|| crate::glass::default_glass_blur_radius(&effective_glass_style()))
@@ -3581,7 +3591,14 @@ pub fn effective_glass_blur_radius() -> f64 {
 
 /// Backdrop saturation for the owned underlay (development-only, same note).
 pub fn effective_glass_saturation() -> f64 {
-    numeric_flag_or("glass-saturation", 1.0).clamp(0.0, 4.0)
+    numeric_flag_or(
+        "glass-saturation",
+        crate::glass::default_glass_saturation_with_tint(
+            &effective_glass_style(),
+            CONFIG.read().unwrap().appearance.glass_tint_enabled,
+        ),
+    )
+    .clamp(0.0, 4.0)
 }
 
 /// The frosted material's light-mode brightness floor, resolved: the shipped
@@ -5888,6 +5905,14 @@ corner_radius = -5.0
         // Valid fields survive; the out-of-range value falls back to its default, on its own.
         assert_eq!(cfg.appearance.theme, "dark");
         assert_eq!(cfg.appearance.corner_radius, 32.0);
+    }
+
+    #[test]
+    fn an_appearance_section_without_glass_tint_defaults_to_enabled() {
+        let (cfg, errors, _) =
+            parse_config_content("[appearance]\ntheme = \"dark\"\n").expect("the document loads");
+        assert!(errors.is_empty());
+        assert!(cfg.appearance.glass_tint_enabled);
     }
 
     #[test]

@@ -1486,11 +1486,17 @@ fn primary_screen_height() -> f64 {
     }
 }
 
-/// The preview never becomes key, so it shares the keystroke HUD's passive-panel recipe: system glass
-/// is forced to the active appearance and uses content lensing instead of a substitute material. Its
+/// The preview never becomes key, so it shares the keystroke HUD's passive-panel recipe: the legacy
+/// readable treatment keeps AppKit's passive glass plus its compensation veil, while the pure tint-off
+/// look forces the active appearance and uses content lensing instead of a substitute material. Its
 /// 16pt corner radius matches the other floating panels.
 fn material_backdrop_options() -> glass::BackdropOptions {
-    glass::BackdropOptions::new(None)
+    let tint = glass::passive_glass_compensation_tint_current(
+        &crate::config::effective_glass_style(),
+        crate::theme::resolved_is_dark(),
+    );
+    glass::BackdropOptions::new(Some(tint & 0xFF))
+        .with_compensation_tint(tint)
         .with_material(glass::passive_panel_material())
         .with_content_lensing(glass::PASSIVE_GLASS_CONTENT_LENSING)
 }
@@ -1528,7 +1534,7 @@ fn build(panel_w: f64, panel_h: f64) -> Option<PanelState> {
             return None;
         }
         let _: () = msg_send![panel, setReleasedWhenClosed: false];
-        glass::force_window_active_appearance(panel);
+        glass::sync_window_active_appearance(panel, glass::passive_panel_active_appearance());
         let _: () = msg_send![panel, setOpaque: false];
         let clear: *mut AnyObject = msg_send![class!(NSColor), clearColor];
         let _: () = msg_send![panel, setBackgroundColor: clear];
@@ -1671,7 +1677,7 @@ unsafe fn build_tooltip_panel() -> (*mut AnyObject, *mut AnyObject, glass::Insta
         defer: false
     ];
     let _: () = msg_send![panel, setReleasedWhenClosed: false];
-    glass::force_window_active_appearance(panel);
+    glass::sync_window_active_appearance(panel, glass::passive_panel_active_appearance());
     let _: () = msg_send![panel, setOpaque: false];
     let clear: *mut AnyObject = msg_send![class!(NSColor), clearColor];
     let _: () = msg_send![panel, setBackgroundColor: clear];
@@ -2699,6 +2705,10 @@ fn panel_class() -> *mut AnyObject {
                     sel!(_hasActiveAppearance),
                     panel_has_active_appearance as extern "C" fn(*mut AnyObject, Sel) -> Bool,
                 );
+                builder.add_method::<AnyObject, _>(
+                    sel!(_hasActiveAppearanceIgnoringKeyFocus),
+                    panel_has_active_appearance as extern "C" fn(*mut AnyObject, Sel) -> Bool,
+                );
             },
         )
     })
@@ -2713,7 +2723,7 @@ extern "C" fn panel_has_active_appearance(_self: *mut AnyObject, _cmd: Sel) -> B
     crate::callback_guard::value(
         "dock_preview_panel_has_active_appearance",
         Bool::YES,
-        || Bool::YES,
+        || Bool::new(glass::passive_panel_active_appearance()),
     )
 }
 

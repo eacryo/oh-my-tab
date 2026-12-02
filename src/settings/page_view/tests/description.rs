@@ -224,7 +224,7 @@ fn the_switcher_exclusion_card_states_the_overflow() {
 fn general_page_view_describes_every_row_with_its_identity_and_copy() {
     let view = general();
     assert_eq!(view.page, SettingsPageId::General);
-    assert_eq!(view.rows.len(), 10);
+    assert_eq!(view.rows.len(), 11);
     assert_eq!(
         fields(&view),
         vec![
@@ -233,6 +233,7 @@ fn general_page_view_describes_every_row_with_its_identity_and_copy() {
             ControlField::Theme,
             ControlField::PanelMaterial,
             ControlField::GlassStyle,
+            ControlField::GlassTintEnabled,
             ControlField::Locale,
             ControlField::LogLevel,
         ]
@@ -252,8 +253,10 @@ fn general_page_view_describes_every_row_with_its_identity_and_copy() {
     );
     // The glass style is the Liquid-Glass block; the two backup rows are stacked copy.
     assert_eq!(view.rows[4].group, Some(RowGroup::GlassStyle));
-    assert_eq!(view.rows[8].copy, RowCopy::Captioned);
+    assert_eq!(view.rows[5].group, Some(RowGroup::GlassStyle));
+    assert_eq!(view.rows[5].value, Value::Switch(true));
     assert_eq!(view.rows[9].copy, RowCopy::Captioned);
+    assert_eq!(view.rows[10].copy, RowCopy::Captioned);
     // The permission banner belongs to the page, with the action its button runs.
     let banner = view.banner.as_ref().expect("General carries the banner");
     assert_eq!(banner.action_id, "open_privacy");
