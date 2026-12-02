@@ -1549,19 +1549,33 @@ pub(crate) fn snapshot(text: &str) -> Option<ToastSnapshot> {
     current_snapshot()
 }
 
+/// The chip's own size inside its moving carrier. The toast's window is deliberately larger than the
+/// chip: it also contains the shadow padding and the reserved slide room, so reading the window frame
+/// would measure the motion container rather than the bubble.
+unsafe fn chip_size_of(state: &State) -> NSSize {
+    let Some(root) = state.backdrop.and_then(|backdrop| backdrop.root) else {
+        return NSSize::new(0.0, 0.0);
+    };
+    let carrier: NSRect = unsafe { msg_send![root.0, frame] };
+    let insets = crate::glass::panel_insets_for(toast_backdrop_options());
+    NSSize::new(
+        (carrier.size.width - insets.left - insets.right).max(0.0),
+        (carrier.size.height - insets.top - insets.bottom).max(0.0),
+    )
+}
+
 /// The facts about a built bubble: what it says, the rect it occupies and the stroke it draws.
 unsafe fn snapshot_of(state: &State) -> Option<ToastSnapshot> {
     let backdrop = state.backdrop?;
     let value: *mut AnyObject = msg_send![state.label, stringValue];
     let text = crate::ffi::nsstring_to_rust(value);
-    // The panel rect is the window minus the padding its shadow needs; every bubble is laid out in it.
-    let bounds = crate::glass::panel_frame_of(state.panel);
+    let size = chip_size_of(state);
     let (outline_width, outline_matches_palette) =
         crate::glass::outline_state(&backdrop).unwrap_or((0.0, false));
     Some(ToastSnapshot {
         text,
         kind: badge_kind(),
-        width: bounds.size.width,
+        width: size.width,
         outline_width,
         outline_matches_palette,
         shadow_installed: crate::glass::carrier_installed(&backdrop),
@@ -1619,7 +1633,7 @@ unsafe fn live_panel_height() -> f64 {
         if state.panel.is_null() {
             0.0
         } else {
-            unsafe { crate::glass::panel_frame_of(state.panel).size.height }
+            chip_size_of(state).height
         }
     })
 }

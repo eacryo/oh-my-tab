@@ -137,8 +137,8 @@ struct Geometry {
 }
 
 /// The surface facts baked into the panel shell at build time: the effective material (Reduce
-/// Transparency included), the glass style and the resolved mode. The compensation veil, the glass
-/// tint, the frost material, the vibrant appearance and the bevel are all chosen from these three
+/// Transparency included), the glass style and the resolved mode. The glass tint, frost material,
+/// vibrant appearance, active-glass correction and content lensing are all chosen from these three
 /// when the hierarchy is built, so a reuse across a change of any of them would keep the old shell
 /// behind freshly drawn content.
 #[derive(Clone, Copy, PartialEq)]
@@ -150,7 +150,7 @@ struct SurfaceTag {
 
 fn surface_tag() -> SurfaceTag {
     SurfaceTag {
-        material: glass::PanelMaterial::effective(),
+        material: glass::passive_panel_material(),
         glass_style: glass::glass_style_index(&crate::config::effective_glass_style()),
         dark: theme::resolved_is_dark(),
     }
@@ -1486,15 +1486,13 @@ fn primary_screen_height() -> f64 {
     }
 }
 
-/// The preview never becomes key, so it shares the keystroke HUD's passive-panel recipe: the same
-/// compensation veil (transparent under clear glass), the native glass edge and the high elevation.
-/// What stays its own is the 8pt corner radius -- the deliberately squarish taskbar-preview shape.
+/// The preview never becomes key, so it shares the keystroke HUD's passive-panel recipe: system glass
+/// is forced to the active appearance and uses content lensing instead of a substitute material. Its
+/// 16pt corner radius matches the other floating panels.
 fn material_backdrop_options() -> glass::BackdropOptions {
-    let tint = glass::passive_glass_compensation_tint(
-        &crate::config::effective_glass_style(),
-        theme::resolved_is_dark(),
-    );
-    glass::BackdropOptions::new(Some(tint & 0xFF)).with_compensation_tint(tint)
+    glass::BackdropOptions::new(None)
+        .with_material(glass::passive_panel_material())
+        .with_content_lensing(glass::PASSIVE_GLASS_CONTENT_LENSING)
 }
 
 fn backdrop_options() -> glass::BackdropOptions {
@@ -1530,6 +1528,7 @@ fn build(panel_w: f64, panel_h: f64) -> Option<PanelState> {
             return None;
         }
         let _: () = msg_send![panel, setReleasedWhenClosed: false];
+        glass::force_window_active_appearance(panel);
         let _: () = msg_send![panel, setOpaque: false];
         let clear: *mut AnyObject = msg_send![class!(NSColor), clearColor];
         let _: () = msg_send![panel, setBackgroundColor: clear];
@@ -1567,11 +1566,6 @@ fn build(panel_w: f64, panel_h: f64) -> Option<PanelState> {
             layout::PANEL_RADIUS,
             options,
         );
-        // The HUD's bevel, not the active panels': a passive panel's native specular rim is dimmed
-        // with the rest of the glass, so clear mode needs the stronger drawn rim to read as glass
-        // at all. Inert on frost and opaque (the draw returns early off Liquid Glass). The view
-        // hierarchy owns it, so nothing here has to keep the pointer.
-        let _ = glass::install_hud_bevel(&backdrop, layout::PANEL_RADIUS);
         let container: *mut AnyObject = msg_send![container_class(), alloc];
         let container: *mut AnyObject = msg_send![container, initWithFrame: NSRect::new(
             NSPoint::new(0.0, 0.0),
@@ -1677,6 +1671,7 @@ unsafe fn build_tooltip_panel() -> (*mut AnyObject, *mut AnyObject, glass::Insta
         defer: false
     ];
     let _: () = msg_send![panel, setReleasedWhenClosed: false];
+    glass::force_window_active_appearance(panel);
     let _: () = msg_send![panel, setOpaque: false];
     let clear: *mut AnyObject = msg_send![class!(NSColor), clearColor];
     let _: () = msg_send![panel, setBackgroundColor: clear];
@@ -2696,6 +2691,14 @@ fn panel_class() -> *mut AnyObject {
                     sel!(canBecomeMainWindow),
                     panel_can_become_key as unsafe extern "C" fn(*mut AnyObject, Sel) -> Bool,
                 );
+                builder.add_method::<AnyObject, _>(
+                    sel!(hasActiveAppearance),
+                    panel_has_active_appearance as extern "C" fn(*mut AnyObject, Sel) -> Bool,
+                );
+                builder.add_method::<AnyObject, _>(
+                    sel!(_hasActiveAppearance),
+                    panel_has_active_appearance as extern "C" fn(*mut AnyObject, Sel) -> Bool,
+                );
             },
         )
     })
@@ -2704,6 +2707,14 @@ fn panel_class() -> *mut AnyObject {
 
 extern "C" fn panel_can_become_key(_self: *mut AnyObject, _cmd: Sel) -> Bool {
     crate::callback_guard::value("dock_preview_panel_can_become_key", Bool::NO, || Bool::NO)
+}
+
+extern "C" fn panel_has_active_appearance(_self: *mut AnyObject, _cmd: Sel) -> Bool {
+    crate::callback_guard::value(
+        "dock_preview_panel_has_active_appearance",
+        Bool::YES,
+        || Bool::YES,
+    )
 }
 
 fn container_class() -> *mut AnyObject {
@@ -3588,7 +3599,7 @@ mod shell_reuse_tests {
         let panel = backdrop_options();
         let tooltip = tooltip_backdrop_options();
         assert_eq!(panel.compensation_alpha, tooltip.compensation_alpha);
-        assert_eq!(panel.compensation_tint, tooltip.compensation_tint);
+
         assert_eq!(panel.frost_material, tooltip.frost_material);
         assert_eq!(panel.material, tooltip.material);
         assert_eq!(tooltip.elevation, None);

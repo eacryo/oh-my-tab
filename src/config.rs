@@ -3559,13 +3559,24 @@ pub fn effective_glass_opacity() -> f64 {
     numeric_flag_or("glass-opacity", 1.0).clamp(0.0, 1.0)
 }
 
-/// Regular glass adds a measured owned blur underlay; clear keeps the backdrop visibly sharp. A launch override tunes either look.
+fn parse_glass_blur_radius_override(value: Option<String>) -> Option<f64> {
+    value
+        .and_then(|value| value.trim().parse::<f64>().ok())
+        .filter(|value| value.is_finite())
+        .map(|value| value.clamp(0.0, 64.0))
+}
+
+/// The explicitly requested glass blur radius for this launch, when `--glass-blur` is well formed.
+/// The blur-only development material uses this to tell an intentional override apart from the
+/// liquid-glass style default, which is not its own baseline.
+pub(crate) fn glass_blur_radius_override() -> Option<f64> {
+    parse_glass_blur_radius_override(crate::dev_flags::value("glass-blur"))
+}
+
+/// Regular glass adds a measured owned blur underlay; clear adds a smaller owned blur that softens fine text while preserving larger background structure. A launch override tunes either look.
 pub fn effective_glass_blur_radius() -> f64 {
-    numeric_flag_or(
-        "glass-blur",
-        crate::glass::default_glass_blur_radius(&effective_glass_style()),
-    )
-    .clamp(0.0, 64.0)
+    glass_blur_radius_override()
+        .unwrap_or_else(|| crate::glass::default_glass_blur_radius(&effective_glass_style()))
 }
 
 /// Backdrop saturation for the owned underlay (development-only, same note).
@@ -3591,6 +3602,15 @@ pub fn effective_glass_variant() -> i64 {
         .and_then(|value| value.trim().parse::<i64>().ok())
         .unwrap_or(0)
         .clamp(0, 19)
+}
+
+/// The explicitly requested Liquid Glass lensing mode for this launch, when `--glass-lensing` is
+/// well formed. Like the variant probe this stays development-only: the private property can change
+/// meaning across macOS releases, so it is not persisted as a user setting.
+pub(crate) fn glass_content_lensing_override() -> Option<i64> {
+    crate::dev_flags::value("glass-lensing")
+        .and_then(|value| value.trim().parse::<i64>().ok())
+        .map(|value| value.clamp(0, 3))
 }
 
 /// Return whether focused-window thumbnail prewarming is enabled.
@@ -3851,6 +3871,25 @@ pub fn reload_config() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glass_blur_launch_override_parses_only_finite_numbers_and_clamps() {
+        assert_eq!(parse_glass_blur_radius_override(None), None);
+        assert_eq!(parse_glass_blur_radius_override(Some("bad".into())), None);
+        assert_eq!(parse_glass_blur_radius_override(Some("NaN".into())), None);
+        assert_eq!(
+            parse_glass_blur_radius_override(Some(" 2.5 ".into())),
+            Some(2.5)
+        );
+        assert_eq!(
+            parse_glass_blur_radius_override(Some("-1".into())),
+            Some(0.0)
+        );
+        assert_eq!(
+            parse_glass_blur_radius_override(Some("100".into())),
+            Some(64.0)
+        );
+    }
 
     /// The exclusion list's defaulting rule has three distinct cases and they must stay distinct:
     /// a config written before the field existed gets the built-in list, an explicitly emptied list

@@ -4645,6 +4645,9 @@ pub fn run() {
                 }
                 _ => clipboard::show_picker_for_development(),
             }
+            if crate::dev_flags::present("show-clipboard-popover") {
+                clipboard::toggle_filter_popover();
+            }
             // Development only: `--clipboard-blank-text=after:N` hides the picker's text N seconds from now, so
             // the A2 contrast scenario captures the same panel in the same launch with and without its text.
             // Two launches would not do: a translucent material does not re-render identically across them.
@@ -4713,6 +4716,7 @@ unsafe fn show_dev_backdrop(shade: &str) {
     let window: *mut AnyObject =
         msg_send![window, initWithContentRect: frame, styleMask: 0u64, backing: 2u64, defer: false];
     let _: () = msg_send![window, setOpaque: true];
+    let _: () = msg_send![window, setIgnoresMouseEvents: true];
     let _: () = msg_send![window, setReleasedWhenClosed: false];
     let content: *mut AnyObject = msg_send![window, contentView];
     let _: () = msg_send![content, setWantsLayer: true];
@@ -4722,6 +4726,7 @@ unsafe fn show_dev_backdrop(shade: &str) {
             msg_send![class!(NSColor), colorWithCalibratedWhite: value, alpha: 1.0f64];
         crate::ffi::layer_set_background(layer, crate::ffi::ns_color_to_cg(colour));
     }
+    dev_backdrop::register_window(window, frame);
     let _: () = msg_send![window, orderFrontRegardless];
     log_info!("[dev-backdrop] controlled backdrop up (shade={shade})");
 }

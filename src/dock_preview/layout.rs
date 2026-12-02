@@ -108,7 +108,7 @@ pub(crate) const GRID_ROW_GAP: f64 = 8.0;
 // Nearly square corners: the reference taskbar preview's own corner is a few pixels on a card
 // several hundred wide, so the Dock panel keeps only a hint of rounding (the switcher's 8pt
 // control step) rather than the rounder panel shape its glass can carry.
-pub(crate) const PANEL_RADIUS: f64 = 8.0;
+pub(crate) const PANEL_RADIUS: f64 = 16.0;
 pub(crate) const CARD_RADIUS: f64 = 6.0;
 /// The hovered card's plate: brightness only, no accent fill and no rim. The wash is deliberately
 /// stronger than the shared `hover_bg` (0xFFFFFF1A) so it reads as a brighter card against the

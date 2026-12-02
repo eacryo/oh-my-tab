@@ -11,16 +11,107 @@
 //! instrument (`scripts/e2e/lib/png_stats.py --hf-retention`) reads exactly that difference, and
 //! `panel-contrast.sh` uses it as the gate that a hierarchy change must not break the blur.
 //! `--panel-backdrop=image:/absolute/path` supplies a reference image at a level below floating panels.
+//! Every controlled backdrop ignores mouse events itself and is paired with a small floating close control:
+//! the fixture may cover the screen for a measurement, but it must never strand the user without a visible
+//! way out.
 
-use objc2::runtime::AnyObject;
-use objc2::{class, msg_send};
-use objc2_foundation::{NSRect, NSSize};
+use objc2::runtime::{AnyObject, Sel};
+use objc2::{class, msg_send, sel};
+use objc2_foundation::{NSPoint, NSRect, NSSize};
 use std::ffi::c_void;
+use std::sync::{Mutex, OnceLock};
 
 use crate::ffi::{
     layer_set_contents, layer_set_contents_scale, CFRelease, CGBitmapContextCreate,
     CGBitmapContextCreateImage, CGBitmapContextGetData, CGColorSpaceCreateDeviceRGB,
 };
+
+static BACKDROP_WINDOWS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+static CLOSE_WINDOW: Mutex<Option<usize>> = Mutex::new(None);
+
+fn close_button_class() -> *mut AnyObject {
+    static CLASS: OnceLock<crate::ffi::StaticClass> = OnceLock::new();
+    crate::ffi::StaticClass::register_once(&CLASS, c"OhMyTabDevBackdropCloseButton", || {
+        crate::ffi::build_class(
+            c"OhMyTabDevBackdropCloseButton",
+            class!(NSButton),
+            |builder| unsafe {
+                builder.add_method::<AnyObject, _>(
+                    sel!(closeDevBackdrop:),
+                    close_dev_backdrop as unsafe extern "C" fn(*mut AnyObject, Sel, *mut AnyObject),
+                );
+            },
+        )
+    })
+    .0 as *mut AnyObject
+}
+
+unsafe extern "C" fn close_dev_backdrop(_self: *mut AnyObject, _cmd: Sel, _sender: *mut AnyObject) {
+    crate::callback_guard::void("close_dev_backdrop", || unsafe {
+        let windows = std::mem::take(&mut *BACKDROP_WINDOWS.lock().unwrap());
+        for window in windows {
+            let window = window as *mut AnyObject;
+            let _: () = msg_send![window, close];
+            // `releasedWhenClosed` stays false so the close action itself controls the lifetime: the
+            // fixture windows are alloc/init creations, and dropping this creation reference releases
+            // their full-screen texture or image with them.
+            crate::ffi::release_obj(window);
+        }
+        // Keep the close control's one allocation alive for the process lifetime: `close` would hide
+        // it without releasing it (`releasedWhenClosed` is false), so dropping the pointer here would
+        // leak every fixture launch in a long-running development instance.
+        if let Some(window) = *CLOSE_WINDOW.lock().unwrap() {
+            let _: () =
+                msg_send![window as *mut AnyObject, orderOut: std::ptr::null::<AnyObject>()];
+        }
+    });
+}
+
+/// Show the small floating close control for every controlled backdrop. The backdrop itself ignores
+/// mouse events, so this separate window is the one visible and clickable escape hatch.
+unsafe fn show_close_control(screen_frame: NSRect) {
+    let size = NSSize::new(150.0, 30.0);
+    let origin = NSPoint::new(
+        screen_frame.origin.x + screen_frame.size.width - size.width - 18.0,
+        screen_frame.origin.y + screen_frame.size.height - size.height - 18.0,
+    );
+    let frame = NSRect::new(origin, size);
+    if let Some(window) = *CLOSE_WINDOW.lock().unwrap() {
+        let _: () = msg_send![window as *mut AnyObject, setFrame: frame, display: true];
+        let _: () = msg_send![window as *mut AnyObject, orderFrontRegardless];
+        return;
+    }
+    let window: *mut AnyObject = msg_send![class!(NSWindow), alloc];
+    let window: *mut AnyObject =
+        msg_send![window, initWithContentRect: frame, styleMask: 0u64, backing: 2u64, defer: false];
+    let _: () = msg_send![window, setOpaque: false];
+    let _: () = msg_send![window, setLevel: 3isize];
+    let _: () = msg_send![window, setReleasedWhenClosed: false];
+    let _: () = msg_send![window, setHidesOnDeactivate: false];
+    let clear: *mut AnyObject = msg_send![class!(NSColor), clearColor];
+    let _: () = msg_send![window, setBackgroundColor: clear];
+    let content: *mut AnyObject = msg_send![window, contentView];
+    let button: *mut AnyObject = msg_send![close_button_class(), alloc];
+    let button: *mut AnyObject = msg_send![
+        button,
+        initWithFrame: NSRect::new(NSPoint::new(0.0, 0.0), size)
+    ];
+    let title = crate::ffi::make_nsstring(&crate::i18n::t("dev_backdrop.close"));
+    let _: () = msg_send![button, setTitle: title];
+    crate::ffi::CFRelease(title as *const c_void);
+    let _: () = msg_send![button, setTarget: button];
+    let _: () = msg_send![button, setAction: sel!(closeDevBackdrop:)];
+    let _: () = msg_send![content, addSubview: button];
+    crate::ffi::release_obj(button);
+    let _: () = msg_send![window, orderFrontRegardless];
+    *CLOSE_WINDOW.lock().unwrap() = Some(window as usize);
+}
+
+/// Register a controlled backdrop and expose its visible close control.
+pub(crate) unsafe fn register_window(window: *mut AnyObject, screen_frame: NSRect) {
+    BACKDROP_WINDOWS.lock().unwrap().push(window as usize);
+    show_close_control(screen_frame);
+}
 
 /// Bar widths in device pixels, alternating white/black and repeating.
 ///
@@ -108,6 +199,7 @@ pub(crate) unsafe fn show_texture() {
     let window: *mut AnyObject =
         msg_send![window, initWithContentRect: frame, styleMask: 0u64, backing: 2u64, defer: false];
     let _: () = msg_send![window, setOpaque: true];
+    let _: () = msg_send![window, setIgnoresMouseEvents: true];
     let _: () = msg_send![window, setReleasedWhenClosed: false];
     let content: *mut AnyObject = msg_send![window, contentView];
     let _: () = msg_send![content, setWantsLayer: true];
@@ -123,6 +215,7 @@ pub(crate) unsafe fn show_texture() {
             CFRelease(image as *const c_void);
         }
     }
+    register_window(window, frame);
     let _: () = msg_send![window, orderFrontRegardless];
     crate::log_info!(
         "[dev-backdrop] controlled texture backdrop up ({}x{} px at scale {scale})",
@@ -157,6 +250,7 @@ pub(crate) unsafe fn show_image(path: &str) {
     let _: () = msg_send![window, setContentView: view];
     crate::ffi::release_obj(image);
     crate::ffi::release_obj(view);
+    register_window(window, frame);
     let _: () = msg_send![window, orderFrontRegardless];
     crate::log_info!("[dev-backdrop] image backdrop up");
 }

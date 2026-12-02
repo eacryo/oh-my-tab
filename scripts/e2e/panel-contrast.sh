@@ -12,6 +12,8 @@
 # and no thumbnails. The tier asserted is the panel caption floor from docs/design-style: 3:1.
 #
 # Usage: scripts/e2e/panel-contrast.sh [material ...]     (defaults to frost liquid-glass)
+# The liquid-glass readings are pinned to the regular style so they do not silently follow the
+# workstation's own setting; set GLASS_STYLE=clear in the environment when measuring the clear look.
 set -euo pipefail
 # What this measures, and how: the two frames come from *one* launch. The first is captured while the panel
 # still has its text; the app then hides the panel's text fields in place (`--clipboard-blank-text=after:N`,
@@ -179,7 +181,7 @@ for theme in light dark; do
         # whatever the desktop shows would make the verdict depend on the desktop. `--panel-backdrop` puts a
         # known solid window *behind* the panel for this launch.
         scripts/dev-restart.sh --no-onboarding --show-clipboard --e2e-state="$state" \
-            --panel-material="$material" --panel-backdrop="$shade" \
+            --panel-material="$material" --glass-style="${GLASS_STYLE:-regular}" --panel-backdrop="$shade" \
             --clipboard-blank-text="after:$BLANK_AFTER_S" >/dev/null 2>&1
         sleep 5
         read -r px py pw ph < <(python3 - "$state" <<'PY'

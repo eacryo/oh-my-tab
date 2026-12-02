@@ -266,12 +266,6 @@ pub(crate) const CLIPBOARD_EDGE_OUTER_LIGHT: u32 = 0x00000045;
 pub(crate) const CLIPBOARD_EDGE_OUTER_DARK: u32 = 0x00000045;
 pub(crate) const CLIPBOARD_EDGE_HIGHLIGHT: u32 = 0xFFFFFF70;
 pub(crate) const CLIPBOARD_EDGE_SHADE: u32 = 0xFFFFFF18;
-/// The compact clear HUD needs a wider lit bevel to read at the same strength as a large panel.
-pub(crate) const HUD_CLEAR_EDGE_WIDTH: f64 = 1.25;
-pub(crate) const HUD_CLEAR_EDGE_HIGHLIGHT: u32 = 0xFFFFFFE0;
-/// Passive HUD glass needs a brighter veil than key-window glass in light mode.
-pub(crate) const HUD_GLASS_COMPENSATION_LIGHT: u32 = 0xFFFFFFE8;
-pub(crate) const HUD_GLASS_COMPENSATION_DARK: u32 = 0x1C1C1E99;
 
 pub(crate) const CLIPBOARD_CONTACT_SHADOW: Elevation = Elevation {
     color: 0x000000FF,
@@ -331,6 +325,7 @@ fn linear_channel(value: f64) -> f64 {
 
 /// A token's sRGB channels. `pub(crate)` because the panel-surface tests model the material itself
 /// (an unwashed panel passes the backdrop through, so the backdrop's channels *are* the surface).
+#[cfg(test)]
 pub(crate) fn color_rgb(color: u32) -> [f64; 3] {
     [
         ((color >> 24) & 0xff) as f64,
@@ -339,6 +334,7 @@ pub(crate) fn color_rgb(color: u32) -> [f64; 3] {
     ]
 }
 
+#[cfg(test)]
 fn composite_rgb(color: u32, background: u32) -> [f64; 3] {
     let alpha = (color & 0xff) as f64 / 255.0;
     let foreground = color_rgb(color);
@@ -367,17 +363,6 @@ pub(crate) fn contrast_ratio(foreground: [f64; 3], background: [f64; 3]) -> f64 
 #[cfg(test)]
 pub(crate) fn composite_over(foreground: u32, background: u32) -> [f64; 3] {
     composite_rgb(foreground, background)
-}
-
-/// A translucent token flattened onto an opaque `base`, as an opaque token.
-///
-/// Panels own their text surfaces, so a chip that carries text cannot take its colour from whatever
-/// the panel material happens to cover: the flattened value is backdrop-independent and keeps exactly
-/// the RGB the translucent token produced over `base`, which is what the contrast table measured.
-pub(crate) fn flatten_token(token: u32, base: u32) -> u32 {
-    let channels = composite_rgb(token, base);
-    let round = |value: f64| (value.clamp(0.0, 255.0)).round() as u32;
-    (round(channels[0]) << 24) | (round(channels[1]) << 16) | (round(channels[2]) << 8) | 0xFF
 }
 
 /// Composite a token over an already-composited surface (the next link of an alpha chain).

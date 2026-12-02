@@ -1,6 +1,6 @@
 //! Non-activating floating keycap panel and its active-only main-runloop timer.
 
-use objc2::runtime::{AnyObject, Sel};
+use objc2::runtime::{AnyObject, Bool, Sel};
 use objc2::{class, msg_send, sel};
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 use std::cell::RefCell;
@@ -17,8 +17,8 @@ use super::state::{
 use crate::config::KeystrokeDisplayPosition;
 use crate::event_tap;
 use crate::ffi::{
-    class_addMethod, hex_to_cg_color, layer_set_background, layer_set_border, make_nsstring,
-    objc_allocateClassPair, objc_registerClassPair, release_obj, AXUIElementCopyAttributeValue,
+    class_addMethod, hex_to_cg_color, layer_set_background, make_nsstring, objc_allocateClassPair,
+    objc_registerClassPair, release_obj, AXUIElementCopyAttributeValue,
     AXUIElementCopyParameterizedAttributeValue, AXUIElementCreateApplication,
     AXUIElementSetMessagingTimeout, AXValueCreate, AXValueGetType, AXValueGetValue, CFRelease,
     CFStringCreateWithCString, CGRect,
@@ -27,15 +27,12 @@ use crate::ffi::{MainThreadSlot, StaticClass};
 
 /// Panel extent across the stream: one badge plus this padding on each side (34 + 2*10).
 const PANEL_H: f64 = 54.0;
-/// A keycap chip's lift shadow: the 1pt border alone cannot separate a near-white chip from the
-/// bright glass interior, which is what read as a smudged edge; a slightly bottom-weighted shadow
-/// is the thicker-bottom-border cue every keycap reference uses to sell the physical key.
-const KEYCAP_SHADOW_OPACITY: f32 = 0.22;
-const KEYCAP_SHADOW_RADIUS: f64 = 2.0;
-const KEYCAP_SHADOW_OFFSET_Y: f64 = -1.5;
-/// The neutral keycap's edge in light mode: `card_border` (10% black) disappears on the bright
-/// interior; ~25% is the 0.5px ring that defines the chip's silhouette.
-const KEYCAP_BORDER_LIGHT: u32 = 0x2D28_2440;
+/// Nested translucent fills matching the clipboard header chrome: stronger on clear glass,
+/// lighter on frosted materials. The system glass shell supplies the edge, so the keycap itself
+/// carries no border or shadow.
+const KEYCAP_FILL_CLEAR_LIGHT: u32 = 0xFFFF_FF61;
+const KEYCAP_FILL_CLEAR_DARK: u32 = 0xFFFF_FF33;
+const KEYCAP_FILL_LIGHT: u32 = 0xFFFF_FF26;
 /// Padding on the panel's cross axis, i.e. above and below a row / either side of a column.
 const PANEL_CROSS_PADDING: f64 = 10.0;
 /// Distance kept from the screen edge the panel is anchored to.
@@ -163,23 +160,28 @@ thread_local! {
 static PANEL_BACKDROP: MainThreadSlot<Option<crate::glass::InstalledBackdrop>> =
     unsafe { MainThreadSlot::new(None) };
 
-static PANEL_EDGE: MainThreadSlot<Option<crate::ffi::ObjPtr>> =
-    unsafe { MainThreadSlot::new(None) };
+/// The HUD uses the same effective material as the other panels. Its passive window is forced to
+/// the active glass appearance and content lensing, so clear glass no longer needs a separate
+/// owned-backdrop substitute.
+fn hud_panel_material() -> crate::glass::PanelMaterial {
+    crate::glass::PanelMaterial::effective()
+}
 
 /// The HUD never becomes key; compensate its passive glass to match the active clipboard surface.
 pub(crate) fn hud_backdrop_options() -> crate::glass::BackdropOptions {
-    let tint = crate::glass::passive_glass_compensation_tint(
-        &crate::config::effective_glass_style(),
-        crate::theme::resolved_is_dark(),
-    );
-    crate::glass::BackdropOptions::new(Some(tint & 0xFF))
-        .with_compensation_tint(tint)
+    crate::glass::BackdropOptions::new(None)
+        .with_material(hud_panel_material())
         .with_elevation(Some(crate::theme::ELEVATION_HIGH))
         .with_native_glass_edge()
+        .with_content_lensing(crate::glass::PASSIVE_GLASS_CONTENT_LENSING)
 }
 
 // Layout and dragging already clamp the visible panel to its screen. AppKit must not clamp the
 // larger, transparent shadow window again: doing so moves a saved panel away from the screen edge.
+extern "C" fn hud_has_active_appearance(_self: *mut AnyObject, _cmd: Sel) -> Bool {
+    crate::callback_guard::value("hud_has_active_appearance", Bool::YES, || Bool::YES)
+}
+
 extern "C" fn hud_constrain_frame(
     _window: *mut AnyObject,
     _cmd: Sel,
@@ -200,6 +202,14 @@ fn hud_panel_class() -> *mut AnyObject {
                     sel!(constrainFrameRect:toScreen:),
                     hud_constrain_frame
                         as extern "C" fn(*mut AnyObject, Sel, NSRect, *mut AnyObject) -> NSRect,
+                );
+                builder.add_method::<AnyObject, _>(
+                    sel!(hasActiveAppearance),
+                    hud_has_active_appearance as extern "C" fn(*mut AnyObject, Sel) -> Bool,
+                );
+                builder.add_method::<AnyObject, _>(
+                    sel!(_hasActiveAppearance),
+                    hud_has_active_appearance as extern "C" fn(*mut AnyObject, Sel) -> Bool,
                 );
             },
         )
@@ -1506,6 +1516,87 @@ pub(super) fn smoke_runner() -> bool {
         ok && unsafe { backdrop_surface_matches_palette() }
     };
 
+    // The HUD's system-glass material must survive a live style swap at a real, non-zero screen
+    // position. This is deliberately narrow: the runtime-config unit test covers the settings flag that
+    // reaches `apply_backdrop_material`, while this smoke covers the swap itself and the root-local
+    // geometry that a screen-space panel rect once corrupted.
+    let clear_style_swap_keeps_glass_host_local = {
+        let forced_material = crate::dev_flags::value("panel-material");
+        let material_blocks_liquid_glass = forced_material
+            .as_deref()
+            .is_some_and(|value| value != "liquid-glass");
+        let style_forced = crate::dev_flags::value("glass-style").is_some();
+        let glass_supported = objc2::runtime::AnyClass::get(c"NSGlassEffectView").is_some();
+        if material_blocks_liquid_glass || style_forced || !glass_supported {
+            true
+        } else {
+            let (original_material, original_style) = {
+                let config = crate::config::CONFIG.read().unwrap();
+                (
+                    config.appearance.panel_material.clone(),
+                    config.appearance.glass_style.clone(),
+                )
+            };
+            let panel_parts = PANEL.with(|panel| {
+                let state = panel.borrow();
+                (state.panel, state.badge_container)
+            });
+            let ok = if let (Some(panel), Some(badge_container)) = panel_parts {
+                unsafe {
+                    let frame = crate::glass::panel_frame_of(panel);
+                    let non_zero_screen_position =
+                        frame.origin.x.abs() > 0.5 || frame.origin.y.abs() > 0.5;
+                    {
+                        let mut config = crate::config::CONFIG.write().unwrap();
+                        config.appearance.panel_material = "liquid-glass".into();
+                        config.appearance.glass_style = "regular".into();
+                    }
+                    apply_backdrop_material();
+                    apply_glass_properties();
+                    let regular_ok = installed_backdrop().is_some_and(|backdrop| {
+                        backdrop.material == crate::glass::PanelMaterial::LiquidGlass
+                    }) && backdrop_structure_valid(panel, badge_container);
+                    {
+                        let mut config = crate::config::CONFIG.write().unwrap();
+                        config.appearance.glass_style = "clear".into();
+                    }
+                    apply_backdrop_material();
+                    apply_glass_properties();
+                    let clear_ok = installed_backdrop().is_some_and(|backdrop| {
+                        backdrop.material == crate::glass::PanelMaterial::LiquidGlass
+                    }) && backdrop_structure_valid(panel, badge_container);
+                    {
+                        let mut config = crate::config::CONFIG.write().unwrap();
+                        config.appearance.glass_style = "regular".into();
+                    }
+                    apply_backdrop_material();
+                    apply_glass_properties();
+                    let back_to_regular_ok = installed_backdrop().is_some_and(|backdrop| {
+                        backdrop.material == crate::glass::PanelMaterial::LiquidGlass
+                    }) && backdrop_structure_valid(panel, badge_container);
+                    non_zero_screen_position && regular_ok && clear_ok && back_to_regular_ok
+                }
+            } else {
+                false
+            };
+            {
+                let mut config = crate::config::CONFIG.write().unwrap();
+                config.appearance.panel_material = original_material;
+                config.appearance.glass_style = original_style;
+            }
+            unsafe {
+                apply_backdrop_material();
+                apply_glass_properties();
+            }
+            if !ok {
+                eprintln!(
+                    "[keystroke-display-smoke] regular/clear material swap lost the HUD backdrop"
+                );
+            }
+            ok
+        }
+    };
+
     // A theme change refreshes the panel's surface: the keys re-read the palette on every render, so
     // a surface left in the previous theme shows light keys on a dark shell (or the reverse) -- the
     // reported light-mode bug. Switching the in-memory config and running the theme refresh is the
@@ -1755,7 +1846,8 @@ pub(super) fn smoke_runner() -> bool {
                     let frame: NSRect = msg_send![view, frame];
                     // A lone keycap holds one label field (two when a merge count rides
                     // it); any more is a chord tray, which a column must no longer draw.
-                    let subs: *mut AnyObject = msg_send![view, subviews];
+                    let keycap = keycap_content_view(view);
+                    let subs: *mut AnyObject = msg_send![keycap, subviews];
                     let sub_count: usize = msg_send![subs, count];
                     if sub_count == 0 || sub_count > 2 {
                         eprintln!(
@@ -1856,7 +1948,8 @@ pub(super) fn smoke_runner() -> bool {
                 for index in 0..count {
                     let view: *mut AnyObject = msg_send![views, objectAtIndex: index as isize];
                     let frame: NSRect = msg_send![view, frame];
-                    let subs: *mut AnyObject = msg_send![view, subviews];
+                    let keycap = keycap_content_view(view);
+                    let subs: *mut AnyObject = msg_send![keycap, subviews];
                     let sub_count: usize = msg_send![subs, count];
                     if sub_count == 0 || sub_count > 2 {
                         eprintln!(
@@ -2040,11 +2133,12 @@ pub(super) fn smoke_runner() -> bool {
         && grip_valid
         && config_restored
         && preview_valid
+        && clear_style_swap_keeps_glass_host_local
         && (dev_only_material_forced || every_material_paints_its_surface)
         && (dev_only_material_forced || theme_refresh_retints_surface))
     {
         crate::log_info!(
-            "[smoke-keystroke-display-panel] which: structure={valid} isolated={smoke_process_isolated} rail={rail_geometry_valid} row={row_split_valid} column_pair={column_pair_margins_valid} stream={stream_alignment_valid} settings={settings_button_valid} grip={grip_valid} config={config_restored} preview={preview_valid} surface={every_material_paints_its_surface} theme={theme_refresh_retints_surface} dev_only_material={dev_only_material_forced}"
+            "[smoke-keystroke-display-panel] which: structure={valid} isolated={smoke_process_isolated} rail={rail_geometry_valid} row={row_split_valid} column_pair={column_pair_margins_valid} stream={stream_alignment_valid} settings={settings_button_valid} grip={grip_valid} config={config_restored} preview={preview_valid} clear_swap={clear_style_swap_keeps_glass_host_local} surface={every_material_paints_its_surface} theme={theme_refresh_retints_surface} dev_only_material={dev_only_material_forced}"
         );
     }
     valid
@@ -2057,6 +2151,7 @@ pub(super) fn smoke_runner() -> bool {
         && grip_valid
         && config_restored
         && preview_valid
+        && clear_style_swap_keeps_glass_host_local
         && (dev_only_material_forced || every_material_paints_its_surface)
         && (dev_only_material_forced || theme_refresh_retints_surface)
 }
@@ -2250,6 +2345,20 @@ fn smoke_preview_keeps_security_state() -> bool {
     previewing && paused_while_previewing && still_previewing && resumed
 }
 
+/// The view that carries a keycap's labels. On Liquid Glass the container's direct child is the
+/// system glass shell; its `contentView` is the label-bearing keycap. On fallback materials the
+/// direct child already is that keycap.
+unsafe fn keycap_content_view(view: *mut AnyObject) -> *mut AnyObject {
+    let responds: bool = msg_send![view, respondsToSelector: sel!(contentView)];
+    if responds {
+        let content: *mut AnyObject = msg_send![view, contentView];
+        if !content.is_null() {
+            return content;
+        }
+    }
+    view
+}
+
 /// What the preview's keycap subviews look like right now: how many there are, and whether every
 /// one of them sits inside the badge container it was laid out for.
 struct KeycapLayout {
@@ -2331,7 +2440,8 @@ unsafe fn text_centroid_offsets(
     for (index, badge) in badges.iter().enumerate().take(count) {
         let badge_view: *mut AnyObject = msg_send![views, objectAtIndex: index as isize];
         let badge_frame: NSRect = msg_send![badge_view, frame];
-        let fields: *mut AnyObject = msg_send![badge_view, subviews];
+        let keycap = keycap_content_view(badge_view);
+        let fields: *mut AnyObject = msg_send![keycap, subviews];
         let field_count: usize = msg_send![fields, count];
         // A lone keycap holds one label field, or two when a column renders its merge count
         // on a suffix row below the glyph; the glyph field is always added first.
@@ -2673,6 +2783,7 @@ unsafe fn create_panel(
     ];
     // Before any content is built: the gear's dynamic ink resolves against this appearance.
     apply_panel_appearance(panel);
+    crate::glass::force_window_active_appearance(panel);
     let _: () = msg_send![panel, setLevel: 3isize];
     let _: () = msg_send![panel, setOpaque: false];
     let _: () = msg_send![panel, setHasShadow: false];
@@ -2735,8 +2846,6 @@ unsafe fn create_panel(
         make_settings_button(settings_button_frame(orientation, provisional));
     let _: () = msg_send![backdrop.content_parent, addSubview: settings_view];
     release_obj(settings_view);
-    *PANEL_EDGE.lock().unwrap() =
-        crate::glass::install_hud_bevel(&backdrop, crate::glass::PANEL_CORNER_RADIUS);
     *PANEL_BACKDROP.lock().unwrap() = Some(backdrop);
     release_obj(badge_container);
     release_obj(grip_view);
@@ -3053,16 +3162,7 @@ unsafe fn backdrop_structure_valid(panel: *mut AnyObject, badge_container: *mut 
     let Some(backdrop) = installed_backdrop() else {
         return false;
     };
-    let Some(edge) = *PANEL_EDGE.lock().unwrap() else {
-        return false;
-    };
-    let Some(edge_class) = objc2::runtime::AnyClass::get(c"OhMyTabHudBevel") else {
-        return false;
-    };
-    let hud_edge: bool = msg_send![edge.0, isKindOfClass: edge_class];
-    if !hud_edge {
-        return false;
-    }
+    // The native glass rim supplies the edge now; there is no HUD-owned bevel view to require.
     let Some(material) = backdrop.material_root else {
         return false;
     };
@@ -3109,14 +3209,13 @@ unsafe fn backdrop_structure_valid(panel: *mut AnyObject, badge_container: *mut 
             !host_clips
         };
         let inner: *mut AnyObject = msg_send![glass.0, contentView];
-        let Some(fill) = backdrop.compensation_view else {
-            return false;
+        let fill_ok = match (backdrop.compensation_view, backdrop.compensation_layer) {
+            (Some(fill), Some(fill_layer)) => {
+                view_contains_subview(inner, fill.0) && !fill_layer.0.is_null()
+            }
+            (None, None) => true,
+            _ => false,
         };
-        let fill_layer = backdrop.compensation_layer;
-        let Some(fill_layer) = fill_layer else {
-            return false;
-        };
-        let fill_is_child = view_contains_subview(inner, fill.0);
         let badges_are_child = view_contains_subview(inner, badge_container);
         (is_glass || glass_is_hosted)
             && style_matches
@@ -3124,9 +3223,8 @@ unsafe fn backdrop_structure_valid(panel: *mut AnyObject, badge_container: *mut 
             && wrapper_ok
             && (radius - crate::glass::PANEL_CORNER_RADIUS).abs() < 0.01
             && !inner.is_null()
-            && fill_is_child
+            && fill_ok
             && badges_are_child
-            && !fill_layer.0.is_null()
     } else if let Some(host) = backdrop.backdrop_view {
         // The blur-only surface: the window hosts the rounding root, and the child view below the content
         // must really carry a `CABackdropLayer` with filters on it -- a surface that only *looks* like it
@@ -3138,6 +3236,9 @@ unsafe fn backdrop_structure_valid(panel: *mut AnyObject, badge_container: *mut 
         } else {
             msg_send![root_layer, cornerRadius]
         };
+        let host_frame: NSRect = msg_send![host.0, frame];
+        let host_is_root_local =
+            host_frame.origin.x.abs() <= 0.5 && host_frame.origin.y.abs() <= 0.5;
         let host_layer: *mut AnyObject = msg_send![host.0, layer];
         let mut carries_blur = false;
         if !host_layer.is_null() {
@@ -3166,13 +3267,20 @@ unsafe fn backdrop_structure_valid(panel: *mut AnyObject, badge_container: *mut 
         let content_in_root = view_contains_subview(material, backdrop.content_parent);
         let badges_ok = view_contains_subview(backdrop.content_parent, badge_container);
         let radius_ok = (radius - crate::glass::PANEL_CORNER_RADIUS).abs() < 0.01;
-        if !(host_is_child && content_in_root && badges_ok && radius_ok && carries_blur) {
+        if !(host_is_child
+            && host_is_root_local
+            && content_in_root
+            && badges_ok
+            && radius_ok
+            && carries_blur)
+        {
             crate::log_info!(
-                "[smoke-backdrop] host_is_child={host_is_child} content_in_root={content_in_root} badges={badges_ok} radius={radius} radius_ok={radius_ok} blur={carries_blur}"
+                "[smoke-backdrop] host_is_child={host_is_child} host_local={host_is_root_local} content_in_root={content_in_root} badges={badges_ok} radius={radius} radius_ok={radius_ok} blur={carries_blur}"
             );
         }
         material_is_hosted
             && host_is_child
+            && host_is_root_local
             && content_in_root
             && badges_ok
             && host.0 != root
@@ -3262,9 +3370,6 @@ pub(super) unsafe fn apply_glass_properties() {
         return;
     };
     crate::glass::apply_live_properties(backdrop, hud_backdrop_options());
-    if let Some(edge) = *PANEL_EDGE.lock().unwrap() {
-        let _: () = msg_send![edge.0, setNeedsDisplay: true];
-    }
 }
 
 /// The frost material's blur is composited by the window server and ignores layer
@@ -3344,6 +3449,11 @@ unsafe fn backdrop_surface_matches_palette() -> bool {
             // back catches a build or theme-refresh path that installs the retired value (21).
             backdrop.effect_view.is_some() && backdrop_frost_material_matches()
         }
+        // The clear HUD's owned backdrop is unpainted too, but unlike frost its material implementation
+        // is ours: assert the blur host and exactly one live owned blur layer rather than a palette fill.
+        (Some(SurfaceExpectation::SystemBlur), crate::glass::PanelMaterial::Backdrop) => backdrop
+            .backdrop_view
+            .is_some_and(|host| crate::glass::owned_blur_layer_count(host.0) == 1),
         (Some(SurfaceExpectation::SystemBlur), _) => false,
         (Some(SurfaceExpectation::Layer(expected)), _) => backdrop
             .opaque_view
@@ -3471,7 +3581,7 @@ pub(super) unsafe fn apply_backdrop_material() {
     let Some(old) = installed_backdrop() else {
         return;
     };
-    if old.material == crate::glass::PanelMaterial::effective() {
+    if old.material == hud_panel_material() {
         return;
     }
     // The panel rect, not the window's: the window is padded for the shadow, and the hierarchy a swap
@@ -3484,8 +3594,6 @@ pub(super) unsafe fn apply_backdrop_material() {
         crate::glass::PANEL_CORNER_RADIUS,
         hud_backdrop_options(),
     );
-    *PANEL_EDGE.lock().unwrap() =
-        crate::glass::install_hud_bevel(&new, crate::glass::PANEL_CORNER_RADIUS);
     *PANEL_BACKDROP.lock().unwrap() = Some(new);
     apply_glass_properties();
 }
@@ -3697,37 +3805,23 @@ unsafe fn rebuild_badges(
                 ((panel_size.height - badge_size.height) / 2.0).max(0.0),
             )
         };
+        let badge_frame = NSRect::new(origin, badge_size);
         let badge_view: *mut AnyObject = msg_send![class!(NSView), alloc];
         let badge_view: *mut AnyObject = msg_send![
             badge_view,
-            initWithFrame: NSRect::new(origin, badge_size)
+            initWithFrame: NSRect::new(NSPoint::new(0.0, 0.0), badge_size)
         ];
         let _: () = msg_send![badge_view, setWantsLayer: true];
         let layer: *mut AnyObject = msg_send![badge_view, layer];
         let _: () = msg_send![layer, setCornerRadius: crate::theme::RADIUS_CONTROL];
-        let _: () = msg_send![layer, setBorderWidth: 1.0f64];
+        let _: () = msg_send![layer, setBorderWidth: 0.0f64];
 
-        let (background, border, text_color) = if uses_accent_fill(badge.kind) {
-            (
-                accent_keycap_surface(palette),
-                palette.keycap_accent_border,
-                palette.keycap_accent_text,
-            )
+        let (background, text_color) = if uses_accent_fill(badge.kind) {
+            (accent_keycap_surface(palette), palette.keycap_accent_text)
         } else {
-            let (fill, border) = neutral_keycap_surface(palette);
-            (fill, border, palette.primary_text)
+            (neutral_keycap_surface(palette), palette.primary_text)
         };
-        // The chip is an opaque surface: the panel behind it is the user's material, so the text
-        // floors cannot depend on what the panel happens to cover (see `opaque_over`).
         layer_set_background(layer, hex_to_cg_color(background));
-        layer_set_border(layer, hex_to_cg_color(border));
-        let _: () = msg_send![layer, setShadowOpacity: KEYCAP_SHADOW_OPACITY];
-        let _: () = msg_send![layer, setShadowRadius: KEYCAP_SHADOW_RADIUS];
-        let _: () = msg_send![
-            layer,
-            setShadowOffset: NSSize::new(0.0, KEYCAP_SHADOW_OFFSET_Y)
-        ];
-        crate::ffi::layer_set_shadow_color(layer, hex_to_cg_color(0x000000FF));
         if orientation.is_vertical() && badge.repeats > 1 {
             // A merged keycap in a column keeps its glyph in the top cap-height zone and
             // puts the count on its own small row below (non-flipped coordinates: the top
@@ -3799,7 +3893,7 @@ unsafe fn rebuild_badges(
                 text_color,
             );
         }
-        let _: () = msg_send![content, addSubview: badge_view];
+        install_keycap_chrome(content, badge_frame, badge_view);
         release_obj(badge_view);
         // Advance past this keycap and one stream gap. The row also adds the gap after the last
         // keycap; the cursor is past the stream either way, and every position comes from an
@@ -3812,45 +3906,45 @@ unsafe fn rebuild_badges(
     }
 }
 
-/// The surface of a neutral keycap: `(fill, border)`.
-///
-/// The two modes need different fills, and the reason is measurable text contrast:
-/// - **Light**: the card surface at 80% alpha composited to white on the near-white panel (1.05:1),
-///   so the cap had no visible surface at all. The inset field surface reads at 1.12:1 there, and its
-///   text measures 11.6:1 primary / 4.6:1 muted (the values the design doc records for light keycaps).
-///   The token is flattened onto white rather than card: the card-flattened value read as a murky
-///   mid-grey over the bright glass interior.
-/// - **Dark**: the same lighter inset surface dropped the cap's text to 9.77:1 primary and 4.00:1
-///   muted, under the palette's 12:1 and 4.5:1 floors, because light text needs a *dark* cap. Dark
-///   therefore keeps the card surface at 80% (12.67:1 / 5.19:1).
-fn neutral_keycap_surface(palette: &crate::theme::UiPalette) -> (u32, u32) {
-    if palette.dark {
-        (palette.card_bg, palette.card_border)
+/// Wrap one keycap in the same nested chrome the clipboard header uses: a clear system-glass
+/// shell supplies the edge, while the keycap view inside supplies only a faint fill and its label.
+unsafe fn install_keycap_chrome(host: *mut AnyObject, frame: NSRect, child: *mut AnyObject) {
+    if crate::glass::PanelMaterial::effective() == crate::glass::PanelMaterial::LiquidGlass {
+        if let Some(cls) = objc2::runtime::AnyClass::get(c"NSGlassEffectView") {
+            let glass: *mut AnyObject = msg_send![cls, alloc];
+            let glass: *mut AnyObject = msg_send![glass, initWithFrame: frame];
+            let _: () = msg_send![glass, setCornerRadius: crate::theme::RADIUS_CONTROL];
+            let _: () = msg_send![glass, setStyle: 1i64];
+            let _: () = msg_send![child, setAutoresizingMask: 18u64];
+            let _: () = msg_send![glass, setContentView: child];
+            let _: () = msg_send![host, addSubview: glass];
+            release_obj(glass);
+            return;
+        }
+    }
+    let _: () = msg_send![child, setFrame: frame];
+    let _: () = msg_send![host, addSubview: child];
+}
+
+/// The neutral keycap's inner fill. On Liquid Glass the shell supplies the edge, so these values
+/// follow the clipboard header's nested-control hierarchy instead of drawing a border of our own.
+fn neutral_keycap_surface(palette: &crate::theme::UiPalette) -> u32 {
+    if crate::glass::clear_liquid_glass_active() {
+        if palette.dark {
+            KEYCAP_FILL_CLEAR_DARK
+        } else {
+            KEYCAP_FILL_CLEAR_LIGHT
+        }
+    } else if palette.dark {
+        palette.field_bg
     } else {
-        // Flatten onto white, not card: over the bright glass interior the card-flattened value
-        // landed as a warm mid-grey, which is the murk the HUD's chips were read as. The same ink
-        // wash on white keeps the family but lifts the face back to a keycap's light tone.
-        (
-            opaque_over(palette.field_bg, 0xFFFF_FFFF),
-            KEYCAP_BORDER_LIGHT,
-        )
+        KEYCAP_FILL_LIGHT
     }
 }
 
-/// A translucent token flattened onto `base`, so a chip is opaque and independent of the panel.
-///
-/// The keycaps used to be translucent *because* the panel surface was pinned to `window_bg` for them:
-/// the panel now carries the user's material (design-style §3), so a chip that let the
-/// desktop through would take its own text color with it -- light text on a chip that goes light over
-/// a white desktop. The flattened value keeps exactly the RGB the translucent token produced over the
-/// card surface, which is what the tuned contrast numbers were measured against.
-fn opaque_over(token: u32, base: u32) -> u32 {
-    crate::theme::flatten_token(token, base)
-}
-
-/// The accent chip's surface: the accent fill flattened onto the card surface (see [`opaque_over`]).
+/// The accent chip's surface: a translucent accent wash inside the same glass shell.
 fn accent_keycap_surface(palette: &crate::theme::UiPalette) -> u32 {
-    opaque_over(palette.keycap_accent_bg, palette.card_bg)
+    palette.keycap_accent_bg
 }
 
 fn uses_accent_fill(kind: BadgeKind) -> bool {
@@ -4209,43 +4303,19 @@ fn contains(frame: NSRect, point: NSPoint) -> bool {
 mod tests {
     use super::{
         accent_keycap_surface, centered_stream_cursor, content_sized_panel_length,
-        default_edge_frame, max_extent_for_percent, neutral_keycap_surface, opaque_over,
-        preview_badges, resize_frame_preserving_center, resolve_panel_frame, stream_axis_reserves,
+        default_edge_frame, max_extent_for_percent, neutral_keycap_surface, preview_badges,
+        resize_frame_preserving_center, resolve_panel_frame, stream_axis_reserves,
         target_screen_index, trailing_edge_inset, uses_accent_fill, Badge, BadgeCell, Orientation,
         ScreenGeometry, BADGE_GAP, BADGE_H, HEAD_GRIP_RESERVE, HEAD_STREAM_RESERVE,
-        KEYCAP_BORDER_LIGHT, MIN_PANEL_STREAM_EXTENT, PANEL_SIDE_PADDING, PREVIEW_MAX_BADGES,
-        PREVIEW_PHRASE, SETTINGS_BTN_CROSS_INSET, SETTINGS_BTN_GAP, SETTINGS_BTN_SIZE,
-        STREAM_BUDGET_DEDUCTION, TAIL_SETTINGS_RESERVE,
+        MIN_PANEL_STREAM_EXTENT, PANEL_SIDE_PADDING, PREVIEW_MAX_BADGES, PREVIEW_PHRASE,
+        SETTINGS_BTN_CROSS_INSET, SETTINGS_BTN_GAP, SETTINGS_BTN_SIZE, STREAM_BUDGET_DEDUCTION,
+        TAIL_SETTINGS_RESERVE,
     };
     use crate::config::KeystrokeDisplayPosition;
     use crate::keystroke_display::state::{
         estimated_badge_width, estimated_stream_width, BadgeKind, KEYCAP_RAIL_W,
     };
     use objc2_foundation::{NSPoint, NSRect, NSSize};
-
-    #[test]
-    fn clear_glass_removes_the_passive_veil_in_both_themes() {
-        for (dark, regular) in [
-            (false, crate::theme::HUD_GLASS_COMPENSATION_LIGHT),
-            (true, crate::theme::HUD_GLASS_COMPENSATION_DARK),
-        ] {
-            // Regular keeps the tint's RGB but thins the alpha to the glass-preserving lift.
-            let regular_tint = crate::glass::passive_glass_compensation_tint("regular", dark);
-            assert_eq!(
-                regular_tint & 0xFF,
-                crate::glass::PASSIVE_REGULAR_COMPENSATION_ALPHA
-            );
-            assert_eq!(regular_tint >> 8, regular >> 8);
-            assert_eq!(
-                crate::glass::passive_glass_compensation_tint("clear", dark) & 0xFF,
-                0
-            );
-            assert_eq!(
-                crate::glass::passive_glass_compensation_tint("clear", dark) >> 8,
-                regular >> 8
-            );
-        }
-    }
 
     #[test]
     fn dragging_clamps_the_visible_panel_on_the_pointers_screen() {
@@ -4409,17 +4479,17 @@ mod tests {
         // chain -- backdrop -> wash -> cap -> text -- at both extremes, for both cap kinds.
         //
         // Keycap text is a recorded class of its own rather than `text_primary`'s 12:1 floor, which
-        // applies to text on `window_bg`/`card_bg`. The muted floor is the §3.3 hard floor (3.5:1):
-        // an earlier translucent-cap build measured muted at 3.37:1 on the worst backdrop, which is
-        // why the caps are now opaque (see `opaque_over`) and why the floor can be the real one.
-        // This is also why the light neutral cap keeps the inset surface
+        // applies to text on `window_bg`/`card_bg`. The muted floor is the §3.3 hard floor (3.5:1).
+        // The nested-glass caps are intentionally translucent now; this measurement is kept as the
+        // contrast ledger for that visibility decision rather than as a reason to flatten them back
+        // into opaque chips. This is also why the light neutral cap keeps the inset surface
         // (1.12:1 against the panel) even though it cannot reach 12:1: a cap dark enough to read as a
         // surface on a near-white panel cannot also carry 12:1 text.
         const KEYCAP_TEXT_PRIMARY_FLOOR: f64 = 8.0;
         const KEYCAP_TEXT_MUTED_FLOOR: f64 = 3.5;
         for dark in [false, true] {
             let palette = crate::theme::ui_palette_for_mode(dark);
-            let (fill, border) = neutral_keycap_surface(&palette);
+            let fill = neutral_keycap_surface(&palette);
             let cap_text = palette.primary_text;
             let accent_text = palette.keycap_accent_text;
             let keycaps = [
@@ -4445,31 +4515,12 @@ mod tests {
                     );
                 }
             }
-            // The fill identity per mode (the choice this test documents).
-            if dark {
-                assert_eq!(border, palette.card_border);
-                assert_eq!(fill, palette.card_bg, "dark keycaps are the card surface");
-            } else {
-                assert_eq!(
-                    border, KEYCAP_BORDER_LIGHT,
-                    "light keycaps carry their own edge: card_border disappears on the bright panel"
-                );
-                assert_eq!(
-                    fill,
-                    opaque_over(palette.field_bg, 0xFFFF_FFFF),
-                    "light keycaps use the inset surface flattened onto white"
-                );
-            }
-            // Every chip is opaque, which is what makes the text floors independent of the panel
-            // material the user selected: a chip that took its colour from the panel would carry its
-            // own text colour away with it (light text on a chip that goes light over a white
-            // desktop). Separation from the panel comes from the fill where it exists and otherwise
-            // from the chip's hairline border -- the same treatment dark mode always had.
+            // Keycaps are nested translucent controls rather than opaque stickers. They keep
+            // enough alpha to remain surfaces, while still letting the glass panel read through.
             for (kind, fill, _) in keycaps {
-                assert_eq!(
-                    fill & 0xFF,
-                    0xFF,
-                    "dark={dark} {kind}: chip surfaces must be opaque"
+                assert!(
+                    fill & 0xFF < 0xFF,
+                    "dark={dark} {kind}: chip surfaces must stay translucent"
                 );
             }
         }

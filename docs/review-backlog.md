@@ -787,3 +787,8 @@ Gate: `scripts/gate.sh --offline` -> 75 (INCOMPLETE), six headless tiers PASSED.
 - **注入型指针的滚动方向只补偿有证据的来源（RustDesk）**（rustdesk-scroll-direction 轮，R2 MEDIUM——**接受为设计限制**）。`compensate_injected` 只对「来源约定已知」且「系统确实翻转物理滚轮」两者同时成立时生效：`injector_forwards_raw_delta()` 由注入进程 worker 在非 HID 线程解析 bundle id / 名称后发布（RustDesk 命中 `com.carriez.rustdesk` 或名称含 rustdesk），未知来源保留修正前的行为。除 RustDesk 之外的软件 KVM 若也原样转发方向，用户仍会看到修正前的（方向相反的）反转语义。
   **为什么这样处理：** 注入事件上没有字段能说明发送端是否已按本机偏好预翻转，也不能从事件本身推断其约定；对未知来源一律翻转会改变目前正常工作的配置。把识别范围限定在有实测证据的来源，是唯一不会引入回归的做法。
   **重新审视的触发条件：** 收到其它软件 KVM（Deskflow、Synergy、Barrier 等）注入滚轮方向错误的报告时：在 `rustdesk_identity` 旁边补一条身份判定并加单测，同时补一条「未知来源不补偿」的回归断言；若将来事件携带来源约定字段，则改为读取该字段而不是靠进程身份。
+
+
+- **零模糊开发对照会被 owned-blur 层数断言误报**（clear-hud 轮，R2 LOW，2026-12-01，**延后**：诊断路径）。`--glass-blur=0` 是合法的 no-blur 对照，`apply_blur_underlay` 会有意移除命名层；但剪贴板冒烟和 HUD 的 Backdrop 检查目前固定期望一层，因此强制 `--panel-material=backdrop --glass-blur=0` 这类开发对照会被误判。
+  **为什么延后：** 这只影响显式开发对照，不影响任何 shipped 材质路径；正确修法是让每条断言读取该材质实际生效的半径，零半径期望零层、正半径期望一层。它不是本轮功能路径的准入证据。
+  **重新审视的触发条件：** 下一次改动 owned-blur 开发对照、`--glass-blur` 语义或这两处冒烟时，按实际生效半径分层断言。

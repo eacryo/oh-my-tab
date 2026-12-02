@@ -398,33 +398,36 @@ pub(crate) fn smoke_runner() -> bool {
                 "initial picker style must follow settings"
             );
             let original = CONFIG.read().unwrap().appearance.glass_style.clone();
+            let material_root = backdrop
+                .material_root
+                .expect("liquid glass has a stable material host");
             for style in ["regular", "clear", "regular"] {
                 CONFIG.write().unwrap().appearance.glass_style = style.into();
-                crate::glass::apply_live_properties(backdrop, detail::picker_backdrop_options());
+                detail::apply_glass_properties();
                 let installed: i64 = msg_send![glass.0, style];
                 assert_eq!(
                     installed,
                     expected(),
                     "live picker style must follow settings"
                 );
-                let veil_count = usize::from(
-                    crate::config::effective_glass_style() == "clear"
-                        && !crate::theme::resolved_is_dark(),
-                );
+                let veil_expected_hidden = crate::theme::resolved_is_dark()
+                    || crate::config::effective_glass_style() == "clear";
                 for _ in 0..2 {
-                    crate::glass::apply_live_properties(
-                        backdrop,
-                        detail::picker_backdrop_options(),
+                    detail::apply_glass_properties();
+                    assert_eq!(
+                        detail::installed_picker_panel_veil_hidden(),
+                        Some(veil_expected_hidden),
+                        "the clear picker must not keep its panel-wide wash, while regular light keeps it"
                     );
                     assert_eq!(
-                        crate::glass::floor_veil_count(backdrop.content_parent),
-                        veil_count,
-                        "reference lift must be unique in light clear and absent in regular/dark"
+                        crate::glass::owned_blur_layer_count(material_root.0),
+                        1,
+                        "a live glass restyle must reuse exactly one owned blur layer"
                     );
                 }
             }
             CONFIG.write().unwrap().appearance.glass_style = original;
-            crate::glass::apply_live_properties(backdrop, detail::picker_backdrop_options());
+            detail::apply_glass_properties();
         }
         let expected = crate::glass::panel_outline_enabled()
             && backdrop.material != crate::glass::PanelMaterial::LiquidGlass

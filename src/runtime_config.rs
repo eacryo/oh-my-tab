@@ -986,6 +986,14 @@ mod tests {
         assert_ne!(mixed.logging.level, base.logging.level);
         assert!(!settings_window_rebuild_required(&base, &mixed));
 
+        // A glass-style change refreshes the installed material through the visual path; it is not
+        // itself a structural panel-material change.
+        let glass_style = mutate(|cfg| cfg.appearance.glass_style = "clear".into());
+        assert!(
+            !change_flags(&base, &glass_style, ConfigChangeSource::Settings).panel_material,
+            "regular/clear is a live glass property, not a different material implementation"
+        );
+
         for (label, new) in [
             ("theme", mutate(|cfg| cfg.appearance.theme = "dark".into())),
             (

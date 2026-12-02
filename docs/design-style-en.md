@@ -316,8 +316,8 @@ contract is shared; only the implementation is material-specific where a materia
 The clipboard picker, switcher and keystroke HUD follow the configured regular/clear glass style,
 both when created and during live settings changes. The two looks now separate the way their names
 promise: regular is the frosted look, adding a 16pt owned Gaussian blur underlay beneath the system glass;
-clear adds no owned blur or brightening veil, so larger background shapes and colours remain visible through
-it. A stable, non-clipping material host lets live changes reuse or remove that one named
+clear adds a 4pt owned blur and no brightening veil, so larger background shapes and colours remain visible through
+it while fine text is softened. A stable, non-clipping material host lets live changes reuse or retune that one named
 underlay without replacing content or changing system-owned filters. Live property refreshes preserve the system's
 variant; private variant overrides are development-only and explicitly requested.
 The picker's rounded clip applies to its content view, leaving the system glass layer unmasked
@@ -334,17 +334,17 @@ black at 0.18 opacity, 8pt radius, offset 2pt down. It shares the carrier's roun
 and is disabled together with the elevation shadow. This closer shadow defines the edge against the desktop
 without widening the bright rim (`rg -A5 'const CLIPBOARD_CONTACT_SHADOW' src/theme.rs`).
 
-The keystroke HUD shares the picker's glass style, bevel decoration, high elevation and contact
-shadow. In regular mode its passive glass uses `HUD_GLASS_COMPENSATION_LIGHT` (white at 0xE8 alpha) or
-`HUD_GLASS_COMPENSATION_DARK` (`#1C1C1E` at 0x99) to match the active picker's surface. It keeps its compact
-16pt corner radius; shadow padding may extend beyond the screen while the visible panel retains its
-saved position and edge margin. Clear mode makes this compensation veil transparent in both themes
-so it cannot hide the material's transparency.
+The keystroke HUD shares the picker's glass style, high elevation and contact shadow, but it does
+not use the custom clipboard bevel. It keeps the system `NSGlassEffectView` in both regular and clear
+modes. Because the HUD never becomes key, its window is forced to the active glass appearance and the
+view uses content lensing mode 3; together those restore the small strip's refractive edge without a
+compensation veil or a drawn substitute rim. The panel keeps its compact 16pt corner radius; shadow
+padding may extend beyond the screen while the visible panel retains its saved position and edge margin.
 
-The clear HUD's compact silhouette uses a stronger inner bevel (`HUD_CLEAR_EDGE_WIDTH`, 1.25pt,
-and `HUD_CLEAR_EDGE_HIGHLIGHT`, white at 88%) fading to the shared bottom shade. This keeps the lit
-top edge and rounded shoulders visible at its small size. Regular HUD and the larger panels retain
-the shared 0.5pt inner bevel; material color, shadow and hit testing are unchanged.
+The HUD's keycaps are nested glass controls rather than opaque chips. Each keycap sits in a clear
+`NSGlassEffectView` shell, like the clipboard header's search capsule and orb buttons; the keycap view
+inside carries only a faint translucent fill and its label. The shell supplies the edge, so the keycap
+itself draws neither a border nor a shadow.
 
 **A panel's surface is its material, and the ink carries the contrast.** No panel paints a text surface
 over its material: a surface only ever covered part of the panel, so it banded against the material
@@ -361,7 +361,7 @@ material-free cell inside the panel 1.000, a plain translucent overlay 0.43,
 `NSVisualEffectView(.hudWindow)` 0.19): every `NSGlassEffectView` configuration collapses that energy to
 0.000-0.003 -- every variant, `regular`/`clear`, glass as the window's content view or as a subview, tinted
 or not, key or non-key panel, same-process and cross-process backdrops. **That fine-texture result does not measure the readability of larger background text.**
-Regular now adds the owned 16pt blur described above; clear carries no owned blur. The looks are:
+Regular now adds the owned 16pt blur described above; clear carries an owned 4pt blur. The looks are:
 
 | Look | `style` | Tint |
 | --- | --- | --- |
@@ -375,7 +375,8 @@ contrast measurements. The regular mode's light/dark split is measured,
 not taste: with no text surface on the panel the ink sits on the glass itself, and the light tint in dark mode
 leaves the surface mid-grey, where the palette's caption ink cannot exceed 2.07:1. With the dark tint the same
 cell measures 9.93:1 on a black backdrop and 6.00:1 on a white one
-(`scripts/e2e/panel-contrast.sh`). Two attempts at being
+(`scripts/e2e/panel-contrast.sh`, whose liquid-glass launches are pinned to the regular style unless
+`GLASS_STYLE=clear` is set explicitly). Two attempts at being
 cleverer than that are recorded because both shipped during this work and both were wrong:
 
 - Re-lighting the tint per mode left dark mode purple -- `palette.window_bg` there is near-black, so a
@@ -871,8 +872,9 @@ radius, and vertical offset. Use those constants for both dropdowns and tooltips
 represented the same way (`ELEVATION_HIGH_*`), and the floating panels use it: the switcher, the
 
 The development-only `--panel-backdrop=image:/absolute/path` fixture displays a supplied reference image
-below floating panels without changing the desktop wallpaper or activating another app. It is removed
-when that development instance stops.
+below floating panels without changing the desktop wallpaper or activating another app. Because the fixture
+covers the screen, it always places a visible floating close control at the screen's upper-right corner;
+clicking it removes every controlled backdrop. It is also removed when that development instance stops.
 
 ## 8. Animation
 
@@ -910,5 +912,6 @@ work, tracked in `docs/review-backlog.md` #86. The deviation is limited to the c
 and is removed once #86 lands.
 
 The development-only `--panel-backdrop=image:/absolute/path` switch places a supplied reference image
-below floating panels without changing the desktop wallpaper or activating another app; stopping that
-development instance removes it.
+below floating panels without changing the desktop wallpaper or activating another app. Because the fixture
+covers the screen, it always places a visible floating close control at the screen's upper-right corner;
+clicking it removes every controlled backdrop. Stopping that development instance removes it as well.

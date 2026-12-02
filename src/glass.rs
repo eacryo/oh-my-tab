@@ -21,27 +21,10 @@ pub(crate) const CLIPBOARD_PANEL_RADIUS: f64 = 32.0;
 /// AppKit darkens Liquid Glass in passive panels; this alpha matches the clipboard detail panel.
 pub(crate) const INACTIVE_GLASS_COMPENSATION_ALPHA: u32 = 0x99;
 
-/// The regular look's veil strength for a passive panel: enough to keep the bare panel from the
-/// passive murk, translucent enough that the glass still reads.
-pub(crate) const PASSIVE_REGULAR_COMPENSATION_ALPHA: u32 = 0x60;
+/// The lensing mode small passive Liquid Glass surfaces use. The independent probe shows mode 3 is
+/// the one that restores the bent/reflected edge on a 54pt strip; lower modes are visibly weaker.
+pub(crate) const PASSIVE_GLASS_CONTENT_LENSING: i64 = 3;
 
-/// The compensation veil for a panel that never becomes key (the keystroke HUD, the Dock preview):
-/// passive glass renders dimmer than the key window's, and the veil lifts it back toward the active
-/// surface. Clear glass must remain translucent, so its veil carries no alpha; regular keeps the
-/// tint's RGB at a partial lift -- full strength covered the panel in an opaque fill, which is what
-/// read as "no glass".
-pub(crate) fn passive_glass_compensation_tint(style: &str, dark: bool) -> u32 {
-    let tint = if dark {
-        crate::theme::HUD_GLASS_COMPENSATION_DARK
-    } else {
-        crate::theme::HUD_GLASS_COMPENSATION_LIGHT
-    };
-    if glass_style_index(style) == 1 {
-        tint & 0xFFFF_FF00
-    } else {
-        (tint & 0xFFFF_FF00) | PASSIVE_REGULAR_COMPENSATION_ALPHA
-    }
-}
 /// How a panel holds the contrast table for the text it draws.
 ///
 /// Panels sit on the user's material, so their ink is the **system's vibrant label color** rather than
@@ -157,8 +140,6 @@ const FROST_MATERIAL_LIGHT: i64 = 13; // hudWindow
 pub(crate) struct BackdropOptions {
     /// Liquid Glass darkens in passive panels; this alpha matches the clipboard detail panel.
     pub(crate) compensation_alpha: Option<u32>,
-    /// Optional RGB for passive compensation when the panel never becomes key.
-    pub(crate) compensation_tint: Option<u32>,
     /// The panel's declared elevation. `None` means the panel casts no shadow, and no shadow carrier is
     /// built at all -- so the material keeps the hierarchy it had before the carrier existed, which is
     /// what makes `--panel-shadow=off` a true baseline for the blur-retention measurement rather than a
@@ -166,6 +147,10 @@ pub(crate) struct BackdropOptions {
     pub(crate) elevation: Option<crate::theme::Elevation>,
     /// Keep the native effect's edge outside the content clip.
     pub(crate) native_glass_edge: bool,
+    /// A surface-specific Liquid Glass lensing mode. Small passive surfaces need the system's lensed
+    /// edge to read as glass; the larger active sheets keep AppKit's default unless a launch override
+    /// asks otherwise.
+    pub(crate) content_lensing: Option<i64>,
     /// A frost surface's `NSVisualEffectView` material for this panel only, overriding the shared
     /// `frost_material()`. Used by a surface that should read like a menu rather than like the HUD:
     /// the materials are different stock looks, and the menu one is the only way to borrow that.
@@ -184,9 +169,9 @@ impl BackdropOptions {
     pub(crate) const fn new(compensation_alpha: Option<u32>) -> Self {
         Self {
             compensation_alpha,
-            compensation_tint: None,
             elevation: None,
             native_glass_edge: false,
+            content_lensing: None,
             frost_material: None,
             material: None,
         }
@@ -210,8 +195,8 @@ impl BackdropOptions {
         self
     }
 
-    pub(crate) const fn with_compensation_tint(mut self, tint: u32) -> Self {
-        self.compensation_tint = Some(tint);
+    pub(crate) const fn with_content_lensing(mut self, lensing: i64) -> Self {
+        self.content_lensing = Some(lensing);
         self
     }
 }
@@ -343,7 +328,7 @@ pub(crate) enum PanelMaterial {
     /// a controlled backdrop -- the same blur (both destroy the 0.5pt checkerboard, retention 0.000) at
     /// +8.6 of lift instead of +46.5, with the radius knob moving retention monotonically (0 -> 0.985,
     /// 5 -> 0.020, 10/20 -> 0.000) while the lift stays put. Transparency is not spent on blur here, which
-    /// is the point. Development channel: `--panel-material=backdrop` until the look is judged.
+    /// is the point. The development channel `--panel-material=backdrop` exposes it as a control surface.
     Backdrop,
 }
 
@@ -393,6 +378,13 @@ impl PanelMaterial {
     }
 }
 
+/// The passive-panel material in force now, including the accessibility fallback. Passive panels use
+/// the same material as active ones; their non-key appearance is corrected through the active glass
+/// appearance and content lensing rather than by substituting another material.
+pub(crate) fn passive_panel_material() -> PanelMaterial {
+    PanelMaterial::effective()
+}
+
 impl PanelMaterial {
     /// The config value this material is written as -- the inverse of `from_config_value`, so a caller
     /// that temporarily swaps the material under a live surface can put the configuration back.
@@ -438,7 +430,10 @@ pub(crate) struct InstalledBackdrop {
     pub(crate) opaque_view: Option<ObjPtr>,
     /// The blur-only surface's layer host view (`PanelMaterial::Backdrop`).
     pub(crate) backdrop_view: Option<ObjPtr>,
-    /// Liquid Glass's inactive-panel darkening fill. Never a contrast device.
+    /// The edge-only system glass an owned clear backdrop borrows for its rim refraction.
+    pub(crate) edge_glass_view: Option<ObjPtr>,
+    /// The material's translucent fill: passive-glass compensation, or the owned clear backdrop's tint.
+    /// Never a contrast device.
     pub(crate) compensation_view: Option<ObjPtr>,
     pub(crate) compensation_layer: Option<ObjPtr>,
     /// The panel outline decoration (see [`install_panel_outline`]); `None` while the development switch
@@ -446,10 +441,212 @@ pub(crate) struct InstalledBackdrop {
     pub(crate) outline_view: Option<ObjPtr>,
 }
 
+/// The inward width of the system-glass ring an owned backdrop borrows. Wide enough for the rim's
+/// refraction to read, narrow enough that the panel body remains the owned blur rather than passive glass.
+const OWNED_GLASS_EDGE_WIDTH: f64 = 8.0;
+
+fn edge_rect(size: NSSize, inset: f64) -> crate::ffi::CGRect {
+    crate::ffi::CGRect {
+        x: inset,
+        y: inset,
+        w: (size.width - inset * 2.0).max(0.0),
+        h: (size.height - inset * 2.0).max(0.0),
+    }
+}
+
+/// A compound outer/inner rounded path. Used with CAShapeLayer's even-odd fill rule, so the inner
+/// rounded rect punches the panel body out of the mask and leaves only the edge ring.
+unsafe fn rounded_ring_path(size: NSSize, radius: f64, inset: f64) -> *mut c_void {
+    let outer_rect = edge_rect(size, 0.0);
+    let inner_rect = edge_rect(size, inset);
+    let outer =
+        crate::ffi::CGPathCreateWithRoundedRect(outer_rect, radius, radius, std::ptr::null());
+    let inner_radius = (radius - inset).max(0.0);
+    let inner = crate::ffi::CGPathCreateWithRoundedRect(
+        inner_rect,
+        inner_radius,
+        inner_radius,
+        std::ptr::null(),
+    );
+    if outer.is_null() || inner.is_null() {
+        if !outer.is_null() {
+            crate::ffi::CFRelease(outer as *const c_void);
+        }
+        if !inner.is_null() {
+            crate::ffi::CFRelease(inner as *const c_void);
+        }
+        return std::ptr::null_mut();
+    }
+    let ring = crate::ffi::CGPathCreateMutable();
+    if ring.is_null() {
+        crate::ffi::CFRelease(outer as *const c_void);
+        crate::ffi::CFRelease(inner as *const c_void);
+        return std::ptr::null_mut();
+    }
+    crate::ffi::CGPathAddPath(ring, std::ptr::null(), outer as *const c_void);
+    crate::ffi::CGPathAddPath(ring, std::ptr::null(), inner as *const c_void);
+    crate::ffi::CFRelease(outer as *const c_void);
+    crate::ffi::CFRelease(inner as *const c_void);
+    ring
+}
+
+fn glass_edge_container_class_handle() -> crate::ffi::StaticClass {
+    static CLASS: OnceLock<crate::ffi::StaticClass> = OnceLock::new();
+    crate::ffi::StaticClass::register_once(&CLASS, c"OhMyTabGlassEdgeContainer", || {
+        crate::ffi::build_class(
+            c"OhMyTabGlassEdgeContainer",
+            class!(NSView),
+            |builder| unsafe {
+                builder.add_method::<AnyObject, _>(
+                    sel!(layout),
+                    glass_edge_layout as unsafe extern "C" fn(*mut AnyObject, Sel),
+                );
+            },
+        )
+    })
+}
+
+fn glass_edge_container_class() -> *mut AnyObject {
+    glass_edge_container_class_handle().0 as *mut AnyObject
+}
+
+extern "C" fn glass_edge_layout(this: *mut AnyObject, _cmd: Sel) {
+    crate::callback_guard::void("glass_edge_layout", || unsafe {
+        type F = unsafe extern "C" fn(*mut crate::ffi::ObjcSuper, Sel) -> ();
+        let mut sup = crate::ffi::ObjcSuper::for_defined_class(
+            this as *mut c_void,
+            glass_edge_container_class_handle(),
+        );
+        let send: F = std::mem::transmute(crate::ffi::objc_msgSendSuper as *const ());
+        send(&mut sup, sel!(layout));
+        sync_glass_edge_mask(this);
+    });
+}
+
+unsafe fn glass_edge_child(container: *mut AnyObject) -> *mut AnyObject {
+    let subviews: *mut AnyObject = msg_send![container, subviews];
+    if subviews.is_null() {
+        return std::ptr::null_mut();
+    }
+    let count: usize = msg_send![subviews, count];
+    if count == 0 {
+        return std::ptr::null_mut();
+    }
+    msg_send![subviews, objectAtIndex: 0usize]
+}
+
+/// Rebuild the edge-only mask at the container's current size. The mask lives on the glass's layer,
+/// so the center of the panel never renders the passive system-glass body; only the rim band does.
+unsafe fn sync_glass_edge_mask(container: *mut AnyObject) {
+    let glass = glass_edge_child(container);
+    if glass.is_null() {
+        return;
+    }
+    let bounds: NSRect = msg_send![container, bounds];
+    let _: () = msg_send![glass, setFrame: bounds];
+    let glass_layer: *mut AnyObject = msg_send![glass, layer];
+    if glass_layer.is_null() {
+        return;
+    }
+    let Some(shape_class) = AnyClass::get(c"CAShapeLayer") else {
+        return;
+    };
+    let mut mask: *mut AnyObject = msg_send![glass_layer, mask];
+    if mask.is_null() {
+        mask = msg_send![shape_class, layer];
+        if mask.is_null() {
+            return;
+        }
+        let fill_rule = crate::ffi::make_nsstring("even-odd");
+        let _: () = msg_send![mask, setFillRule: fill_rule];
+        crate::ffi::CFRelease(fill_rule as *const c_void);
+        crate::ffi::shape_layer_set_fill_color(mask, crate::ffi::hex_to_cg_color(0xFFFF_FFFF));
+        let _: () = msg_send![glass_layer, setMask: mask];
+    }
+    let _: () = msg_send![mask, setFrame: NSRect::new(NSPoint::new(0.0, 0.0), bounds.size)];
+    let radius: f64 = msg_send![glass, cornerRadius];
+    let path = rounded_ring_path(bounds.size, radius, OWNED_GLASS_EDGE_WIDTH);
+    if !path.is_null() {
+        crate::ffi::shape_layer_set_path(mask, path);
+        crate::ffi::CFRelease(path as *const c_void);
+    }
+}
+
+/// Create the edge-only system glass ring used by the owned clear backdrop. The center is masked away;
+/// what remains is the system's rim sampling/refraction without its passive milky body.
+unsafe fn install_glass_edge_ring(
+    root: *mut AnyObject,
+    size: NSSize,
+    corner_radius: f64,
+    tint_hex: u32,
+) -> Option<ObjPtr> {
+    let glass_class = AnyClass::get(c"NSGlassEffectView")?;
+    let container_class = glass_edge_container_class();
+    let container: *mut AnyObject = msg_send![container_class, alloc];
+    let container: *mut AnyObject = msg_send![container, initWithFrame: NSRect::new(
+        NSPoint::new(0.0, 0.0),
+        size
+    )];
+    if container.is_null() {
+        return None;
+    }
+    let _: () = msg_send![container, setAutoresizingMask: 18u64];
+    let _: () = msg_send![container, setWantsLayer: true];
+    let glass: *mut AnyObject = msg_send![glass_class, alloc];
+    let glass: *mut AnyObject = msg_send![glass, initWithFrame: NSRect::new(
+        NSPoint::new(0.0, 0.0),
+        size
+    )];
+    if glass.is_null() {
+        release_obj(container);
+        return None;
+    }
+    let _: () = msg_send![glass, setCornerRadius: corner_radius];
+    let _: () =
+        msg_send![glass, setStyle: glass_style_index(&crate::config::effective_glass_style())];
+    let _: () = msg_send![glass, setTintColor: hex_to_ns_color(tint_hex)];
+    let _: () = msg_send![glass, setAutoresizingMask: 18u64];
+    let _: () = msg_send![glass, setWantsLayer: true];
+    let _: () = msg_send![container, addSubview: glass];
+    sync_glass_edge_mask(container);
+    let _: () = msg_send![root, addSubview: container];
+    release_obj(container);
+    let edge = ObjPtr::new(glass);
+    release_obj(glass);
+    Some(edge)
+}
+
+/// Install the translucent fill a material carries between its backdrop and the panel content. For
+/// passive system glass this compensates AppKit's inactive-window darkening; for the owned clear
+/// backdrop it carries the same measured tint the active system glass receives.
+unsafe fn install_compensation_fill(
+    content: *mut AnyObject,
+    size: NSSize,
+    tint_hex: u32,
+    alpha: u32,
+) -> (Option<ObjPtr>, Option<ObjPtr>) {
+    let fill: *mut AnyObject = msg_send![class!(NSView), alloc];
+    let fill: *mut AnyObject = msg_send![fill, initWithFrame: NSRect::new(
+        NSPoint::new(0.0, 0.0),
+        NSSize::new(size.width, size.height)
+    )];
+    let _: () = msg_send![fill, setWantsLayer: true];
+    let fill_layer: *mut AnyObject = msg_send![fill, layer];
+    set_compensation_tint(fill_layer, tint_hex, alpha);
+    let _: () = msg_send![fill, setAutoresizingMask: 18u64];
+    let _: () = msg_send![content, addSubview: fill];
+    release_obj(fill);
+    (Some(ObjPtr::new(fill)), Some(ObjPtr::new(fill_layer)))
+}
+
 /// Build the shared backdrop hierarchy for the effective material WITHOUT attaching it to
 /// a window, and return the view that will own panel content. Attaching is the caller's
 /// final step so the swap path can reparent panel content while the old hierarchy is
 /// still alive.
+///
+/// Ownership follows the attachment point: with no `embedded_host` the returned material root carries
+/// the builder's `alloc` reference and the window/host installer releases it after adoption; with an
+/// embedded host the host retains the root immediately and the builder balances that reference here.
 unsafe fn build_backdrop(
     frame: NSRect,
     corner_radius: f64,
@@ -488,6 +685,11 @@ unsafe fn build_backdrop(
             // development-only `--glass-variant=`; the shipped path leaves the system's own choice alone.
             if crate::dev_flags::value("glass-variant").is_some() {
                 apply_glass_variant(glass, tuning.variant);
+            }
+            if let Some(lensing) =
+                crate::config::glass_content_lensing_override().or(options.content_lensing)
+            {
+                apply_glass_content_lensing(glass, lensing);
             }
             // Keep a stable, non-clipping host in both looks. Live regular/clear changes can then
             // add or remove the owned blur layer without rebuilding content or touching system layers.
@@ -538,22 +740,7 @@ unsafe fn build_backdrop(
             let _: () = msg_send![content, setAutoresizingMask: 18u64];
 
             let (compensation_view, compensation_layer) = if let Some(alpha) = compensation_alpha {
-                let fill: *mut AnyObject = msg_send![class!(NSView), alloc];
-                let fill: *mut AnyObject = msg_send![fill, initWithFrame: NSRect::new(
-                    NSPoint::new(0.0, 0.0),
-                    NSSize::new(size.width, size.height)
-                )];
-                let _: () = msg_send![fill, setWantsLayer: true];
-                let fill_layer: *mut AnyObject = msg_send![fill, layer];
-                set_compensation_tint(
-                    fill_layer,
-                    options.compensation_tint.unwrap_or(tint_hex),
-                    alpha,
-                );
-                let _: () = msg_send![fill, setAutoresizingMask: 18u64];
-                let _: () = msg_send![content, addSubview: fill];
-                release_obj(fill);
-                (Some(ObjPtr::new(fill)), Some(ObjPtr::new(fill_layer)))
+                install_compensation_fill(content, size, tint_hex, alpha)
             } else {
                 (None, None)
             };
@@ -592,6 +779,7 @@ unsafe fn build_backdrop(
                 effect_view: None,
                 opaque_view: None,
                 backdrop_view: None,
+                edge_glass_view: None,
                 compensation_view,
                 compensation_layer,
                 outline_view: None,
@@ -608,18 +796,22 @@ unsafe fn build_backdrop(
                 let _: () = msg_send![root_layer, setMasksToBounds: true];
             }
             let tuning = MaterialTuning::effective();
-            let blur_radius = tuning.blur_radius;
+            // This material's baseline is its own constant, not the liquid-glass look's radius: otherwise
+            // a liquid-glass tuning change silently moves the blur-only control surface too. A surface or
+            // launch override still wins explicitly, including zero for a no-blur control.
+            let radius =
+                crate::config::glass_blur_radius_override().unwrap_or(BACKDROP_BLUR_RADIUS);
             let blur_saturation = tuning.saturation;
-            let radius = if blur_radius > 0.0 {
-                blur_radius
-            } else {
-                BACKDROP_BLUR_RADIUS
-            };
             // The layer lives on a child view: on the content view's own layer it renders nothing in this
             // window (measured: retention 1.000, the backdrop came through unblurred), one level deeper it
             // blurs.
+            // The host is the root's child, so its frame is root-local even when `frame` itself
+            // positions the root inside an embedded host.
             let host: *mut AnyObject = msg_send![class!(NSView), alloc];
-            let host: *mut AnyObject = msg_send![host, initWithFrame: frame];
+            let host: *mut AnyObject = msg_send![host, initWithFrame: NSRect::new(
+                NSPoint::new(0.0, 0.0),
+                frame.size
+            )];
             let _: () = msg_send![host, setAutoresizingMask: 18u64];
             let _: () = msg_send![host, setWantsLayer: true];
             apply_blur_underlay(
@@ -630,19 +822,30 @@ unsafe fn build_backdrop(
                 NSRect::new(NSPoint::new(0.0, 0.0), frame.size),
             );
             let _: () = msg_send![root, addSubview: host];
+            let tint_hex = resolved_glass_tint_hex();
+            let edge_glass_view = if options.native_glass_edge {
+                install_glass_edge_ring(root, size, corner_radius, tint_hex)
+            } else {
+                None
+            };
             let content: *mut AnyObject = msg_send![class!(NSView), alloc];
             let content: *mut AnyObject = msg_send![content, initWithFrame: NSRect::new(
                 NSPoint::new(0.0, 0.0),
                 NSSize::new(size.width, size.height)
             )];
             let _: () = msg_send![content, setAutoresizingMask: 18u64];
+            let (compensation_view, compensation_layer) = if let Some(alpha) = compensation_alpha {
+                install_compensation_fill(content, size, tint_hex, alpha)
+            } else {
+                (None, None)
+            };
             let _: () = msg_send![root, addSubview: content];
             release_obj(host);
+            release_obj(content);
             if let Some(parent) = embedded_host {
                 let _: () = msg_send![parent, addSubview: root];
-                release_obj(content);
+                release_obj(root);
             }
-            release_obj(root);
             InstalledBackdrop {
                 native_glass_edge: false,
                 material: PanelMaterial::Backdrop,
@@ -653,8 +856,9 @@ unsafe fn build_backdrop(
                 effect_view: None,
                 opaque_view: None,
                 backdrop_view: Some(ObjPtr::new(host)),
-                compensation_view: None,
-                compensation_layer: None,
+                edge_glass_view,
+                compensation_view,
+                compensation_layer,
                 outline_view: None,
             }
         }
@@ -699,8 +903,8 @@ unsafe fn build_backdrop(
             install_floor_veil(effect, size, veil);
             if let Some(host) = embedded_host {
                 let _: () = msg_send![host, addSubview: effect];
+                release_obj(effect);
             }
-            release_obj(effect);
             InstalledBackdrop {
                 native_glass_edge: false,
                 material: PanelMaterial::Frost,
@@ -711,6 +915,7 @@ unsafe fn build_backdrop(
                 effect_view: Some(ObjPtr::new(effect)),
                 opaque_view: None,
                 backdrop_view: None,
+                edge_glass_view: None,
                 compensation_view: None,
                 compensation_layer: None,
                 outline_view: None,
@@ -727,8 +932,8 @@ unsafe fn build_backdrop(
             layer_set_background(layer, hex_to_cg_color(crate::theme::ui_palette().window_bg));
             if let Some(host) = embedded_host {
                 let _: () = msg_send![host, addSubview: plain];
+                release_obj(plain);
             }
-            release_obj(plain);
             InstalledBackdrop {
                 native_glass_edge: false,
                 material: PanelMaterial::Opaque,
@@ -739,6 +944,7 @@ unsafe fn build_backdrop(
                 effect_view: None,
                 opaque_view: Some(ObjPtr::new(plain)),
                 backdrop_view: None,
+                edge_glass_view: None,
                 compensation_view: None,
                 compensation_layer: None,
                 outline_view: None,
@@ -883,12 +1089,14 @@ const GLASS_TINT_DARK: &str = "1c1c1e99";
 const CLEAR_GLASS_TINT_LIGHT: &str = "eeeeee33";
 const CLEAR_GLASS_TINT_DARK: &str = "1c1c1e33";
 pub(crate) const REGULAR_GLASS_BLUR_RADIUS: f64 = 16.0;
+pub(crate) const CLEAR_GLASS_BLUR_RADIUS: f64 = 4.0;
 
 /// The owned blur a style adds beneath the system glass. `regular` is the frosted look; `clear` carries
-/// no owned blur. Unknown values follow the regular fallback, exactly as `glass_style_index` maps them.
+/// only enough blur to soften fine text without turning transmissive glass into frost. Unknown values
+/// follow the regular fallback, exactly as `glass_style_index` maps them.
 pub(crate) fn default_glass_blur_radius(style: &str) -> f64 {
     if style == "clear" {
-        0.0
+        CLEAR_GLASS_BLUR_RADIUS
     } else {
         REGULAR_GLASS_BLUR_RADIUS
     }
@@ -1467,33 +1675,26 @@ fn install_shadow_carrier(
     crate::theme::elevation_insets(level)
 }
 
-/// Hand the carrier to the window and drop this function's own `alloc` reference.
+/// Hand the window root to the window and, when that root is a shadow carrier, drop the carrier's own
+/// `alloc` reference.
 ///
 /// `alloc`/`init` return +1 and `setContentView:` only adds the window's own retain, so without this the
 /// carrier -- and with it the material hierarchy, the shadow layer and their paths -- would stay alive
-/// after a material swap replaced it. The `ObjPtr` stored in `InstalledBackdrop` is a non-owning marker,
-/// so the window's reference is the only one left, which is the shape the other installed views use.
+/// after a material swap replaced it. The material root has a creation reference of its own, which the
+/// caller balances separately once the hierarchy has been adopted. The `ObjPtr` stored in
+/// `InstalledBackdrop` is a non-owning marker, so the window's reference is the one that keeps it alive.
 pub(crate) unsafe fn adopt_window_root(window: *mut AnyObject, root: *mut AnyObject, owned: bool) {
     let _: () = msg_send![window, setContentView: root];
-    // This balances only the carrier's alloc. The caller separately balances the Liquid Glass host
-    // after adoption; the older material branches already balanced theirs in the builder.
     if owned {
         release_obj(root);
     }
 }
 
-fn bevel_profile(hud: bool, style: &str) -> (f64, u32) {
-    if hud && style == "clear" {
-        (
-            crate::theme::HUD_CLEAR_EDGE_WIDTH,
-            crate::theme::HUD_CLEAR_EDGE_HIGHLIGHT,
-        )
-    } else {
-        (
-            crate::theme::CLIPBOARD_EDGE_INNER_WIDTH,
-            crate::theme::CLIPBOARD_EDGE_HIGHLIGHT,
-        )
-    }
+fn bevel_profile() -> (f64, u32) {
+    (
+        crate::theme::CLIPBOARD_EDGE_INNER_WIDTH,
+        crate::theme::CLIPBOARD_EDGE_HIGHLIGHT,
+    )
 }
 
 /// The three stops of the directional rim. The key light is the caller's highlight token; the
@@ -1511,21 +1712,15 @@ fn bevel_rim_stops(highlight: u32, dark: bool) -> (u32, u32, u32) {
 }
 
 extern "C" fn panel_bevel_draw(view: *mut AnyObject, _cmd: Sel, _dirty: NSRect) {
-    crate::callback_guard::void("panel_bevel_draw", || unsafe {
-        draw_panel_bevel(view, false)
-    });
+    crate::callback_guard::void("panel_bevel_draw", || unsafe { draw_panel_bevel(view) });
 }
 
-extern "C" fn hud_bevel_draw(view: *mut AnyObject, _cmd: Sel, _dirty: NSRect) {
-    crate::callback_guard::void("hud_bevel_draw", || unsafe { draw_panel_bevel(view, true) });
-}
-
-unsafe fn draw_panel_bevel(view: *mut AnyObject, hud: bool) {
+unsafe fn draw_panel_bevel(view: *mut AnyObject) {
     if crate::glass::PanelMaterial::effective() != crate::glass::PanelMaterial::LiquidGlass {
         return;
     }
     use crate::theme::*;
-    let (inner_width, highlight) = bevel_profile(hud, &crate::config::effective_glass_style());
+    let (inner_width, highlight) = bevel_profile();
     let bounds: NSRect = msg_send![view, bounds];
     let layer: *mut AnyObject = msg_send![view, layer];
     let panel_radius: f64 = msg_send![layer, cornerRadius];
@@ -1592,17 +1787,10 @@ pub(crate) unsafe fn install_panel_bevel(
     backdrop: &InstalledBackdrop,
     radius: f64,
 ) -> Option<ObjPtr> {
-    install_bevel(backdrop, radius, false)
+    install_bevel(backdrop, radius)
 }
 
-pub(crate) unsafe fn install_hud_bevel(
-    backdrop: &InstalledBackdrop,
-    radius: f64,
-) -> Option<ObjPtr> {
-    install_bevel(backdrop, radius, true)
-}
-
-unsafe fn install_bevel(backdrop: &InstalledBackdrop, radius: f64, hud: bool) -> Option<ObjPtr> {
+unsafe fn install_bevel(backdrop: &InstalledBackdrop, radius: f64) -> Option<ObjPtr> {
     // Keep the silhouette above the native effect, outside its content clip.
     let parent = backdrop.root?.0;
     let material = backdrop.material_root?.0;
@@ -1620,23 +1808,12 @@ unsafe fn install_bevel(backdrop: &InstalledBackdrop, radius: f64, hud: bool) ->
         ),
     );
     static CLASS: OnceLock<crate::ffi::StaticClass> = OnceLock::new();
-    static HUD_CLASS: OnceLock<crate::ffi::StaticClass> = OnceLock::new();
-    let (slot, name, draw) = if hud {
-        (
-            &HUD_CLASS,
-            c"OhMyTabHudBevel",
-            hud_bevel_draw as extern "C" fn(*mut AnyObject, Sel, NSRect),
-        )
-    } else {
-        (
-            &CLASS,
-            c"OhMyTabPanelBevel",
-            panel_bevel_draw as extern "C" fn(*mut AnyObject, Sel, NSRect),
-        )
-    };
-    let cls = crate::ffi::StaticClass::register_once(slot, name, || {
-        crate::ffi::build_class(name, class!(NSView), |builder| {
-            builder.add_method::<AnyObject, _>(sel!(drawRect:), draw);
+    let cls = crate::ffi::StaticClass::register_once(&CLASS, c"OhMyTabPanelBevel", || {
+        crate::ffi::build_class(c"OhMyTabPanelBevel", class!(NSView), |builder| {
+            builder.add_method::<AnyObject, _>(
+                sel!(drawRect:),
+                panel_bevel_draw as extern "C" fn(*mut AnyObject, Sel, NSRect),
+            );
             builder.add_method::<AnyObject, _>(
                 sel!(hitTest:),
                 panel_bevel_hit_test
@@ -1821,6 +1998,7 @@ pub(crate) unsafe fn install_plain_glass_backdrop(
         effect_view: None,
         opaque_view: None,
         backdrop_view: None,
+        edge_glass_view: None,
         compensation_view: None,
         compensation_layer: None,
         outline_view: None,
@@ -1857,9 +2035,9 @@ pub(crate) unsafe fn install_backdrop(
         backdrop.root.unwrap().0,
         carrier_installed(&backdrop),
     );
-    if backdrop.glass.is_some() {
-        release_obj(backdrop.material_root.unwrap().0);
-    }
+    // Window installations own the material root's alloc reference until the window or shadow carrier
+    // has retained the hierarchy. Embedded installations balance that reference inside the builder.
+    release_obj(backdrop.material_root.unwrap().0);
     reassert_glass_layer_clip(&backdrop, corner_radius);
     backdrop.outline_view = install_panel_outline(&backdrop, corner_radius);
     backdrop
@@ -1892,10 +2070,13 @@ pub(crate) unsafe fn install_hosted_backdrop(
     let holder = holder_frame(panel, origin, insets);
     let _: () = msg_send![carrier, setFrame: holder];
     let _: () = msg_send![host, addSubview: carrier];
-    release_obj(carrier);
-    if backdrop.glass.is_some() {
-        release_obj(backdrop.material_root.unwrap().0);
+    // With a shadow carrier there are two creation references to balance: the carrier's and the
+    // material root's. Without one `carrier` *is* the material root, so the single root release below
+    // is the whole balance.
+    if carrier_installed(&backdrop) {
+        release_obj(carrier);
     }
+    release_obj(backdrop.material_root.unwrap().0);
     reassert_glass_layer_clip(&backdrop, corner_radius);
     backdrop.outline_view = install_panel_outline(&backdrop, corner_radius);
     backdrop
@@ -1970,7 +2151,11 @@ pub(crate) unsafe fn swap_backdrop(
     corner_radius: f64,
     options: BackdropOptions,
 ) -> InstalledBackdrop {
-    let mut new = build_backdrop(frame, corner_radius, options, None);
+    // `frame` is the panel rect in screen coordinates, but every view inside the material hierarchy is
+    // framed in the root's local coordinates. Normalizing here keeps the blur host and the shadow layers
+    // from inheriting the panel's screen origin on a live material swap.
+    let local_frame = NSRect::new(NSPoint::new(0.0, 0.0), frame.size);
+    let mut new = build_backdrop(local_frame, corner_radius, options, None);
     // The veil is found by tag rather than by reading each child's tag: the panel's own content views are
     // plain `NSView`s, which do not answer `tag`.
     let retired_veil: *mut AnyObject = msg_send![old.content_parent, viewWithTag: FLOOR_VEIL_TAG];
@@ -2000,11 +2185,9 @@ pub(crate) unsafe fn swap_backdrop(
         forget_carrier_shadow_path(retired.0);
     }
     forget_opaque_fill(old);
-    let insets = install_shadow_carrier(&mut new, frame, corner_radius, options);
+    let insets = install_shadow_carrier(&mut new, local_frame, corner_radius, options);
     adopt_window_root(window, new.root.unwrap().0, carrier_installed(&new));
-    if new.glass.is_some() {
-        release_obj(new.material_root.unwrap().0);
-    }
+    release_obj(new.material_root.unwrap().0);
     remember_panel_insets(window, insets);
     if insets != panel_insets_of(window) {
         // Only reachable when the level itself changed (a dev switch); the window has to be re-padded to
@@ -2114,6 +2297,11 @@ pub(crate) unsafe fn apply_live_properties(backdrop: InstalledBackdrop, options:
         if crate::dev_flags::value("glass-variant").is_some() {
             apply_glass_variant(glass.0, tuning.variant);
         }
+        if let Some(lensing) =
+            crate::config::glass_content_lensing_override().or(options.content_lensing)
+        {
+            apply_glass_content_lensing(glass.0, lensing);
+        }
         // The blur underlay belongs on the material hierarchy, not on the window's content view: with a
         // shadow carrier installed the content view is the carrier, and `apply_blur_underlay` inserts a
         // backdrop layer into whatever it is given.
@@ -2129,6 +2317,26 @@ pub(crate) unsafe fn apply_live_properties(backdrop: InstalledBackdrop, options:
             };
             let gframe: NSRect = msg_send![glass.0, frame];
             apply_blur_underlay(material.0, blur_radius, blur_saturation, radius, gframe);
+        }
+    }
+    if let Some(host) = backdrop.backdrop_view {
+        let radius = crate::config::glass_blur_radius_override().unwrap_or(BACKDROP_BLUR_RADIUS);
+        let mut corner_radius = 0.0;
+        if let Some(root) = backdrop.material_root {
+            let layer: *mut AnyObject = msg_send![root.0, layer];
+            if !layer.is_null() {
+                corner_radius = msg_send![layer, cornerRadius];
+            }
+        }
+        let frame: NSRect = msg_send![host.0, frame];
+        apply_blur_underlay(host.0, radius, tuning.saturation, corner_radius, frame);
+    }
+    if let Some(edge) = backdrop.edge_glass_view {
+        let _: () = msg_send![edge.0, setStyle: style];
+        let _: () = msg_send![edge.0, setTintColor: tint];
+        let container: *mut AnyObject = msg_send![edge.0, superview];
+        if !container.is_null() {
+            sync_glass_edge_mask(container);
         }
     }
     if let Some(effect) = backdrop.effect_view {
@@ -2147,11 +2355,7 @@ pub(crate) unsafe fn apply_live_properties(backdrop: InstalledBackdrop, options:
     }
     if let Some(layer) = backdrop.compensation_layer {
         if let Some(alpha) = options.compensation_alpha {
-            set_compensation_tint(
-                layer.0,
-                options.compensation_tint.unwrap_or(tint_hex),
-                alpha,
-            );
+            set_compensation_tint(layer.0, tint_hex, alpha);
         }
     }
     // The outline is a palette token, not a material one, so it is the one decoration a live appearance
@@ -2235,6 +2439,56 @@ pub(crate) unsafe fn apply_glass_variant(glass: *mut AnyObject, variant: i64) {
     imp(glass, sel, variant);
 }
 
+/// Whether this system's `NSGlassEffectView` still answers the private `_contentLensing` selector.
+pub(crate) fn glass_content_lensing_is_supported() -> bool {
+    objc2::runtime::AnyClass::get(c"NSGlassEffectView").is_some_and(|class| {
+        class
+            .instance_method(objc2::sel!(set_contentLensing:))
+            .is_some()
+    })
+}
+
+/// `[glass set_contentLensing: n]` -- the private lensed-edge selector. No-op where it is absent.
+pub(crate) unsafe fn apply_glass_content_lensing(glass: *mut AnyObject, lensing: i64) {
+    if glass.is_null() {
+        return;
+    }
+    if !glass_content_lensing_is_supported() {
+        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !WARNED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            crate::log_info!(
+                "[glass] content_lensing={lensing} requested, but NSGlassEffectView no longer answers set_contentLensing:; keeping the system look"
+            );
+        }
+        return;
+    }
+    let Some(class) = objc2::runtime::AnyClass::get(c"NSGlassEffectView") else {
+        return;
+    };
+    let sel = objc2::sel!(set_contentLensing:);
+    let Some(method) = class.instance_method(sel) else {
+        return;
+    };
+    let imp: unsafe extern "C-unwind" fn(*mut AnyObject, objc2::runtime::Sel, i64) =
+        std::mem::transmute(method.implementation());
+    imp(glass, sel, lensing);
+}
+
+/// Ask AppKit to treat a passive panel's window as active for material rendering. The window classes
+/// that use this also override `hasActiveAppearance`/`_hasActiveAppearance`; the setter is still needed
+/// because AppKit keeps its own active-appearance state and can recompute it when activation or the
+/// Space changes.
+pub(crate) unsafe fn force_window_active_appearance(window: *mut AnyObject) {
+    if window.is_null() {
+        return;
+    }
+    let selector = objc2::sel!(_setHasActiveAppearance:);
+    let responds: bool = msg_send![window, respondsToSelector: selector];
+    if responds {
+        let _: () = msg_send![window, _setHasActiveAppearance: true];
+    }
+}
+
 /// `[CAFilter filterWithType: "..."]`, or null where the private class or selector is absent.
 unsafe fn make_ca_filter(filter_type: &str) -> *mut AnyObject {
     let Some(class) = objc2::runtime::AnyClass::get(c"CAFilter") else {
@@ -2269,6 +2523,19 @@ unsafe fn owned_blur_layers(parent: *mut AnyObject) -> Vec<*mut AnyObject> {
                 .then_some(layer)
         })
         .collect()
+}
+
+/// How many of our named blur layers a material host carries. The smoke uses the count rather than
+/// presence alone because a live restyle must reuse the one layer, never stack a second one.
+pub(crate) unsafe fn owned_blur_layer_count(host: *mut AnyObject) -> usize {
+    if host.is_null() {
+        return 0;
+    }
+    let layer: *mut AnyObject = msg_send![host, layer];
+    if layer.is_null() {
+        return 0;
+    }
+    owned_blur_layers(layer).len()
 }
 
 /// Update only our named layer; native glass layers and their filters remain system-owned.
@@ -2834,20 +3101,6 @@ mod tests {
     }
 
     #[test]
-    fn clear_hud_has_a_visible_highlight_without_changing_other_panel_edges() {
-        let standard = (
-            crate::theme::CLIPBOARD_EDGE_INNER_WIDTH,
-            crate::theme::CLIPBOARD_EDGE_HIGHLIGHT,
-        );
-        assert_eq!(super::bevel_profile(false, "clear"), standard);
-        assert_eq!(super::bevel_profile(false, "regular"), standard);
-        assert_eq!(super::bevel_profile(true, "regular"), standard);
-        let (width, highlight) = super::bevel_profile(true, "clear");
-        assert!(width > standard.0);
-        assert!((highlight & 0xFF) > (standard.1 & 0xFF));
-    }
-
-    #[test]
     fn clear_glass_keeps_more_background_color_in_both_themes() {
         for dark in [false, true] {
             let regular = crate::config::parse_hex8(super::glass_tint_for_style("regular", dark));
@@ -2856,7 +3109,8 @@ mod tests {
             assert!((clear & 0xFF) < (regular & 0xFF));
         }
         assert_eq!(super::REGULAR_GLASS_BLUR_RADIUS, 16.0);
-        assert_eq!(super::default_glass_blur_radius("clear"), 0.0);
+        assert_eq!(super::CLEAR_GLASS_BLUR_RADIUS, 4.0);
+        assert_eq!(super::default_glass_blur_radius("clear"), 4.0);
         assert_eq!(super::default_glass_blur_radius("regular"), 16.0);
         assert_eq!(super::default_glass_blur_radius("system"), 16.0);
     }
@@ -2891,8 +3145,8 @@ mod tests {
         assert_eq!(super::frost_material(), expected);
     }
 
-    /// Backdrop options carry only the inactive-glass compensation now: there is no per-panel
-    /// "wash the material" policy left to select (see [`BackdropOptions`]).
+    /// Backdrop options carry the inactive-glass compensation plus the surface-specific material
+    /// overrides a small panel can need; there is no per-panel "wash the material" policy left to select.
     #[test]
     fn backdrop_options_carry_the_compensation_alpha() {
         assert_eq!(super::BackdropOptions::new(None).compensation_alpha, None);

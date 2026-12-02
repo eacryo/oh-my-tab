@@ -26,6 +26,12 @@ fn picker_panel_veil_hidden() -> bool {
     clipboard_palette().dark || clear_glass_active()
 }
 
+/// The installed veil's actual visibility, for the panel smoke: the expectation above is a pure
+/// product rule, while this read-back catches a live style/theme refresh that never reached the view.
+pub(crate) unsafe fn installed_picker_panel_veil_hidden() -> Option<bool> {
+    (*PICKER_PANEL_VEIL.lock().unwrap()).map(|veil| msg_send![veil.0, isHidden])
+}
+
 /// Follow the picker's key state while pinned. Liquid Glass chooses a passive appearance after the
 /// panel resigns key; the compensation is only present for that interval and never changes the
 /// material while the picker is active.
@@ -4891,10 +4897,9 @@ unsafe fn add_popover_row_content(
     release_obj(content);
 }
 
-/// Whether the options menu draws a plain system glass body — the header chrome's look, where
-/// `NSGlassEffectView` renders the glass and its edge specular itself — instead of the panel's
-/// tinted shared material. The tinted embedded material stacked the menu's tint over the panel's
-/// and read as a solid card; the plain view is what the orbs and the capsule already use.
+/// Whether the options menu draws a system glass body instead of the panel's tinted shared
+/// material. The tinted embedded material stacked the menu's tint over the panel's and read as a
+/// solid card; a plain `NSGlassEffectView` lets the system draw the glass body and edge specular.
 fn popover_plain_glass() -> bool {
     crate::glass::PanelMaterial::effective() == crate::glass::PanelMaterial::LiquidGlass
         && objc2::runtime::AnyClass::get(c"NSGlassEffectView").is_some()
@@ -4911,6 +4916,12 @@ unsafe fn add_shared_popover_backdrop(
     if popover_plain_glass() {
         let backdrop = crate::glass::install_plain_glass_backdrop(decoration, bounds, POPOVER_R)
             .expect("checked by popover_plain_glass");
+        if let Some(glass) = backdrop.glass {
+            // A filter menu is a transient reading surface, not passive chrome nested in the panel.
+            // The clear nested style lets the list rows beneath it show through; regular keeps the
+            // glass family while giving the menu enough material separation to remain legible.
+            let _: () = msg_send![glass.0, setStyle: 0i64];
+        }
         let _: () = msg_send![popover, addSubview: decoration];
         release_obj(decoration);
         return backdrop;

@@ -285,6 +285,8 @@ extern "C" {
     /// A +1 mutable path, and the two segments the gesture trail draws with. Core Graphics owns the
     /// storage behind the +1: release the path with `CFRelease`, never `release_obj`.
     pub(crate) fn CGPathCreateMutable() -> *mut c_void;
+    /// Append one path to a mutable path (a borrowed source; the mutable path remains +1).
+    pub(crate) fn CGPathAddPath(path: *mut c_void, transform: *const c_void, source: *const c_void);
     pub(crate) fn CGPathMoveToPoint(path: *mut c_void, transform: *const c_void, x: f64, y: f64);
     pub(crate) fn CGPathAddLineToPoint(path: *mut c_void, transform: *const c_void, x: f64, y: f64);
 }

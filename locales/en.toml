@@ -818,3 +818,6 @@ clipboard_open_shortcut = "Open with"
 clipboard_storage_note = "History is written to disk encrypted while the app runs; without keychain access nothing is recorded. \"Clear history on quit or shutdown\" clears it on exit."
 more_title = "There's more to explore"
 more_body = "Configure clipboard history, mouse and window controls, and quick actions in Settings. To reopen it later, click {icon} in the menu bar and choose Settings at the top."
+
+[dev_backdrop]
+close = "Close test backdrop"

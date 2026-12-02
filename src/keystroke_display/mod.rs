@@ -74,6 +74,12 @@ pub(crate) fn e2e_geometry() -> Option<E2ePanelGeometry> {
     panel::e2e_geometry()
 }
 
+/// The glyph the development seed uses for a physical key. It follows the same named-key table as
+/// the real event path: seeding the raw event Unicode for Space would draw an invisible blank keycap.
+fn development_seed_glyph(keycode: u16) -> KeyGlyph {
+    mapping::named_key(keycode).map_or(KeyGlyph::EventUnicode, KeyGlyph::Mapped)
+}
+
 /// Development helper (--show-keystroke-display): seed a visible key panel without a real keystroke,
 /// so an A2 scenario can deliver a pointer gesture to its trailing settings gear. The panel
 /// otherwise only appears from a key event, which a script cannot produce without stealing focus.
@@ -94,7 +100,7 @@ pub(crate) fn show_for_development() {
                 flags: 0,
                 autorepeat: false,
                 unicode: " ".to_string(),
-                glyph: state::KeyGlyph::EventUnicode,
+                glyph: development_seed_glyph(crate::event_tap::keyboard::VK_SPACE),
             },
             mode,
             now,
@@ -586,6 +592,19 @@ mod tests {
     fn development_overrides_do_not_require_environment_configuration() {
         assert!(!Config::default().keystroke_display.enabled);
         assert_eq!(Config::default().keystroke_display.tap_level, "session");
+    }
+
+    /// The development seed must not draw Space as its raw event Unicode: that is a literal blank,
+    /// while the real key path resolves the same keycode through the localized named-key table.
+    #[test]
+    fn the_development_space_seed_uses_the_named_space_glyph() {
+        let expected =
+            crate::keystroke_display::mapping::named_key(crate::event_tap::keyboard::VK_SPACE)
+                .expect("Space is a named key");
+        assert_eq!(
+            super::development_seed_glyph(crate::event_tap::keyboard::VK_SPACE),
+            super::KeyGlyph::Mapped(expected)
+        );
     }
 
     /// The ignored smoke spawns `target/debug/oh-my-tab`, which `cargo test` does not always rebuild:
