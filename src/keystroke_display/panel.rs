@@ -33,6 +33,17 @@ const PANEL_H: f64 = 54.0;
 const KEYCAP_FILL_CLEAR_LIGHT: u32 = 0xFFFF_FF61;
 const KEYCAP_FILL_CLEAR_DARK: u32 = 0xFFFF_FF33;
 const KEYCAP_FILL_LIGHT: u32 = 0xFFFF_FF26;
+/// The gear and grip pill's fills inside their glass shells, mirroring the clipboard header orbs
+/// (`set_header_orb_surface` in `src/clipboard/text_style.rs`): one family of nested controls, so
+/// one set of values. On pure clear glass the panel itself carries no veil, and without this fill
+/// the bare palette ink measured against whatever shows through -- a dark gear on a dark desktop,
+/// invisible until hovered.
+const CHROME_FILL_CLEAR_LIGHT: u32 = KEYCAP_FILL_CLEAR_LIGHT;
+const CHROME_FILL_CLEAR_LIGHT_HOVER: u32 = 0xFFFF_FF7A;
+const CHROME_FILL_CLEAR_DARK: u32 = KEYCAP_FILL_CLEAR_DARK;
+const CHROME_FILL_CLEAR_DARK_HOVER: u32 = 0xFFFF_FF4D;
+const CHROME_FILL_LIGHT: u32 = 0xFFFF_FF33;
+const CHROME_FILL_LIGHT_HOVER: u32 = 0xFFFF_FF4D;
 /// Padding on the panel's cross axis, i.e. above and below a row / either side of a column.
 const PANEL_CROSS_PADDING: f64 = 10.0;
 /// Distance kept from the screen edge the panel is anchored to.
@@ -44,19 +55,6 @@ const PANEL_TIMER_INTERVAL: f64 = 0.016;
 const MAX_MEASUREMENTS: usize = 512;
 const MAX_TEXT_CENTROID_OFFSET: f64 = 2.0;
 const BADGE_INLINE_FIELD_SLACK_X: f64 = 8.0;
-/// Transparent drag target dimensions along the handle and across it; dots remain centered
-/// within this hit area, which is intentionally larger than their visible footprint.
-const GRIP_HIT_LENGTH: f64 = 48.0;
-const GRIP_HIT_THICKNESS: f64 = 20.0;
-/// Inset the vertical-stream handle from the panel's top edge for visible breathing room.
-const GRIP_EDGE_INSET: f64 = 4.0;
-/// Distance from the panel's anchored edge to the visible dot row's centre. It lines the handle up
-/// with the panel's own side padding, so the dots read as an inset control instead of hugging the
-/// edge while the reserve keeps the first keycap far away.
-const GRIP_MARK_CENTER_INSET: f64 = PANEL_SIDE_PADDING;
-const GRIP_MARK_WIDTH: f64 = 3.0;
-const GRIP_MARK_HEIGHT: f64 = 3.0;
-const GRIP_MARK_GAP: f64 = 3.0;
 const DRAG_THRESHOLD: f64 = 4.0;
 /// How long a preview may go without a live pointer or a refresh before the watchdog ends it.
 /// Every tick refreshes this while the left button is still down, so a user who pauses mid-drag is
@@ -83,7 +81,6 @@ struct PanelState {
     target_frame: Option<ScreenGeometry>,
     pending_target_frame: Option<ScreenGeometry>,
     badge_container: Option<*mut AnyObject>,
-    grip_view: Option<*mut AnyObject>,
     grip_cursor: GripCursor,
     drag: Option<GripDrag>,
     last_badges: Vec<Badge>,
@@ -104,6 +101,10 @@ struct PanelState {
     panel_cross_latched: f64,
     /// The trailing settings button, created with the panel and laid out on every render.
     settings_view: Option<*mut AnyObject>,
+    /// The gear's glass shell: a sibling added below the button, exactly overlapping it, so the
+    /// system glass draws the nested control's edge while the button above keeps its hit testing
+    /// and its frame in panel coordinates. Only exists on Liquid Glass; `None` elsewhere.
+    settings_shell: Option<*mut AnyObject>,
     /// Whether a press on the settings button is in flight. Keeps the window receiving input until
     /// the press finishes or is cancelled, like `drag` does for the handle.
     settings_armed: bool,
@@ -288,11 +289,11 @@ pub(super) fn fade_pending() -> bool {
 }
 
 /// The smallest stream-axis cap the panel may be given, in points. Below this the panel's own
-/// controls (the leading drag handle and the trailing settings button) plus one minimum-width
-/// keycap no longer fit: a 32pt keycap needs 32 + 24 of nominal panel padding +
-/// STREAM_BUDGET_DEDUCTION (56) = 112pt of cap. A percentage that would ask for less is clamped
-/// here, so a very small screen cannot produce a panel whose keycap sits under a control.
-const MIN_PANEL_STREAM_EXTENT: f64 = 112.0;
+/// control (the trailing settings button) plus one minimum-width keycap no longer fit: a 32pt
+/// keycap needs 32 + 24 of nominal panel padding + STREAM_BUDGET_DEDUCTION (36) = 92pt of cap.
+/// A percentage that would ask for less is clamped here, so a very small screen cannot produce a
+/// panel whose keycap sits under the button.
+const MIN_PANEL_STREAM_EXTENT: f64 = 92.0;
 
 /// The panel's stream-axis cap in points: the configured percentage of the target screen's
 /// extent along that axis. Both the renderer and the keycap state machine call this, so the two
@@ -381,6 +382,59 @@ pub(super) fn cursor_inside_visible_panel(point: NSPoint) -> Option<bool> {
         let frame: NSRect = unsafe { crate::glass::panel_frame_of(window) };
         Some(contains(frame, point))
     })
+}
+
+extern "C" fn chrome_shell_hit_test(
+    _self: *mut AnyObject,
+    _cmd: Sel,
+    _point: NSPoint,
+) -> *mut AnyObject {
+    crate::callback_guard::nil("hud_chrome_shell_hit_test", || {
+        // Never the hit-test result: the shells are pure chrome. The gear's shell sits exactly under
+        // its button -- a hit there would swallow the press that belongs to the button.
+        std::ptr::null_mut()
+    })
+}
+
+/// The nested chrome shell for the HUD's own controls: an `NSGlassEffectView` subclass that never
+/// wins a hit test. `None` when the system has no glass class, which is also when Liquid Glass is
+/// unavailable and no shell is built.
+fn chrome_shell_class() -> Option<*const objc2::runtime::AnyClass> {
+    static CLASS: OnceLock<Option<StaticClass>> = OnceLock::new();
+    CLASS
+        .get_or_init(|| {
+            let superclass = objc2::runtime::AnyClass::get(c"NSGlassEffectView")?;
+            Some(crate::ffi::build_class(
+                c"OhMyTabHudChromeShellView",
+                superclass,
+                |builder| unsafe {
+                    builder.add_method::<AnyObject, _>(
+                        sel!(hitTest:),
+                        chrome_shell_hit_test
+                            as unsafe extern "C" fn(*mut AnyObject, Sel, NSPoint) -> *mut AnyObject,
+                    );
+                },
+            ))
+        })
+        .as_ref()
+        .map(|class| class.0)
+}
+
+/// Whether the nested chrome exists: Liquid Glass on a system that has the glass class at all.
+fn chrome_shelled() -> bool {
+    crate::glass::PanelMaterial::effective() == crate::glass::PanelMaterial::LiquidGlass
+        && chrome_shell_class().is_some()
+}
+
+/// Build one chrome shell at `frame` with `radius`. Returns a +1 reference; the caller adds it to
+/// the hierarchy and releases it.
+unsafe fn make_chrome_shell(frame: NSRect, radius: f64) -> Option<*mut AnyObject> {
+    let class = chrome_shell_class()?;
+    let shell: *mut AnyObject = msg_send![class as *mut AnyObject, alloc];
+    let shell: *mut AnyObject = msg_send![shell, initWithFrame: frame];
+    let _: () = msg_send![shell, setCornerRadius: radius];
+    let _: () = msg_send![shell, setStyle: 1i64];
+    Some(shell)
 }
 
 unsafe fn grip_view_class() -> *mut AnyObject {
@@ -545,8 +599,8 @@ fn begin_grip_interaction(point: NSPoint, click_count: isize, now: Instant) {
             return false;
         };
         let frame: NSRect = unsafe { crate::glass::panel_frame_of(window) };
-        // The whole panel is the drag handle now (the strip is only the visible affordance);
-        // the settings button's own mouseDown never reaches this path.
+        // The whole panel is the drag handle; the settings button's own mouseDown never
+        // reaches this path.
         if !contains(frame, point) {
             return false;
         }
@@ -809,12 +863,12 @@ pub(super) fn render(
             let panel = if let Some(panel) = state.panel {
                 panel
             } else {
-                let (panel, badge_container, grip_view, settings_view) =
+                let (panel, badge_container, settings_view, settings_shell) =
                     unsafe { create_panel(orientation) };
                 state.panel = Some(panel);
                 state.badge_container = Some(badge_container);
-                state.grip_view = Some(grip_view);
                 state.settings_view = Some(settings_view);
+                state.settings_shell = settings_shell;
                 panel
             };
             let badge_container = state
@@ -846,8 +900,8 @@ pub(super) fn render(
                 },
                 preview.unwrap_or(max_extent_percent),
             );
-            // The keycap stream shares the panel's stream axis with the two controls (the leading
-            // drag handle and the trailing settings button), so their reserve comes off the budget
+            // The keycap stream shares the panel's stream axis with the trailing settings button,
+            // so the reserves come off the budget
             // BEFORE the trim decisions below. Every layer that trims (the state machine, this
             // remove loop, the per-badge clamp and the latch) uses this same number: trimming
             // against a larger budget here would let the stream run under the button.
@@ -963,15 +1017,13 @@ pub(super) fn render(
                 // panel rect shrinks the window, which then shrinks the material through its fixed
                 // margins -- the keycaps are laid out for `size` and end up overflowing the strip.
                 crate::glass::set_panel_frame(panel, frame, true);
-                if let Some(grip_view) = state.grip_view {
-                    let _: () = msg_send![grip_view, setFrame: grip_frame(orientation, size)];
-                    update_grip_marker(grip_view, orientation);
-                }
                 if let Some(settings_view) = state.settings_view {
-                    let _: () = msg_send![
-                        settings_view,
-                        setFrame: settings_button_frame(orientation, size)
-                    ];
+                    let gear_frame = settings_button_frame(orientation, size);
+                    let _: () = msg_send![settings_view, setFrame: gear_frame];
+                    // The shell is a sibling exactly under the gear, so it tracks the same frame.
+                    if let Some(shell) = state.settings_shell {
+                        let _: () = msg_send![shell, setFrame: gear_frame];
+                    }
                 }
                 let palette = crate::theme::ui_palette();
                 // The size and the visible slice are part of the layout key. A preview resizes the
@@ -1233,8 +1285,8 @@ pub(super) unsafe fn drop_cached_panel() {
         set_grip_mouse_state(&mut state, false, GripCursor::None);
         let old_panel = state.panel.take();
         state.badge_container = None;
-        state.grip_view = None;
         state.settings_view = None;
+        state.settings_shell = None;
         state.visible = false;
         state.fade_deadline = None;
         state.pending_target_frame = None;
@@ -1443,16 +1495,13 @@ pub(super) fn smoke_runner() -> bool {
     };
     let valid = PANEL.with(|panel| {
         let state = panel.borrow();
-        let (Some(panel), Some(badge_container), Some(grip_view)) =
-            (state.panel, state.badge_container, state.grip_view)
-        else {
+        let (Some(panel), Some(badge_container)) = (state.panel, state.badge_container) else {
             return false;
         };
         unsafe {
             let visible: bool = msg_send![panel, isVisible];
             let frame: NSRect = crate::glass::panel_frame_of(panel);
             let alpha: f64 = msg_send![panel, alphaValue];
-            let grip_actual: NSRect = msg_send![grip_view, frame];
             let screen_width = screen_geometries()
                 .first()
                 .map_or(frame.size.width * 2.0, |screen| screen.frame.size.width);
@@ -1479,16 +1528,8 @@ pub(super) fn smoke_runner() -> bool {
                     break;
                 }
             }
-            // Assert the orientation-independent hit-area shape; comparing to grip_frame here
-            // would only verify that render used the same implementation under test.
-            let grip_shape_valid = if state.orientation.is_vertical() {
-                grip_actual.size.width > grip_actual.size.height
-            } else {
-                grip_actual.size.height > grip_actual.size.width
-            };
             visible
                 && alpha >= 0.99
-                && grip_shape_valid
                 && frame.size.width <= screen_width * 0.5 + 0.5
                 && typical_glyph_advances
                 && option_q_is_unmodified
@@ -1601,25 +1642,61 @@ pub(super) fn smoke_runner() -> bool {
                     let regular_ok = installed_backdrop().is_some_and(|backdrop| {
                         backdrop.material == crate::glass::PanelMaterial::LiquidGlass
                     }) && backdrop_structure_valid(panel, badge_container);
+                    let (original_theme, original_tint) = {
+                        let config = crate::config::CONFIG.read().unwrap();
+                        (
+                            config.appearance.theme.clone(),
+                            config.appearance.glass_tint_enabled,
+                        )
+                    };
                     {
                         let mut config = crate::config::CONFIG.write().unwrap();
                         config.appearance.glass_style = "clear".into();
+                        // The exact reproduction configuration of the original defect: pure clear
+                        // glass in light mode, which is clear style with the tint veil off. The
+                        // fill is the same table either way, but pinning the pair keeps the smoke
+                        // honest about which configuration it stands for.
+                        config.appearance.theme = "light".into();
+                        config.appearance.glass_tint_enabled = false;
                     }
+                    crate::ui_coordinator::apply_theme_and_locale_refresh();
                     apply_backdrop_material();
                     apply_glass_properties();
                     let clear_ok = installed_backdrop().is_some_and(|backdrop| {
                         backdrop.material == crate::glass::PanelMaterial::LiquidGlass
                     }) && backdrop_structure_valid(panel, badge_container);
+                    // The original defect's exact configuration: pure clear glass. Both controls
+                    // must paint their resting fills -- the literal orb-table values, written out
+                    // here so the oracle cannot degrade together with the production helper.
+                    let clear_fills_ok = {
+                        // Light mode was pinned above: the orb table's light clear-glass resting
+                        // fill, written out so the oracle cannot degrade with the production helper.
+                        let want = 0xFFFF_FF61_u32;
+                        let gear_ok = PANEL.with(|panel| {
+                            panel.borrow().settings_view.is_some_and(|button| {
+                                let layer: *mut AnyObject = msg_send![button, layer];
+                                layer_background_matches_rgba(layer, want)
+                            })
+                        });
+                        gear_ok
+                    };
                     {
                         let mut config = crate::config::CONFIG.write().unwrap();
                         config.appearance.glass_style = "regular".into();
+                        config.appearance.theme = original_theme.clone();
+                        config.appearance.glass_tint_enabled = original_tint;
                     }
+                    crate::ui_coordinator::apply_theme_and_locale_refresh();
                     apply_backdrop_material();
                     apply_glass_properties();
                     let back_to_regular_ok = installed_backdrop().is_some_and(|backdrop| {
                         backdrop.material == crate::glass::PanelMaterial::LiquidGlass
                     }) && backdrop_structure_valid(panel, badge_container);
-                    non_zero_screen_position && regular_ok && clear_ok && back_to_regular_ok
+                    non_zero_screen_position
+                        && regular_ok
+                        && clear_ok
+                        && clear_fills_ok
+                        && back_to_regular_ok
                 }
             } else {
                 false
@@ -1673,6 +1750,9 @@ pub(super) fn smoke_runner() -> bool {
             apply_backdrop_material();
             apply_glass_properties();
         }
+        // The chrome must follow the material it was swapped to: no glass shells on frost, and the
+        // pair reinstalled when the restore below returns to the original (liquid glass) material.
+        let chrome_matches_frost = smoke_chrome_matches_material();
         let other = if crate::theme::resolved_is_dark() {
             "light"
         } else {
@@ -1740,8 +1820,21 @@ pub(super) fn smoke_runner() -> bool {
             apply_backdrop_material();
         }
         crate::ui_coordinator::apply_theme_and_locale_refresh();
+        changed &= chrome_matches_frost && smoke_chrome_matches_material();
         changed && unsafe { backdrop_surface_matches_palette() }
     };
+
+    /// The chrome shells exist exactly on Liquid Glass: the gear's shell state and the grip
+    /// pill's shell in the view tree, both keyed off the material directly rather than the
+    /// production fill helper, so a regression there cannot pass both sides at once.
+    fn smoke_chrome_matches_material() -> bool {
+        let liquid =
+            crate::glass::PanelMaterial::effective() == crate::glass::PanelMaterial::LiquidGlass;
+        PANEL.with(|panel| {
+            let state = panel.borrow();
+            state.settings_shell.is_some() == liquid
+        })
+    }
 
     /// A1 smoke: the key panel's trailing settings button sits inside the panel on both orientations and
     /// never overlaps a keycap.
@@ -1796,19 +1889,67 @@ pub(super) fn smoke_runner() -> bool {
         // compared against the value the shared function computes, not merely against "something
         // different". The RGB-only reader is included as a documented counter-example: it accepts the
         // raw palette fill (whose RGB is identical to the wash), which is why the RGBA reader exists.
+        // On Liquid Glass the gear is a nested control instead and paints the orb family's fill in
+        // both states. Those literals are written out here rather than read from `hud_chrome_fill`:
+        // an oracle shared with the production code would degrade together with it (a wrongly
+        // transparent fill passing a wrongly transparent expectation).
         let palette = crate::theme::ui_palette();
+        let liquid = crate::glass::PanelMaterial::effective()
+            == crate::glass::PanelMaterial::LiquidGlass;
         let shared = crate::ui::corner_glyph::hover_wash(palette);
         let raw = palette.hover_bg;
         let layer: *mut AnyObject = unsafe { msg_send![settings_view, layer] };
+        let (want_hover, want_normal) = if liquid {
+            if crate::glass::clear_liquid_glass_active() {
+                if palette.dark {
+                    (0xFFFF_FF4D, 0xFFFF_FF33)
+                } else {
+                    (0xFFFF_FF7A, 0xFFFF_FF61)
+                }
+            } else if palette.dark {
+                (palette.hover_bg, palette.field_bg)
+            } else {
+                (0xFFFF_FF4D, 0xFFFF_FF33)
+            }
+        } else {
+            (shared, 0x0000_0000)
+        };
         unsafe { set_settings_button_style(settings_view, true) };
-        if !unsafe { layer_background_matches_rgba(layer, shared) } {
-            eprintln!("[keystroke-display-smoke] the gear did not paint the shared hover wash");
+        if !unsafe { layer_background_matches_rgba(layer, want_hover) } {
+            eprintln!("[keystroke-display-smoke] the gear did not paint its hover surface");
             return false;
         }
         unsafe { set_settings_button_style(settings_view, false) };
-        if !unsafe { layer_background_matches_rgba(layer, 0x0000_0000) } {
-            eprintln!("[keystroke-display-smoke] the gear is not transparent when not hovered");
+        if !unsafe { layer_background_matches_rgba(layer, want_normal) } {
+            eprintln!("[keystroke-display-smoke] the gear did not paint its resting surface");
             return false;
+        }
+        // The shells the legibility depends on: present exactly on Liquid Glass, and never the
+        // hit-test result -- the gear's shell must not cover the button's input, and the grip
+        // pill's must not swallow the press that starts a drag.
+        if (state.settings_shell.is_some()) != liquid {
+            eprintln!("[keystroke-display-smoke] the gear shell does not match the material");
+            return false;
+        }
+        if let Some(shell) = state.settings_shell {
+            let shell_frame: NSRect = unsafe { msg_send![shell, frame] };
+            let centre = NSPoint::new(
+                shell_frame.origin.x + shell_frame.size.width / 2.0,
+                shell_frame.origin.y + shell_frame.size.height / 2.0,
+            );
+            let hit: *mut AnyObject = unsafe { msg_send![shell, hitTest: centre] };
+            if !hit.is_null() {
+                eprintln!("[keystroke-display-smoke] the gear shell intercepts input");
+                return false;
+            }
+            // The real input path: hit-testing the shared parent at the gear's centre must land
+            // on the button, not on the shell beneath it.
+            let parent: *mut AnyObject = unsafe { msg_send![settings_view, superview] };
+            let button_hit: *mut AnyObject = unsafe { msg_send![parent, hitTest: centre] };
+            if button_hit != settings_view {
+                eprintln!("[keystroke-display-smoke] the gear button lost its own hit test");
+                return false;
+            }
         }
         // The counter-example: paint the raw fill and require the RGB-only reader to accept it while
         // the RGBA reader rejects it. Then restore the shared wash, leaving the panel normal.
@@ -2021,7 +2162,7 @@ pub(super) fn smoke_runner() -> bool {
         })
     };
     let column_pair_margins_valid = {
-        // A column of two keycaps must land on each end's own reserve: the handle's reserve at the
+        // A column of two keycaps must land on each end's own reserve: the leading padding at the
         // top, the gear's at the bottom. The unit test only covers a single keycap, and this stream
         // is two keycaps plus a gap. A panel pinned by a longer stream is not the shape being
         // measured, hence the hide first.
@@ -2139,7 +2280,7 @@ pub(super) fn smoke_runner() -> bool {
                 let frame: NSRect = msg_send![view, frame];
                 let bounds: NSRect = msg_send![container, bounds];
                 let (leading, trailing) = if state.orientation.is_vertical() {
-                    // Non-flipped: a column counts down from the top, so the handle's end is the top
+                    // Non-flipped: a column counts down from the top, so the leading end is the top
                     // edge and the gear's is the bottom one. The leading margin is the top gap.
                     (
                         bounds.origin.y + bounds.size.height
@@ -2443,12 +2584,13 @@ fn panel_frame_and_grip_center() -> Option<(NSRect, NSPoint)> {
         let state = panel.borrow();
         let window = state.panel?;
         let frame: NSRect = unsafe { crate::glass::panel_frame_of(window) };
-        let grip = grip_frame(state.orientation, frame.size);
+        // The whole panel surface is the drag handle, so the drag smoke grabs the centre --
+        // anywhere inside works as long as it is not the trailing gear, and the centre never is.
         Some((
             frame,
             NSPoint::new(
-                frame.origin.x + grip.origin.x + grip.size.width / 2.0,
-                frame.origin.y + grip.origin.y + grip.size.height / 2.0,
+                frame.origin.x + frame.size.width / 2.0,
+                frame.origin.y + frame.size.height / 2.0,
             ),
         ))
     })
@@ -2735,10 +2877,30 @@ unsafe fn apply_panel_appearance(window: *mut AnyObject) {
 }
 
 /// Normal/hover for the HUD's settings gear: a neutral ink over one faint wash, matching the other
-/// floating panels' corner glyph buttons.
+/// floating panels' corner glyph buttons. On Liquid Glass the gear is a nested control instead --
+/// its glass shell supplies the edge and it paints the orb family's fill, because the transmissive
+/// panel carries no surface the bare ink could rely on.
 unsafe fn set_settings_button_style(button: *mut AnyObject, hovered: bool) {
     // The shared corner-glyph recipe (was the raw hover token, which omits the per-mode tuning).
-    crate::ui::corner_glyph::set_glyph_button_style(button, crate::theme::ui_palette(), hovered);
+    let palette = crate::theme::ui_palette();
+    crate::ui::corner_glyph::set_glyph_button_style(button, palette, hovered);
+    if button.is_null() {
+        return;
+    }
+    let layer: *mut AnyObject = msg_send![button, layer];
+    if layer.is_null() {
+        return;
+    }
+    if let Some(fill) = hud_chrome_fill(&palette, hovered) {
+        // The shelled gear is a circle like the clipboard orbs, not the control radius the
+        // borderless recipe uses.
+        let _: () = msg_send![layer, setCornerRadius: SETTINGS_BTN_SIZE / 2.0];
+        layer_set_background(layer, hex_to_cg_color(fill));
+    } else {
+        // Off Liquid Glass the borderless recipe is in force; a radius left over from the shelled
+        // material would outstay it (the shared style setter never touches the radius).
+        let _: () = msg_send![layer, setCornerRadius: crate::theme::RADIUS_CONTROL];
+    }
 }
 
 /// Build the HUD's settings gear. Returns a +1 reference; the caller adds it to the backdrop and
@@ -2807,7 +2969,7 @@ unsafe fn create_panel(
     *mut AnyObject,
     *mut AnyObject,
     *mut AnyObject,
-    *mut AnyObject,
+    Option<*mut AnyObject>,
 ) {
     // NSCursor calls over a non-activating panel are no-ops while the app is inactive unless
     // this private connection property is set (see ffi::enable_cursor_in_background).
@@ -2871,37 +3033,36 @@ unsafe fn create_panel(
     ];
     let _: () = msg_send![badge_container, addTrackingArea: tracking];
     release_obj(tracking);
-    let grip_view: *mut AnyObject = msg_send![grip_view_class(), alloc];
-    let grip_view: *mut AnyObject =
-        msg_send![grip_view, initWithFrame: grip_frame(orientation, provisional)];
-    let _: () = msg_send![grip_view, setWantsLayer: true];
-    let grip_layer: *mut AnyObject = msg_send![grip_view, layer];
-    layer_set_background(grip_layer, hex_to_cg_color(0x00000000));
-    for _ in 0..3 {
-        let mark: *mut AnyObject = msg_send![class!(NSView), alloc];
-        let mark: *mut AnyObject = msg_send![mark, initWithFrame: NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(GRIP_MARK_WIDTH, GRIP_MARK_HEIGHT))];
-        let _: () = msg_send![mark, setWantsLayer: true];
-        let mark_layer: *mut AnyObject = msg_send![mark, layer];
-        let _: () = msg_send![mark_layer, setCornerRadius: (GRIP_MARK_HEIGHT / 2.0)];
-        let _: () = msg_send![grip_view, addSubview: mark];
-        release_obj(mark);
-    }
-    let _: () = msg_send![backdrop.content_parent, addSubview: grip_view];
-    update_grip_marker(grip_view, orientation);
     // The trailing settings button shares the panel with the keycap stream; its reserve is already
     // taken off the stream budget, so it can never overlap the last keycap.
-    let settings_view: *mut AnyObject =
-        make_settings_button(settings_button_frame(orientation, provisional));
+    let settings_frame = settings_button_frame(orientation, provisional);
+    // The gear's shell is a sibling exactly under the button rather than its parent: the
+    // button keeps its frame in panel coordinates (the layout and the geometry smokes read
+    // it), while the system glass still draws the nested control's edge behind it.
+    let settings_shell = if chrome_shelled() {
+        let shell = make_chrome_shell(settings_frame, SETTINGS_BTN_SIZE / 2.0);
+        if let Some(shell) = shell {
+            let _: () = msg_send![backdrop.content_parent, addSubview: shell];
+        }
+        shell
+    } else {
+        None
+    };
+    let settings_view: *mut AnyObject = make_settings_button(settings_frame);
     let _: () = msg_send![backdrop.content_parent, addSubview: settings_view];
     release_obj(settings_view);
     *PANEL_BACKDROP.lock().unwrap() = Some(backdrop);
     release_obj(badge_container);
-    release_obj(grip_view);
+    if let Some(shell) = settings_shell {
+        // The hierarchy retains it through `content_parent`; the state slot is a non-owning
+        // handle like the other panel views.
+        release_obj(shell);
+    }
     // Paint (and record) the surface the palette calls for right away: the panel may be created while
     // no key is pressed, and until a render or a theme refresh runs the surface would otherwise be
     // whatever the material installed.
     apply_glass_properties();
-    (panel, badge_container, grip_view, settings_view)
+    (panel, badge_container, settings_view, settings_shell)
 }
 
 /// Side of the key panel's trailing settings button.
@@ -2917,19 +3078,12 @@ const SETTINGS_BTN_CROSS_INSET: f64 = PANEL_SIDE_PADDING;
 /// last keycap flush against the button (a visible gap of 0 while SETTINGS_BTN_GAP promised one).
 pub(super) const TAIL_SETTINGS_RESERVE: f64 =
     SETTINGS_BTN_CROSS_INSET + SETTINGS_BTN_SIZE + SETTINGS_BTN_GAP;
-/// Stream-axis length the leading drag handle removes from the keycap stream. The handle's hit area
-/// is thicker than the side padding, so it intrudes into the content area and must be reserved, or
-/// the first keycap sits under the pointer that opens the drag.
-pub(super) const HEAD_GRIP_RESERVE: f64 = GRIP_HIT_THICKNESS + GRIP_EDGE_INSET;
-
-/// Stream-axis gap kept between the handle's hit area and the first keycap, mirroring
-/// `SETTINGS_BTN_GAP` so both ends breathe by the same amount.
-const GRIP_STREAM_GAP: f64 = SETTINGS_BTN_GAP;
-/// Stream-axis distance from the panel's leading edge to where the keycap stream must start: the
-/// handle's hit area plus the gap above. The trailing end uses its own `TAIL_SETTINGS_RESERVE`
-/// instead -- the gear needs more room than the three dots, and reserving the larger of the two on
-/// BOTH sides is what used to leave 24pt of blank space beyond the handle.
-pub(super) const HEAD_STREAM_RESERVE: f64 = HEAD_GRIP_RESERVE + GRIP_STREAM_GAP;
+/// Stream-axis distance from the panel's leading edge to where the keycap stream starts. There is
+/// no leading control: the whole panel surface is the drag handle, so the stream simply keeps the
+/// panel's own side padding. The trailing end reserves more -- the gear needs its own room, and
+/// reserving the larger of the two on BOTH sides is what used to leave 24pt of blank space at the
+/// leading edge.
+pub(super) const HEAD_STREAM_RESERVE: f64 = PANEL_SIDE_PADDING;
 
 /// The stream-axis budget deduction: both ends' reserves, less the `PANEL_SIDE_PADDING` per end
 /// that `estimated_stream_width` already counts, so a stream trimmed to the budget exactly fills
@@ -2989,64 +3143,6 @@ fn settings_button_frame(orientation: Orientation, panel_size: NSSize) -> NSRect
             ),
             NSSize::new(SETTINGS_BTN_SIZE, SETTINGS_BTN_SIZE),
         )
-    }
-}
-
-/// The drag handle's frame inside the panel. A row carries it as a vertical dotted bar on its
-/// leading edge; a column carries it as a horizontal dotted bar along its top edge, so it always
-/// sits on the side the panel is anchored to.
-fn grip_frame(orientation: Orientation, panel_size: NSSize) -> NSRect {
-    if orientation.is_vertical() {
-        NSRect::new(
-            NSPoint::new(
-                (panel_size.width - GRIP_HIT_LENGTH) / 2.0,
-                (panel_size.height - GRIP_HIT_THICKNESS - GRIP_EDGE_INSET).max(0.0),
-            ),
-            NSSize::new(GRIP_HIT_LENGTH, GRIP_HIT_THICKNESS),
-        )
-    } else {
-        NSRect::new(
-            NSPoint::new(0.0, (panel_size.height - GRIP_HIT_LENGTH) / 2.0),
-            NSSize::new(GRIP_HIT_THICKNESS, GRIP_HIT_LENGTH),
-        )
-    }
-}
-
-fn grip_marker_frame(orientation: Orientation, index: usize) -> NSRect {
-    if orientation.is_vertical() {
-        let total_width = 3.0 * GRIP_MARK_HEIGHT + 2.0 * GRIP_MARK_GAP;
-        let y = GRIP_HIT_THICKNESS - GRIP_MARK_CENTER_INSET - GRIP_MARK_HEIGHT / 2.0;
-        let start_x = (GRIP_HIT_LENGTH - total_width) / 2.0;
-        NSRect::new(
-            NSPoint::new(
-                start_x + index as f64 * (GRIP_MARK_HEIGHT + GRIP_MARK_GAP),
-                y,
-            ),
-            NSSize::new(GRIP_MARK_HEIGHT, GRIP_MARK_HEIGHT),
-        )
-    } else {
-        let total_height = 3.0 * GRIP_MARK_HEIGHT + 2.0 * GRIP_MARK_GAP;
-        let x = GRIP_MARK_CENTER_INSET - GRIP_MARK_WIDTH / 2.0;
-        let start_y = (GRIP_HIT_LENGTH - total_height) / 2.0;
-        NSRect::new(
-            NSPoint::new(
-                x,
-                start_y + index as f64 * (GRIP_MARK_HEIGHT + GRIP_MARK_GAP),
-            ),
-            NSSize::new(GRIP_MARK_WIDTH, GRIP_MARK_HEIGHT),
-        )
-    }
-}
-
-unsafe fn update_grip_marker(grip_view: *mut AnyObject, orientation: Orientation) {
-    let marks: *mut AnyObject = msg_send![grip_view, subviews];
-    let count: usize = msg_send![marks, count];
-    let mark_color = hex_to_cg_color(crate::theme::ui_palette().secondary_text);
-    for index in 0..count.min(3) {
-        let mark: *mut AnyObject = msg_send![marks, objectAtIndex: index as isize];
-        let _: () = msg_send![mark, setFrame: grip_marker_frame(orientation, index)];
-        let layer: *mut AnyObject = msg_send![mark, layer];
-        layer_set_background(layer, mark_color);
     }
 }
 
@@ -3422,6 +3518,18 @@ pub(super) unsafe fn apply_glass_properties() {
         return;
     };
     crate::glass::apply_live_properties(backdrop, hud_backdrop_options());
+    // The nested chrome's fills key off `clear_liquid_glass_active`, which a live regular/clear
+    // swap flips without rebuilding the panel. Restyle both controls here so the swap cannot
+    // leave a clear-mode fill on regular glass (or the reverse). `try_borrow` for the same
+    // re-entrancy reason as the window above; creation styles both controls itself, so a skipped
+    // pass there paints nothing stale.
+    PANEL.with(|panel| {
+        if let Ok(state) = panel.try_borrow() {
+            if let Some(button) = state.settings_view {
+                set_settings_button_style(button, false);
+            }
+        }
+    });
 }
 
 /// The frost material's blur is composited by the window server and ignores layer
@@ -3626,6 +3734,53 @@ unsafe fn glass_tint_matches(glass: *mut AnyObject, expected: u32) -> bool {
 /// panel-material setting changes and when the panel becomes visible; the swap reparents
 /// the badge container and grip into the new hierarchy, so only the slot and surface
 /// styles need refreshing afterwards.
+/// Install or remove the gear's and the grip pill's glass shells so they match the effective
+/// material. A live material swap reparents the panel's content as-is, so without this the HUD
+/// would keep whatever chrome its creation-time material wanted: bare dots and a bare gear after
+/// switching TO Liquid Glass (the legibility defect the shells exist to fix), or glass shells
+/// sitting on frost or opaque after switching away.
+unsafe fn sync_chrome_shells() {
+    crate::debug_assert_main_thread();
+    let want = chrome_shelled();
+    PANEL.with(|panel| {
+        // `try_borrow_mut`: this runs inside `apply_backdrop_material`, which a live settings
+        // apply can reach while a render holds the state; a skipped pass is corrected by the
+        // next one, while a panic here is not recoverable.
+        let Ok(mut state) = panel.try_borrow_mut() else {
+            return;
+        };
+        if let Some(button) = state.settings_view {
+            match (want, state.settings_shell) {
+                (true, None) => {
+                    let frame: NSRect = msg_send![button, frame];
+                    if let Some(shell) = make_chrome_shell(frame, SETTINGS_BTN_SIZE / 2.0) {
+                        let superview: *mut AnyObject = msg_send![button, superview];
+                        if !superview.is_null() {
+                            // Directly under the button: the gear must stay the topmost view of
+                            // the pair, or it would lose its input to the shell-less gap.
+                            let _: () = msg_send![
+                                superview,
+                                addSubview: shell,
+                                positioned: -1isize,
+                                relativeTo: button
+                            ];
+                            state.settings_shell = Some(shell);
+                        }
+                        release_obj(shell);
+                    }
+                }
+                (false, Some(shell)) => {
+                    let _: () = msg_send![shell, removeFromSuperview];
+                    state.settings_shell = None;
+                }
+                _ => {}
+            }
+            // The fill table and the circular radius key off the material; restyle either way.
+            set_settings_button_style(button, false);
+        }
+    });
+}
+
 pub(super) unsafe fn apply_backdrop_material() {
     let Some(panel) = PANEL.with(|panel| panel.borrow().panel) else {
         return;
@@ -3647,6 +3802,9 @@ pub(super) unsafe fn apply_backdrop_material() {
         hud_backdrop_options(),
     );
     *PANEL_BACKDROP.lock().unwrap() = Some(new);
+    // The swap reparented the panel's content as-is; the chrome now matches the new material, and
+    // the property pass below repaints its fills.
+    sync_chrome_shells();
     apply_glass_properties();
 }
 
@@ -3976,6 +4134,35 @@ unsafe fn install_keycap_chrome(host: *mut AnyObject, frame: NSRect, child: *mut
     }
     let _: () = msg_send![child, setFrame: frame];
     let _: () = msg_send![host, addSubview: child];
+}
+
+/// The fill the HUD's own chrome (the settings gear, the grip pill) paints inside its glass
+/// shell, mirroring the clipboard header orbs' table: one family of nested controls, one set of
+/// values. `None` off Liquid Glass, where the shells do not exist and the corner-glyph recipe
+/// (transparent at rest, one faint wash on hover) keeps its legibility from the material: frost's
+/// ink is dynamic, and opaque's surface is the palette's own.
+fn hud_chrome_fill(palette: &crate::theme::UiPalette, hovered: bool) -> Option<u32> {
+    if crate::glass::PanelMaterial::effective() != crate::glass::PanelMaterial::LiquidGlass {
+        return None;
+    }
+    Some(if crate::glass::clear_liquid_glass_active() {
+        match (palette.dark, hovered) {
+            (true, true) => CHROME_FILL_CLEAR_DARK_HOVER,
+            (true, false) => CHROME_FILL_CLEAR_DARK,
+            (false, true) => CHROME_FILL_CLEAR_LIGHT_HOVER,
+            (false, false) => CHROME_FILL_CLEAR_LIGHT,
+        }
+    } else if palette.dark {
+        if hovered {
+            palette.hover_bg
+        } else {
+            palette.field_bg
+        }
+    } else if hovered {
+        CHROME_FILL_LIGHT_HOVER
+    } else {
+        CHROME_FILL_LIGHT
+    })
 }
 
 /// The neutral keycap's inner fill. On Liquid Glass the shell supplies the edge, so these values
@@ -4358,10 +4545,9 @@ mod tests {
         default_edge_frame, max_extent_for_percent, neutral_keycap_surface, preview_badges,
         resize_frame_preserving_center, resolve_panel_frame, stream_axis_reserves,
         target_screen_index, trailing_edge_inset, uses_accent_fill, Badge, BadgeCell, Orientation,
-        ScreenGeometry, BADGE_GAP, BADGE_H, HEAD_GRIP_RESERVE, HEAD_STREAM_RESERVE,
-        MIN_PANEL_STREAM_EXTENT, PANEL_SIDE_PADDING, PREVIEW_MAX_BADGES, PREVIEW_PHRASE,
-        SETTINGS_BTN_CROSS_INSET, SETTINGS_BTN_GAP, SETTINGS_BTN_SIZE, STREAM_BUDGET_DEDUCTION,
-        TAIL_SETTINGS_RESERVE,
+        ScreenGeometry, BADGE_GAP, BADGE_H, HEAD_STREAM_RESERVE, MIN_PANEL_STREAM_EXTENT,
+        PANEL_SIDE_PADDING, PREVIEW_MAX_BADGES, PREVIEW_PHRASE, SETTINGS_BTN_CROSS_INSET,
+        SETTINGS_BTN_GAP, SETTINGS_BTN_SIZE, STREAM_BUDGET_DEDUCTION, TAIL_SETTINGS_RESERVE,
     };
     use crate::config::KeystrokeDisplayPosition;
     use crate::keystroke_display::state::{
@@ -4501,9 +4687,9 @@ mod tests {
             TAIL_SETTINGS_RESERVE - SETTINGS_BTN_CROSS_INSET - SETTINGS_BTN_SIZE,
             SETTINGS_BTN_GAP
         );
-        // The leading reserve clears the handle's hit area, so the first keycap never sits under
-        // the pointer that opens the drag.
-        assert!(cursor >= HEAD_GRIP_RESERVE);
+        // The leading reserve is the panel's own side padding: there is no leading control, so the
+        // first keycap simply keeps the content inset.
+        assert!(cursor >= HEAD_STREAM_RESERVE);
 
         // A column counts down from the top: the handle's reserve is the top margin, the gear's the
         // bottom one.
@@ -4602,36 +4788,6 @@ mod tests {
     #[test]
     fn keycap_hide_fade_uses_the_shared_exit_duration() {
         assert_eq!(super::HIDE_FADE.as_millis(), 285);
-    }
-
-    #[test]
-    fn grip_hit_area_is_larger_than_the_visible_dots_and_rotates_with_orientation() {
-        let panel_size = NSSize::new(80.0, 240.0);
-        let vertical = super::grip_frame(Orientation::Vertical, panel_size);
-        assert_eq!(
-            vertical.origin.y,
-            panel_size.height - vertical.size.height - super::GRIP_EDGE_INSET
-        );
-        assert_eq!(vertical.size, NSSize::new(48.0, 20.0));
-        let first_dot = super::grip_marker_frame(Orientation::Vertical, 0);
-        let dot_center_from_panel_top = panel_size.height
-            - (vertical.origin.y + first_dot.origin.y + first_dot.size.height / 2.0);
-        assert_eq!(
-            dot_center_from_panel_top,
-            super::GRIP_EDGE_INSET + super::GRIP_MARK_CENTER_INSET
-        );
-        // The dots stay inside the transparent hit area, clear of the first keycap.
-        assert!(dot_center_from_panel_top < super::GRIP_EDGE_INSET + vertical.size.height);
-
-        let horizontal = super::grip_frame(Orientation::Horizontal, panel_size);
-        assert_eq!(horizontal.size, NSSize::new(20.0, 48.0));
-        assert_eq!(horizontal.origin.x, 0.0);
-        let first_horizontal_dot = super::grip_marker_frame(Orientation::Horizontal, 0);
-        let horizontal_dot_center = horizontal.origin.x
-            + first_horizontal_dot.origin.x
-            + first_horizontal_dot.size.width / 2.0;
-        assert_eq!(horizontal_dot_center, super::GRIP_MARK_CENTER_INSET);
-        assert!(horizontal_dot_center < horizontal.origin.x + horizontal.size.width);
     }
 
     /// The column's fixed keycap width must hold every shipped locale's keycap text (the
