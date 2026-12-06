@@ -28,6 +28,23 @@ app_pid="$(printf '%s\n' "$restart_out" \
 [ -n "$app_pid" ] || fail "could not read the app pid from dev-restart.sh output"
 rm -f "$state_file" "${state_file%.json}.tmp"
 
+remembered_page="$(python3 - "$HOME/.config/oh-my-tab/config.toml" <<'PY'
+import sys
+
+try:
+    import tomllib
+    with open(sys.argv[1], "rb") as handle:
+        print(tomllib.load(handle).get("window_state", {}).get("settings_page", ""))
+except (FileNotFoundError, tomllib.TOMLDecodeError):
+    print("")
+PY
+)"
+# Reopening lands where the user left the window (settings/window.rs: show_settings reads the
+# remembered page); "general" is the expectation only when nothing valid is remembered. The
+# scenarios share the real config, so a gear scenario that opened another page rewrites that
+# memory -- asserting "general" unconditionally fails a correct product.
+echo "  remembered settings page: ${remembered_page:-<none>}"
+
 baseline_seq="$(python3 - "$state_file" <<'PY'
 import json
 import sys
@@ -60,13 +77,14 @@ pid_before="$(pgrep -x oh-my-tab | head -1)"
 pid_after="$(pgrep -x oh-my-tab | head -1)"
 [ "$pid_before" = "$pid_after" ] || fail "reopen replaced the running process ($pid_before -> $pid_after)"
 
-python3 - "$state_file" "$baseline_seq" <<'PY'
+python3 - "$state_file" "$baseline_seq" "$remembered_page" <<'PY'
 import json
 import sys
 import time
 
 path = sys.argv[1]
 baseline_seq = int(sys.argv[2])
+remembered = sys.argv[3]
 # Same rule as the baseline wait: condition first, a 60s hang guard around it.
 deadline = time.time() + 60
 last = None
@@ -81,10 +99,11 @@ while time.time() < deadline:
         and last.get("seq", 0) > baseline_seq
         and last.get("settings_window_visible")
     ):
-        if last.get("selected_sidebar_name") != "general":
+        expected_page = remembered or "general"
+        if last.get("selected_sidebar_name") != expected_page:
             raise SystemExit(
                 "e2e reopen-settings: FAIL: Settings opened on an unexpected page "
-                f"({last.get('selected_sidebar_name')})"
+                f"({last.get('selected_sidebar_name')}, expected {expected_page})"
             )
         print(
             "e2e reopen-settings: PASS: Settings visible after LaunchServices reopen "

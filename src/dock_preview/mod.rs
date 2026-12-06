@@ -4549,12 +4549,19 @@ fn smoke_list_scroll() -> Result<u32, SmokeFailure> {
             && (a.w - b.w).abs() <= 0.5
             && (a.h - b.h).abs() <= 0.5
     };
-    if !close_enough(row_frame, facts.item_screen[0])
-        || !close_enough(viewport_frame, facts.viewport)
-    {
+    // `clip_evidence` measures the row's PLATE, not the bare item: since the hover wash was
+    // stretched into a full-width strip (747578d), the first/last row's plate reaches into the
+    // panel padding (`list_plate_rect`), so it is PANEL_PAD taller than the item it covers.
+    // Comparing the plate against the bare item rect failed a correct panel.
+    let expected_plate = crate::dock_preview::layout::list_plate_rect(
+        facts.item_screen[0],
+        0,
+        facts.item_screen.len(),
+    );
+    if !close_enough(row_frame, expected_plate) || !close_enough(viewport_frame, facts.viewport) {
         return Err(SmokeFailure::Failed(format!(
             "AppKit reports row {row_frame:?} / viewport {viewport_frame:?}, the panel published {:?} / {:?}",
-            facts.item_screen[0], facts.viewport
+            expected_plate, facts.viewport
         )));
     }
     if !clipped {

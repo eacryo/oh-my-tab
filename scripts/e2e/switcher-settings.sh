@@ -194,11 +194,14 @@ PY
 else
     presented="$(python3 - "$state" <<'PY'
 import json, sys
-print(json.load(open(sys.argv[1])).get("settings_presented_page"))
+print(json.load(open(sys.argv[1])).get("settings_presented_page_name"))
 PY
 )"
-    echo "  settings opened: selected_sidebar_name=switcher, presented_page=${presented}"
-    if [ "$presented" != "1" ] && [ "$presented" != "None" ]; then
+    echo "  settings opened: selected_sidebar_name=switcher, presented_page_name=${presented}"
+    # The page NUMBER is a position (it shifted when the Dock and Gestures pages were inserted);
+    # the name is the identity this scenario means. `None` stays legitimate: the window may already
+    # have been presented in this process, in which case there is no first-presentation to record.
+    if [ "$presented" != "switcher" ] && [ "$presented" != "None" ]; then
         problem "the settings window first appeared on page ${presented}, not the App Switcher page"
     fi
 fi

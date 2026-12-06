@@ -10,7 +10,7 @@
 #   4. 页面文档高度是否等于"内容 + 上下内边距"(修:手写常量高估导致下方大片死空白)。
 #
 # **与 UI 语言无关**:本场景不用任何界面文案做锚点(旧版本硬编码简体中文,英文 locale 下必挂)。
-# 锚点全是结构性的:视图类名(root = page_7_about / sidebar_highlight / sidebar_N_*)、父子关系,
+# 锚点全是结构性的:视图类名(root 按名称后缀匹配,如 _about / sidebar_highlight)、父子关系,
 # 以及**布局步长约定**(0 = 同行标签+值,20 = 页头区块,56 = 行→行,62.5 = 分区标题→首行)。因此
 # 切系统语言、改文案都不会让本场景变红;但**结构或布局约定改动会让它明确失败**(这是设计意图:
 # 这种改动需要人工确认)。
@@ -95,7 +95,6 @@ while time.time() < deadline:
     # --open-settings=about first opens the ordinary General page, then parks on About. Wait for
     # the requested final page as well as a stable sequence so the initial General snapshot cannot
     # satisfy the settle check before the sidebar switch completes.
-    # About is page 6 since the two shortcut pages merged into one.
     if candidate and candidate.get("views") and candidate.get("selected_sidebar_name") == "about":
         if candidate.get("seq") == last_seq:
             stable_reads += 1
@@ -186,7 +185,7 @@ if pill and about_row and general_row:
 # Regression source (fixed 2026-09-22): when the system switches to legacy scrollers, the clip loses
 # 17pt and a self-drawn switch was squeezed from 38pt to 21pt. The page now adapts to the measured
 # footprint, so this scenario accepts overlay or legacy and checks the footprint and switch geometry.
-page = next((entry for entry in data.get("pages", []) if entry["root"] == "page_7_about"), None)
+page = next((entry for entry in data.get("pages", []) if entry["root"].endswith("_about")), None)
 check(page is not None, "the settings page's scroll geometry is in the snapshot")
 if page:
     footprint = round(page["self"][2] - page["clip"][2], 1)
@@ -204,7 +203,7 @@ if page:
     switches = [
         (round(n["frame"][2], 1), round(n["frame"][3], 1))
         for n in views
-        if n["root"] == "page_7_about" and n["class"] == "OhMyTabHtmlSwitch"
+        if n["root"].endswith("_about") and n["class"] == "OhMyTabHtmlSwitch"
     ]
     check(len(switches) >= 2, "found the self-drawn switches", f"found={len(switches)}")
     # 胶囊比例:被压扁时宽会掉到接近高度(21/22),正常约 1.7。用比例判定,不写死像素。
@@ -223,7 +222,7 @@ if page:
 buttons = [
     geom(views[n["parent"]])
     for n in views
-    if n["root"] == "page_7_about"
+    if n["root"].endswith("_about")
     and n["class"] == "NSButtonTextField"
     and views[n["parent"]]["class"] == "OhMyTabHtmlActionButton"
     and views[n["parent"]]["frame"][2] <= 140.0
@@ -260,7 +259,7 @@ if buttons:
     print(f"  info action buttons widths={sorted(widths)} right_edges={sorted(right_edges)}")
 
 # --- 3) 行距与分隔线(结构性、与文案无关) --------------------------------
-labels = [n for n in views if n["root"] == "page_7_about" and n["class"] == "NSTextField"]
+labels = [n for n in views if n["root"].endswith("_about") and n["class"] == "NSTextField"]
 if labels:
     # 行标签共用同一个父视图(且它是标签最多的那个父视图);按 y 从高到低排。
     # Row labels share one parent, which is the parent holding the most labels.
@@ -320,7 +319,7 @@ if labels:
     separators = sorted(
         round(n["frame"][1], 1)
         for n in views
-        if n["root"] == "page_7_about" and n["frame"][3] <= 1.5 and n["frame"][2] > 300
+        if n["root"].endswith("_about") and n["frame"][3] <= 1.5 and n["frame"][2] > 300
     )
     missing = []
     for i, delta in enumerate(deltas):
@@ -353,22 +352,31 @@ else:
 TOP_PADDING = 24.0
 BOTTOM_PADDING = 20.0
 DOC_TOL = 1.5
-expected_pages = {
-    "page_0_general",
-    "page_1_switcher",
-    "page_2_mouse",
-    "page_3_clipboard",
-    "page_4_key_bindings",
-    "page_5_keystroke_display",
-    "page_6_finder_menu",
-    "page_7_about",
+# The snapshot keys are positional (`page_<index>_<name>`), but the scenario's contract is the
+# set of page identities: a page inserted or reordered (Dock 2026-11-24, Gestures 2026-11-07)
+# renumbers every key after it without changing a single identity. Compare the name halves, and
+# keep the count in the message so a silently dropped page cannot read as a pass.
+expected_page_names = {
+    "general",
+    "dock",
+    "switcher",
+    "mouse",
+    "clipboard",
+    "gestures",
+    "key_bindings",
+    "keystroke_display",
+    "finder_menu",
+    "about",
 }
 page_entries = data.get("pages", [])
-page_roots = {page.get("root") for page in page_entries}
+page_names = {
+    page.get("root", "").split("_", 2)[-1] if page.get("root", "").startswith("page_") else page.get("root")
+    for page in page_entries
+}
 check(
-    page_roots == expected_pages,
-    "all eight settings pages have geometry snapshots",
-    f"missing={sorted(expected_pages - page_roots)} extra={sorted(page_roots - expected_pages)}",
+    page_names == expected_page_names,
+    f"all {len(expected_page_names)} settings pages have geometry snapshots",
+    f"missing={sorted(expected_page_names - page_names)} extra={sorted(page_names - expected_page_names)}",
 )
 
 # --- 键绑定页:字段存在性与「总开关就是运行时闸门」 ---------------------
@@ -470,11 +478,12 @@ check(
     f"{problem} live={data.get('key_bindings_live')} entries={data.get('key_bindings_entries')}",
 )
 
-for root in sorted(expected_pages):
-    page = next((entry for entry in page_entries if entry.get("root") == root), None)
-    if page is None:
+for entry in sorted(page_entries, key=lambda e: e.get("root", "")):
+    root = entry.get("root")
+    page = entry
+    if root is None:
         continue
-    if root == "page_2_mouse" and not mouse_filled:
+    if root.endswith("_mouse") and not mouse_filled:
         print(f"  info {root}: not filled yet; its geometry is asserted in the mouse phase")
         continue
     doc = page.get("doc")
@@ -594,9 +603,9 @@ if data is None:
 
 views = data["views"]
 pill = [n for n in views if n["root"] == "sidebar_highlight"]
-mouse_row = [n for n in views if n["root"] == "sidebar_2_mouse"]
+mouse_row = [n for n in views if n["root"].endswith("_mouse") and n["root"].startswith("sidebar_")]
 general_row = [n for n in views if n["root"] == "sidebar_0_general"]
-page = next((entry for entry in data.get("pages", []) if entry["root"] == "page_2_mouse"), None)
+page = next((entry for entry in data.get("pages", []) if entry["root"].endswith("_mouse")), None)
 
 check(page is not None, "the mouse page's scroll geometry is in the snapshot")
 if page is not None:

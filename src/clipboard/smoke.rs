@@ -410,8 +410,12 @@ pub(crate) fn smoke_runner() -> bool {
                     expected(),
                     "live picker style must follow settings"
                 );
+                // The product rule (detail.rs: picker_panel_veil_hidden): clear glass drops the
+                // panel-wide wash only when the readability tint is OFF; with the tint on, the
+                // tinted veil IS the wash. The toggle predates this expectation's last update.
                 let veil_expected_hidden = crate::theme::resolved_is_dark()
-                    || crate::config::effective_glass_style() == "clear";
+                    || (crate::config::effective_glass_style() == "clear"
+                        && !crate::glass::glass_tint_enabled());
                 for _ in 0..2 {
                     detail::apply_glass_properties();
                     assert_eq!(
