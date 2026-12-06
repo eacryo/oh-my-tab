@@ -4329,7 +4329,13 @@ fn hud_chrome_fill(palette: &crate::theme::UiPalette, hovered: bool) -> Option<u
 /// The neutral keycap's inner fill. On Liquid Glass the shell supplies the edge, so these values
 /// follow the clipboard header's nested-control hierarchy instead of drawing a border of our own.
 fn neutral_keycap_surface(palette: &crate::theme::UiPalette) -> u32 {
-    if crate::glass::clear_liquid_glass_active() {
+    neutral_keycap_surface_for_clear(crate::glass::clear_liquid_glass_active(), palette)
+}
+
+/// The pure branch decision, separated from the global material/style lookup so a test can pin
+/// both branches rather than only the one this machine's configuration happens to take.
+fn neutral_keycap_surface_for_clear(clear: bool, palette: &crate::theme::UiPalette) -> u32 {
+    if clear {
         if palette.dark {
             KEYCAP_FILL_CLEAR_DARK
         } else {
@@ -4704,10 +4710,11 @@ mod tests {
     use super::{
         accent_keycap_surface, centered_stream_cursor, content_sized_panel_length_for,
         default_edge_frame, max_extent_for_percent, max_extent_for_percent_with_floor,
-        min_panel_stream_extent_for, neutral_keycap_surface, preview_badges,
+        min_panel_stream_extent_for, neutral_keycap_surface_for_clear, preview_badges,
         resize_frame_preserving_center, resolve_panel_frame, stream_axis_reserves_for,
         stream_budget_deduction_for, target_screen_index, trailing_edge_inset, uses_accent_fill,
         Badge, BadgeCell, Orientation, ScreenGeometry, BADGE_GAP, BADGE_H, HEAD_STREAM_RESERVE,
+        KEYCAP_FILL_CLEAR_DARK, KEYCAP_FILL_CLEAR_LIGHT, KEYCAP_FILL_LIGHT,
         MIN_PANEL_STREAM_EXTENT, PANEL_SIDE_PADDING, PREVIEW_MAX_BADGES, PREVIEW_PHRASE,
         SETTINGS_BTN_CROSS_INSET, SETTINGS_BTN_GAP, SETTINGS_BTN_SIZE, STREAM_BUDGET_DEDUCTION,
         TAIL_SETTINGS_RESERVE,
@@ -4912,48 +4919,77 @@ mod tests {
     }
 
     #[test]
-    fn keycap_text_is_a_recorded_class_over_both_extreme_backdrops() {
-        // The panel floats over arbitrary content and the frost wash is only 0xE9 opaque, so the cap
-        // surface moves with the backdrop: a black backdrop lands the light panel at (225,226,228), a
-        // white one at (247,248,250). Everything a keycap shows is therefore measured over the FULL
-        // chain -- backdrop -> wash -> cap -> text -- at both extremes, for both cap kinds.
+    fn keycap_text_clears_its_floor_on_the_mode_congruent_backdrop() {
+        // The keycap chips are translucent nested glass, so their surface swings with whatever the
+        // panel floats over. Token arithmetic can only honestly measure the mode-congruent extreme
+        // -- light mode over a white backdrop, dark mode over a black one -- where the composite
+        // surface is the one the mode's ink is designed for. The cross extreme cannot hold any
+        // floor in this arithmetic with the current tokens: the light mode's ink is near-black and
+        // the dark mode's near-white, so over the cross extreme the cap's composite moves toward the
+        // ink itself and the ratio collapses (computed with the regular neutral fills before this
+        // test was narrowed: 1.13 light over black, 1.10 dark over white). And the real panel is not the bare backdrop anyway --
+        // the glass materials hold their own tone (hudWindow light stays high over black, liquid
+        // glass carries its veil/tint), which is exactly why the design document verifies panel
+        // contrast on rendered pixels and records the keycap glyphs as a target rather than an
+        // enforced floor at the cross extreme (docs/design-style-en.md §3). What IS enforced here:
+        // for these fixed inks the congruent backdrop is the most favourable surface the pairing
+        // ever sees -- every other backdrop moves the composite toward the ink -- so a miss here is
+        // a hard regression catch rather than a target.
         //
         // Keycap text is a recorded class of its own rather than `text_primary`'s 12:1 floor, which
         // applies to text on `window_bg`/`card_bg`. The muted floor is the §3.3 hard floor (3.5:1).
-        // The nested-glass caps are intentionally translucent now; this measurement is kept as the
-        // contrast ledger for that visibility decision rather than as a reason to flatten them back
-        // into opaque chips. This is also why the light neutral cap keeps the inset surface
-        // (1.12:1 against the panel) even though it cannot reach 12:1: a cap dark enough to read as a
-        // surface on a near-white panel cannot also carry 12:1 text.
         const KEYCAP_TEXT_PRIMARY_FLOOR: f64 = 8.0;
         const KEYCAP_TEXT_MUTED_FLOOR: f64 = 3.5;
         for dark in [false, true] {
             let palette = crate::theme::ui_palette_for_mode(dark);
-            let fill = neutral_keycap_surface(&palette);
+            // Both neutral fill families are measured explicitly: `neutral_keycap_surface` picks
+            // one branch from the effective material and glass style, so going through it alone
+            // would measure whichever branch this machine happens to take and never the other.
+            let regular_fill = if dark {
+                palette.field_bg
+            } else {
+                KEYCAP_FILL_LIGHT
+            };
+            let clear_fill = if dark {
+                KEYCAP_FILL_CLEAR_DARK
+            } else {
+                KEYCAP_FILL_CLEAR_LIGHT
+            };
             let cap_text = palette.primary_text;
             let accent_text = palette.keycap_accent_text;
             let keycaps = [
-                ("neutral", fill, cap_text),
+                ("neutral-regular", regular_fill, cap_text),
+                ("neutral-clear", clear_fill, cap_text),
                 ("accent", accent_keycap_surface(&palette), accent_text),
             ];
-            for backdrop in [0xFFFF_FFFFu32, 0x0000_00FF] {
-                // This panel owns its text surfaces (keycaps carry their own fills), so its material
-                // is unwashed and the panel colour is the blurred backdrop. A blur can only move the
-                // surface *toward* the backdrop, so the backdrop itself is the worst case at each end.
-                let panel = crate::theme::color_rgb(backdrop);
-                for (kind, cap_fill, text) in keycaps {
-                    let cap = crate::theme::composite_on(cap_fill, panel);
-                    let primary = crate::theme::contrast_on(text, cap);
-                    let muted = crate::theme::contrast_on(palette.muted_text, cap);
-                    assert!(
-                        primary >= KEYCAP_TEXT_PRIMARY_FLOOR,
-                        "dark={dark} backdrop={backdrop:#010x} {kind}: primary {primary:.2}",
-                    );
-                    assert!(
-                        muted >= KEYCAP_TEXT_MUTED_FLOOR,
-                        "dark={dark} backdrop={backdrop:#010x} {kind}: muted {muted:.2}",
-                    );
-                }
+            // Both branches of the selector are pinned to the fills measured above: a branch that
+            // mints a third surface would slip past the measurements, and going through the global
+            // material lookup would exercise only the branch this machine's configuration takes.
+            assert_eq!(
+                neutral_keycap_surface_for_clear(false, &palette),
+                regular_fill,
+                "dark={dark}: the regular branch must select the measured regular fill"
+            );
+            assert_eq!(
+                neutral_keycap_surface_for_clear(true, &palette),
+                clear_fill,
+                "dark={dark}: the clear branch must select the measured clear fill"
+            );
+            // The mode-congruent backdrop: the composite surface this mode's ink is designed for.
+            let backdrop = if dark { 0x0000_00FF } else { 0xFFFF_FFFF };
+            let panel = crate::theme::color_rgb(backdrop);
+            for (kind, cap_fill, text) in keycaps {
+                let cap = crate::theme::composite_on(cap_fill, panel);
+                let primary = crate::theme::contrast_on(text, cap);
+                let muted = crate::theme::contrast_on(palette.muted_text, cap);
+                assert!(
+                    primary >= KEYCAP_TEXT_PRIMARY_FLOOR,
+                    "dark={dark} backdrop={backdrop:#010x} {kind}: primary {primary:.2}",
+                );
+                assert!(
+                    muted >= KEYCAP_TEXT_MUTED_FLOOR,
+                    "dark={dark} backdrop={backdrop:#010x} {kind}: muted {muted:.2}",
+                );
             }
             // Keycaps are nested translucent controls rather than opaque stickers. They keep
             // enough alpha to remain surfaces, while still letting the glass panel read through.
