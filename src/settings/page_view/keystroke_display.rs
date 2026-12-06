@@ -121,6 +121,15 @@ pub(super) fn keystroke_display_page_view(input: &PageInput) -> PageView {
         )
         .into_spec(),
     );
+    w.push(
+        switch(
+            "settings.row_keystroke_display_show_settings_button",
+            ControlField::KeystrokeDisplayShowSettingsButton,
+            display.show_settings_button,
+        )
+        .desc("settings.desc_keystroke_display_show_settings_button")
+        .into_spec(),
+    );
     w.finish()
 }
 
@@ -144,7 +153,7 @@ mod tests {
     fn keystroke_display_page_view_describes_every_row_with_its_identity_and_copy() {
         let view = keystroke_display_page_view(&input());
         assert_eq!(view.page, SettingsPageId::KeystrokeDisplay);
-        assert_eq!(view.rows.len(), 6);
+        assert_eq!(view.rows.len(), 7);
         assert_eq!(view.title_key, "settings.sidebar_keystroke_display");
         // Every row carries the copy key the inline builder used, in the page's own order.
         let labels: Vec<&str> = view.rows.iter().map(|row| row.label_key).collect();
@@ -157,6 +166,7 @@ mod tests {
                 "settings.row_keystroke_display_position",
                 "settings.row_keystroke_display_initial_position",
                 "settings.row_keystroke_display_max_extent",
+                "settings.row_keystroke_display_show_settings_button",
             ]
         );
         // The identity is the config field, and the order is the page's: a reorder is a visible
@@ -170,6 +180,7 @@ mod tests {
                 ControlField::KeystrokeDisplayPosition,
                 ControlField::KeystrokeDisplayInitialPosition,
                 ControlField::KeystrokeDisplayMaxExtent,
+                ControlField::KeystrokeDisplayShowSettingsButton,
             ]
         );
         // The control kinds are presentation only; the identities above are what the dispatcher uses.
@@ -178,6 +189,7 @@ mod tests {
             assert!(matches!(row.control, ControlKind::Popup { .. }), "{row:?}");
         }
         assert!(matches!(view.rows[5].control, ControlKind::Slider { .. }));
+        assert!(matches!(view.rows[6].control, ControlKind::Switch));
         // The master switch's card and the options card, in that order.
         assert_eq!(view.rows[0].section, "settings.header_keystroke_display");
         for row in &view.rows[1..] {
@@ -189,12 +201,16 @@ mod tests {
         for row in &view.rows[2..] {
             assert!(row.separator_above);
         }
-        // Only the master switch carries a description line; the slider carries a readout instead.
+        // The two switches carry description lines; the slider carries a readout instead.
         assert_eq!(
             view.rows[0].desc_key,
             Some("settings.desc_keystroke_display_enabled")
         );
-        assert!(view.rows[1..].iter().all(|row| row.desc_key.is_none()));
+        assert_eq!(
+            view.rows[6].desc_key,
+            Some("settings.desc_keystroke_display_show_settings_button")
+        );
+        assert!(view.rows[1..6].iter().all(|row| row.desc_key.is_none()));
         // The description is free of duplicate identities, so a build can never be refused here.
         assert_eq!(description_identity_conflict(&view), Ok(()));
     }
@@ -209,6 +225,8 @@ mod tests {
         assert_eq!(view.rows[3].value, Value::Index(1));
         assert_eq!(view.rows[4].value, Value::Index(1));
         assert_eq!(view.rows[5].value, Value::Slider(50));
+        // The gear is opt-in: a fresh configuration keeps the panel bare.
+        assert_eq!(view.rows[6].value, Value::Switch(false));
         assert!(matches!(
             &view.rows[5].control,
             ControlKind::Slider { min: 10, max: 100, step: 10, reset: Some(reset), readout }

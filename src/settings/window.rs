@@ -4253,6 +4253,7 @@ fn create_settings_window_for(existing_window: Option<*mut AnyObject>) {
             overlay_position: std::ptr::null_mut(),
             activation_mode: std::ptr::null_mut(),
             keystroke_display_enabled: std::ptr::null_mut(),
+            keystroke_display_show_settings_button: std::ptr::null_mut(),
             keystroke_display_mode: std::ptr::null_mut(),
             keystroke_display_tap_level: std::ptr::null_mut(),
             keystroke_display_position: std::ptr::null_mut(),

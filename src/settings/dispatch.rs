@@ -50,6 +50,7 @@ pub(super) enum ControlField {
     QuitOnLastWindowClose,
     Modifier,
     KeystrokeDisplayEnabled,
+    KeystrokeDisplayShowSettingsButton,
     KeystrokeDisplayMode,
     KeystrokeDisplayTapLevel,
     KeystrokeDisplayPosition,
@@ -1055,6 +1056,10 @@ fn apply_control_field(field: ControlField) {
                 ControlField::KeystrokeDisplayEnabled => {
                     let state: isize = msg_send![u.keystroke_display_enabled, state];
                     cfg.keystroke_display.enabled = state == 1;
+                }
+                ControlField::KeystrokeDisplayShowSettingsButton => {
+                    let state: isize = msg_send![u.keystroke_display_show_settings_button, state];
+                    cfg.keystroke_display.show_settings_button = state == 1;
                 }
                 ControlField::KeystrokeDisplayMode => {
                     let idx: isize = msg_send![u.keystroke_display_mode, indexOfSelectedItem];

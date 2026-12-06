@@ -421,6 +421,17 @@ pub(crate) fn apply_config_change(old: &Config, new: &Config) {
     if was_enabled && !is_enabled {
         panel::end_max_extent_preview();
     }
+    // The gear's switch is a panel-shape change -- the reserve the stream keeps depends on it --
+    // so the cached panel cannot be reused either way the toggle moved, and the check runs before
+    // the enable transition: a panel cached while the feature was off is exactly as stale, and the
+    // transition's early return must not skip the invalidation. Dropping it is the whole
+    // migration: the next key press rebuilds the surface under the new configuration, and a
+    // visible panel simply re-renders there.
+    if old.keystroke_display.show_settings_button != new.keystroke_display.show_settings_button {
+        // Safety: the reload callback runs on the main thread, which is the only thread the
+        // panel state machine allows.
+        unsafe { panel::drop_cached_panel() };
+    }
     if was_enabled != is_enabled {
         if is_enabled {
             start();

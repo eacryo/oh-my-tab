@@ -50,7 +50,7 @@ restore() {
     fi
     local pid
     for pid in $(pgrep -x oh-my-tab || true); do
-        if ps -o command= -p "$pid" | tr ' ' '\n' | grep -qE '^--(show-keystroke-display|e2e-state|keystroke-display-force-on)'; then
+        if ps -o command= -p "$pid" | tr ' ' '\n' | grep -qE '^--(show-keystroke-display|e2e-state|keystroke-display-force-on|keystroke-display-show-gear)'; then
             echo "hud-settings: pid $pid is still running with a development switch after the restore" >&2
             [ "$status" -ne 0 ] || status=1
         fi
@@ -112,8 +112,9 @@ launch() {
     sleep 1
     echo '{}' > "$state"
     # keystroke-display-force-on keeps the module active even when the user's config disables it,
-    # so the scenario does not depend on this machine's settings.
-    if ! scripts/dev-restart.sh --no-onboarding --show-keystroke-display --keystroke-display-force-on --e2e-state="$state" >"$log" 2>&1; then
+    # and keystroke-display-show-gear keeps the gear the scenario clicks even though the
+    # configuration now hides it by default, so neither depends on this machine's settings.
+    if ! scripts/dev-restart.sh --no-onboarding --show-keystroke-display --keystroke-display-force-on --keystroke-display-show-gear --e2e-state="$state" >"$log" 2>&1; then
         echo "hud-settings: dev-restart.sh failed for the $label launch:"
         tail -n 20 "$log"
         exit 1

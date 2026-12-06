@@ -293,7 +293,23 @@ pub(super) fn fade_pending() -> bool {
 /// keycap needs 32 + 24 of nominal panel padding + STREAM_BUDGET_DEDUCTION (36) = 92pt of cap.
 /// A percentage that would ask for less is clamped here, so a very small screen cannot produce a
 /// panel whose keycap sits under the button.
+#[cfg(test)]
 const MIN_PANEL_STREAM_EXTENT: f64 = 92.0;
+
+/// The floor the cap actually needs: one minimum keycap (32), the nominal padding
+/// `estimated_stream_width` carries (24), and the reserve deduction the current configuration
+/// implies. With the gear hidden that deduction is zero, so a bare panel's floor is 56pt rather
+/// than the 92pt the geared one needs -- a small screen must not raise the cap for a control the
+/// panel does not carry.
+fn min_panel_stream_extent() -> f64 {
+    min_panel_stream_extent_for(settings_button_shown())
+}
+
+/// The pure core of [`min_panel_stream_extent`]: explicit configuration in, points out.
+fn min_panel_stream_extent_for(shown: bool) -> f64 {
+    32.0 + PANEL_SIDE_PADDING * 2.0 + HEAD_STREAM_RESERVE + tail_stream_reserve_for(shown)
+        - PANEL_SIDE_PADDING * 2.0
+}
 
 /// The panel's stream-axis cap in points: the configured percentage of the target screen's
 /// extent along that axis. Both the renderer and the keycap state machine call this, so the two
@@ -303,12 +319,18 @@ const MIN_PANEL_STREAM_EXTENT: f64 = 92.0;
 /// the exact meaning it had before this was configurable. At 100% the window can be taller than
 /// the visible area; placement still clamps the origin back on screen.
 pub(super) fn max_extent_for_percent(screen_extent: f64, percent: u32) -> f64 {
+    max_extent_for_percent_with_floor(screen_extent, percent, min_panel_stream_extent())
+}
+
+/// The pure core of [`max_extent_for_percent`]: the floor is the caller's, so a test pins both
+/// gear modes without touching the process-wide configuration.
+fn max_extent_for_percent_with_floor(screen_extent: f64, percent: u32, floor: f64) -> f64 {
     let percent = percent.clamp(
         crate::config::KEYSTROKE_DISPLAY_MAX_EXTENT_PERCENT_MIN,
         crate::config::KEYSTROKE_DISPLAY_MAX_EXTENT_PERCENT_MAX,
     ) as f64
         / 100.0;
-    (screen_extent.max(1.0) * percent).max(MIN_PANEL_STREAM_EXTENT)
+    (screen_extent.max(1.0) * percent).max(floor)
 }
 
 /// The stream-axis budget the keycap state machine may fill: the panel's cap, minus what the
@@ -324,8 +346,8 @@ pub(super) fn stream_budget_for_panel(
     (max_extent_for_percent(
         target_screen_extent(display_position, position, orientation),
         max_extent_percent,
-    ) - STREAM_BUDGET_DEDUCTION)
-        .max(32.0)
+    ) - stream_budget_deduction())
+    .max(32.0)
 }
 
 pub(super) fn target_screen_extent(
@@ -867,7 +889,7 @@ pub(super) fn render(
                     unsafe { create_panel(orientation) };
                 state.panel = Some(panel);
                 state.badge_container = Some(badge_container);
-                state.settings_view = Some(settings_view);
+                state.settings_view = settings_view;
                 state.settings_shell = settings_shell;
                 panel
             };
@@ -905,7 +927,7 @@ pub(super) fn render(
             // BEFORE the trim decisions below. Every layer that trims (the state machine, this
             // remove loop, the per-badge clamp and the latch) uses this same number: trimming
             // against a larger budget here would let the stream run under the button.
-            let stream_budget = (max_extent - STREAM_BUDGET_DEDUCTION).max(32.0);
+            let stream_budget = (max_extent - stream_budget_deduction()).max(32.0);
             let mut desired = estimated_stream_width(extents.iter().map(|extent| extent.length));
             let mut first = 0usize;
             while extents.len() > 1 && desired > stream_budget {
@@ -1373,13 +1395,23 @@ pub(super) fn smoke_runner() -> bool {
     )
     .as_deref()
         == Some("Q");
-    let (initial_position, saved_position) = {
+    let (initial_position, saved_position, saved_show_settings_button) = {
         let config = crate::config::CONFIG.read().unwrap();
         (
             config.keystroke_display.initial_position.clone(),
             config.keystroke_display.position,
+            config.keystroke_display.show_settings_button,
         )
     };
+    // The gear checks below need the gear, but the configuration's default keeps it hidden: force
+    // the switch on for this run and rebuild the panel under it, restored with the position at
+    // the end. A smoke that only ever exercises the default would never see the control it
+    // asserts.
+    {
+        let mut config = crate::config::CONFIG.write().unwrap();
+        config.keystroke_display.show_settings_button = true;
+    }
+    unsafe { drop_cached_panel() };
     let smoke_now = Instant::now();
     // Exercise the multi-key cell path (one keycap per key) before the single-label checks.
     let cell_badge = Badge {
@@ -2223,10 +2255,11 @@ pub(super) fn smoke_runner() -> bool {
                 }
                 let top_margin = bounds.origin.y + bounds.size.height - top;
                 let bottom_margin = bottom - bounds.origin.y;
+                let tail_reserve = tail_stream_reserve();
                 let ok = (top_margin - HEAD_STREAM_RESERVE).abs() < 0.5
-                    && (bottom_margin - TAIL_SETTINGS_RESERVE).abs() < 0.5;
+                    && (bottom_margin - tail_reserve).abs() < 0.5;
                 eprintln!(
-                    "[keystroke-display-smoke] column pair count={count} top_margin={top_margin:.1} bottom_margin={bottom_margin:.1} expected={HEAD_STREAM_RESERVE:.1}/{TAIL_SETTINGS_RESERVE:.1} ok={ok}"
+                    "[keystroke-display-smoke] column pair count={count} top_margin={top_margin:.1} bottom_margin={bottom_margin:.1} expected={HEAD_STREAM_RESERVE:.1}/{tail_reserve:.1} ok={ok}"
                 );
                 ok
             }
@@ -2296,20 +2329,82 @@ pub(super) fn smoke_runner() -> bool {
                 };
                 // The two ends carry different reserves by design, so each margin is checked
                 // against its own control's reserve rather than against equality.
+                let tail_reserve = tail_stream_reserve();
                 let ok = (leading - HEAD_STREAM_RESERVE).abs() < 0.5
-                    && (trailing - TAIL_SETTINGS_RESERVE).abs() < 0.5;
+                    && (trailing - tail_reserve).abs() < 0.5;
                 eprintln!(
-                    "[keystroke-display-smoke] single-key {position} margins={leading:.1}/{trailing:.1} expected={HEAD_STREAM_RESERVE:.1}/{TAIL_SETTINGS_RESERVE:.1} ok={ok}"
+                    "[keystroke-display-smoke] single-key {position} margins={leading:.1}/{trailing:.1} expected={HEAD_STREAM_RESERVE:.1}/{tail_reserve:.1} ok={ok}"
                 );
                 ok
             }
         })
     });
+    // The migration the reload path promises, exercised through the official entry rather than
+    // the direct writes above: dropping the gear must cost the cached panel its view AND its hit
+    // area, and restoring it must bring both back. Each step re-renders because the migration's
+    // contract is exactly that the next render rebuilds under the new configuration.
+    let migration_valid = {
+        let geared = crate::config::CONFIG.read().unwrap().clone();
+        let mut bare = geared.clone();
+        bare.keystroke_display.show_settings_button = false;
+        crate::config::CONFIG
+            .write()
+            .unwrap()
+            .keystroke_display
+            .show_settings_button = false;
+        crate::keystroke_display::apply_config_change(&geared, &bare);
+        let _ = render(
+            std::slice::from_ref(&single_key),
+            true,
+            false,
+            PanelPlacement {
+                display_position: "main",
+                initial_position: "bottom",
+                position: None,
+                max_extent_percent: crate::config::KEYSTROKE_DISPLAY_MAX_EXTENT_PERCENT_DEFAULT,
+            },
+            Instant::now(),
+            None,
+        );
+        let bare_ok = PANEL.with(|panel| panel.borrow().settings_view.is_none());
+        crate::config::CONFIG
+            .write()
+            .unwrap()
+            .keystroke_display
+            .show_settings_button = true;
+        crate::keystroke_display::apply_config_change(&bare, &geared);
+        let _ = render(
+            std::slice::from_ref(&single_key),
+            true,
+            false,
+            PanelPlacement {
+                display_position: "main",
+                initial_position: "bottom",
+                position: None,
+                max_extent_percent: crate::config::KEYSTROKE_DISPLAY_MAX_EXTENT_PERCENT_DEFAULT,
+            },
+            Instant::now(),
+            None,
+        );
+        let regeared_ok = PANEL.with(|panel| panel.borrow().settings_view.is_some());
+        if !(bare_ok && regeared_ok) {
+            eprintln!(
+                "[keystroke-display-smoke] migration: bare_ok={bare_ok} regeared_ok={regeared_ok}"
+            );
+        }
+        bare_ok && regeared_ok
+    };
+    // The position goes back before the preview -- the preview asserts it, and the drag checks
+    // above reset it to None -- while the forced gear stays until the preview is measured:
+    // restoring it first would measure a hybrid, a geared panel the configuration already
+    // disowns.
     update_config_position(saved_position);
-    let config_restored = crate::config::flush_config_sync().is_ok();
-    // The cap preview: it must draw the panel at the previewed size, report that it is running,
-    // and leave no trace (no config write, no saved position) once it ends.
     let preview_valid = smoke_max_extent_preview(saved_position);
+    {
+        let mut config = crate::config::CONFIG.write().unwrap();
+        config.keystroke_display.show_settings_button = saved_show_settings_button;
+    }
+    let config_restored = crate::config::flush_config_sync().is_ok();
     reset();
     if !(valid
         && smoke_process_isolated
@@ -2318,13 +2413,14 @@ pub(super) fn smoke_runner() -> bool {
         && settings_button_valid
         && grip_valid
         && config_restored
+        && migration_valid
         && preview_valid
         && clear_style_swap_keeps_glass_host_local
         && (dev_only_material_forced || every_material_paints_its_surface)
         && (dev_only_material_forced || theme_refresh_retints_surface))
     {
         crate::log_info!(
-            "[smoke-keystroke-display-panel] which: structure={valid} isolated={smoke_process_isolated} rail={rail_geometry_valid} row={row_split_valid} column_pair={column_pair_margins_valid} stream={stream_alignment_valid} settings={settings_button_valid} grip={grip_valid} config={config_restored} preview={preview_valid} clear_swap={clear_style_swap_keeps_glass_host_local} surface={every_material_paints_its_surface} theme={theme_refresh_retints_surface} dev_only_material={dev_only_material_forced}"
+            "[smoke-keystroke-display-panel] which: structure={valid} isolated={smoke_process_isolated} rail={rail_geometry_valid} row={row_split_valid} column_pair={column_pair_margins_valid} stream={stream_alignment_valid} settings={settings_button_valid} grip={grip_valid} config={config_restored} migration={migration_valid} preview={preview_valid} clear_swap={clear_style_swap_keeps_glass_host_local} surface={every_material_paints_its_surface} theme={theme_refresh_retints_surface} dev_only_material={dev_only_material_forced}"
         );
     }
     valid
@@ -2336,6 +2432,7 @@ pub(super) fn smoke_runner() -> bool {
         && settings_button_valid
         && grip_valid
         && config_restored
+        && migration_valid
         && preview_valid
         && clear_style_swap_keeps_glass_host_local
         && (dev_only_material_forced || every_material_paints_its_surface)
@@ -2968,7 +3065,7 @@ unsafe fn create_panel(
 ) -> (
     *mut AnyObject,
     *mut AnyObject,
-    *mut AnyObject,
+    Option<*mut AnyObject>,
     Option<*mut AnyObject>,
 ) {
     // NSCursor calls over a non-activating panel are no-ops while the app is inactive unless
@@ -3033,24 +3130,30 @@ unsafe fn create_panel(
     ];
     let _: () = msg_send![badge_container, addTrackingArea: tracking];
     release_obj(tracking);
-    // The trailing settings button shares the panel with the keycap stream; its reserve is already
-    // taken off the stream budget, so it can never overlap the last keycap.
-    let settings_frame = settings_button_frame(orientation, provisional);
-    // The gear's shell is a sibling exactly under the button rather than its parent: the
-    // button keeps its frame in panel coordinates (the layout and the geometry smokes read
-    // it), while the system glass still draws the nested control's edge behind it.
-    let settings_shell = if chrome_shelled() {
-        let shell = make_chrome_shell(settings_frame, SETTINGS_BTN_SIZE / 2.0);
-        if let Some(shell) = shell {
-            let _: () = msg_send![backdrop.content_parent, addSubview: shell];
-        }
-        shell
+    // The trailing settings button shares the panel with the keycap stream when it exists at all;
+    // its reserve is already taken off the stream budget, so it can never overlap the last
+    // keycap. The configuration's default keeps the surface bare: no view, no shell, no hit area.
+    let (settings_view, settings_shell) = if settings_button_shown() {
+        let settings_frame = settings_button_frame(orientation, provisional);
+        // The gear's shell is a sibling exactly under the button rather than its parent: the
+        // button keeps its frame in panel coordinates (the layout and the geometry smokes read
+        // it), while the system glass still draws the nested control's edge behind it.
+        let shell = if chrome_shelled() {
+            let shell = make_chrome_shell(settings_frame, SETTINGS_BTN_SIZE / 2.0);
+            if let Some(shell) = shell {
+                let _: () = msg_send![backdrop.content_parent, addSubview: shell];
+            }
+            shell
+        } else {
+            None
+        };
+        let view: *mut AnyObject = make_settings_button(settings_frame);
+        let _: () = msg_send![backdrop.content_parent, addSubview: view];
+        release_obj(view);
+        (Some(view), shell)
     } else {
-        None
+        (None, None)
     };
-    let settings_view: *mut AnyObject = make_settings_button(settings_frame);
-    let _: () = msg_send![backdrop.content_parent, addSubview: settings_view];
-    release_obj(settings_view);
     *PANEL_BACKDROP.lock().unwrap() = Some(backdrop);
     release_obj(badge_container);
     if let Some(shell) = settings_shell {
@@ -3085,9 +3188,56 @@ pub(super) const TAIL_SETTINGS_RESERVE: f64 =
 /// leading edge.
 pub(super) const HEAD_STREAM_RESERVE: f64 = PANEL_SIDE_PADDING;
 
+/// Whether the panel carries its trailing settings gear: the configuration decides, and the
+/// default keeps the surface bare. Everything the gear touches -- its view, its hit-test, the
+/// stream's trailing reserve -- keys off this one read, so toggling the switch and dropping the
+/// cached panel is the whole migration.
+pub(super) fn settings_button_shown() -> bool {
+    // The e2e override first: a scenario that clicks the gear cannot depend on the machine's own
+    // configuration for the control to exist.
+    if crate::dev_flags::present("keystroke-display-show-gear") {
+        return true;
+    }
+    crate::config::CONFIG
+        .read()
+        .map(|config| config.keystroke_display.show_settings_button)
+        .unwrap_or(false)
+}
+
+/// The trailing reserve the stream actually keeps: the gear's room when the gear exists, the
+/// plain side padding when it does not -- a hidden control must not tax the layout as blank
+/// space, or hiding it would buy nothing but a lopsided panel.
+fn tail_stream_reserve() -> f64 {
+    tail_stream_reserve_for(settings_button_shown())
+}
+
+/// The pure core of [`tail_stream_reserve`], so a test can pin both modes without touching the
+/// process-wide configuration (a parallel suite shares it, and a snapshot written back by an
+/// unrelated test would race the assertions).
+fn tail_stream_reserve_for(shown: bool) -> f64 {
+    if shown {
+        TAIL_SETTINGS_RESERVE
+    } else {
+        PANEL_SIDE_PADDING
+    }
+}
+
+/// The runtime form of [`STREAM_BUDGET_DEDUCTION`]: same arithmetic, but on the trailing reserve
+/// the configuration actually implies. The constant stays for the fixtures and assertions that
+/// pin the gear-present geometry.
+fn stream_budget_deduction() -> f64 {
+    HEAD_STREAM_RESERVE + tail_stream_reserve() - PANEL_SIDE_PADDING * 2.0
+}
+
+#[cfg(test)]
+fn stream_budget_deduction_for(shown: bool) -> f64 {
+    HEAD_STREAM_RESERVE + tail_stream_reserve_for(shown) - PANEL_SIDE_PADDING * 2.0
+}
+
 /// The stream-axis budget deduction: both ends' reserves, less the `PANEL_SIDE_PADDING` per end
 /// that `estimated_stream_width` already counts, so a stream trimmed to the budget exactly fills
 /// the content area between the two reserves.
+#[cfg(test)]
 pub(super) const STREAM_BUDGET_DEDUCTION: f64 =
     HEAD_STREAM_RESERVE + TAIL_SETTINGS_RESERVE - PANEL_SIDE_PADDING * 2.0;
 
@@ -3189,7 +3339,7 @@ fn panel_control_under_cursor(
         ),
         local.settings.size,
     );
-    if contains(settings, point) {
+    if state.settings_view.is_some() && contains(settings, point) {
         return PanelControl::Settings;
     }
     // Everything else on the panel is the drag handle: the grip strip is only the visible
@@ -3918,7 +4068,13 @@ unsafe fn add_badge_label(parent: *mut AnyObject, frame: NSRect, text: &str, tex
 /// `PANEL_SIDE_PADDING` at both ends; the reserves cover that padding, so it is subtracted here
 /// rather than counted a second time (which is what left 12pt of extra blank per end).
 fn content_sized_panel_length(desired: f64) -> f64 {
-    desired - PANEL_SIDE_PADDING * 2.0 + HEAD_STREAM_RESERVE + TAIL_SETTINGS_RESERVE
+    content_sized_panel_length_for(desired, settings_button_shown())
+}
+
+/// The pure core of [`content_sized_panel_length`]: explicit configuration in, length out, so a
+/// test pins both modes without touching the process-wide configuration.
+fn content_sized_panel_length_for(desired: f64, shown: bool) -> f64 {
+    desired - PANEL_SIDE_PADDING * 2.0 + HEAD_STREAM_RESERVE + tail_stream_reserve_for(shown)
 }
 
 /// Where the keycap stream starts along the panel's stream axis.
@@ -3956,7 +4112,12 @@ fn centered_stream_cursor(
 /// reserve as blank space at the handle. Both ends' reserves come off the panel's length and the
 /// stream budget alike, so the last keycap keeps `SETTINGS_BTN_GAP` from the gear.
 fn stream_axis_reserves(_orientation: Orientation, _panel_size: NSSize) -> (f64, f64) {
-    (HEAD_STREAM_RESERVE, TAIL_SETTINGS_RESERVE)
+    (HEAD_STREAM_RESERVE, tail_stream_reserve())
+}
+
+#[cfg(test)]
+fn stream_axis_reserves_for(shown: bool) -> (f64, f64) {
+    (HEAD_STREAM_RESERVE, tail_stream_reserve_for(shown))
 }
 
 unsafe fn rebuild_badges(
@@ -4541,13 +4702,15 @@ fn contains(frame: NSRect, point: NSPoint) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        accent_keycap_surface, centered_stream_cursor, content_sized_panel_length,
-        default_edge_frame, max_extent_for_percent, neutral_keycap_surface, preview_badges,
-        resize_frame_preserving_center, resolve_panel_frame, stream_axis_reserves,
-        target_screen_index, trailing_edge_inset, uses_accent_fill, Badge, BadgeCell, Orientation,
-        ScreenGeometry, BADGE_GAP, BADGE_H, HEAD_STREAM_RESERVE, MIN_PANEL_STREAM_EXTENT,
-        PANEL_SIDE_PADDING, PREVIEW_MAX_BADGES, PREVIEW_PHRASE, SETTINGS_BTN_CROSS_INSET,
-        SETTINGS_BTN_GAP, SETTINGS_BTN_SIZE, STREAM_BUDGET_DEDUCTION, TAIL_SETTINGS_RESERVE,
+        accent_keycap_surface, centered_stream_cursor, content_sized_panel_length_for,
+        default_edge_frame, max_extent_for_percent, max_extent_for_percent_with_floor,
+        min_panel_stream_extent_for, neutral_keycap_surface, preview_badges,
+        resize_frame_preserving_center, resolve_panel_frame, stream_axis_reserves_for,
+        stream_budget_deduction_for, target_screen_index, trailing_edge_inset, uses_accent_fill,
+        Badge, BadgeCell, Orientation, ScreenGeometry, BADGE_GAP, BADGE_H, HEAD_STREAM_RESERVE,
+        MIN_PANEL_STREAM_EXTENT, PANEL_SIDE_PADDING, PREVIEW_MAX_BADGES, PREVIEW_PHRASE,
+        SETTINGS_BTN_CROSS_INSET, SETTINGS_BTN_GAP, SETTINGS_BTN_SIZE, STREAM_BUDGET_DEDUCTION,
+        TAIL_SETTINGS_RESERVE,
     };
     use crate::config::KeystrokeDisplayPosition;
     use crate::keystroke_display::state::{
@@ -4612,12 +4775,31 @@ mod tests {
         assert_eq!(max_extent_for_percent(1440.0, 10), 144.0);
         assert_eq!(max_extent_for_percent(1440.0, 100), 1440.0);
         // A very small screen clamps to the floor that keeps a keycap clear of the controls.
-        assert_eq!(max_extent_for_percent(200.0, 10), MIN_PANEL_STREAM_EXTENT);
+        assert_eq!(
+            max_extent_for_percent_with_floor(200.0, 10, min_panel_stream_extent_for(true)),
+            MIN_PANEL_STREAM_EXTENT
+        );
         // The floor holds one minimum keycap inside both reserves: the keycap, the nominal padding
         // per end that estimated_stream_width counts, and the reserve deduction.
         assert_eq!(
             MIN_PANEL_STREAM_EXTENT,
             32.0 + PANEL_SIDE_PADDING * 2.0 + STREAM_BUDGET_DEDUCTION
+        );
+        assert_eq!(
+            min_panel_stream_extent_for(true),
+            MIN_PANEL_STREAM_EXTENT,
+            "the geared floor is the constant the small-screen clamp always pinned"
+        );
+        // Bare, the gear's room leaves the floor with it: exactly the deduction the geared layout
+        // reserves for the control.
+        assert_eq!(
+            min_panel_stream_extent_for(false),
+            MIN_PANEL_STREAM_EXTENT - (TAIL_SETTINGS_RESERVE - PANEL_SIDE_PADDING)
+        );
+        assert_eq!(
+            max_extent_for_percent_with_floor(200.0, 10, min_panel_stream_extent_for(false)),
+            min_panel_stream_extent_for(false),
+            "a bare panel's small-screen clamp does not pay for a control it does not carry"
         );
         // Out-of-range input from a stale caller is clamped, never extrapolated.
         assert_eq!(max_extent_for_percent(1440.0, 0), 144.0);
@@ -4662,15 +4844,16 @@ mod tests {
     /// gear's larger reserve from the handle's end.
     #[test]
     fn the_stream_keeps_its_gap_from_both_controls() {
-        // The reserves the layout actually applies: the handle's own need at the leading end, the
-        // gear's at the trailing one.
-        let (head, tail) = stream_axis_reserves(Orientation::Horizontal, NSSize::new(0.0, 0.0));
+        // The reserves are configuration-dependent: the gear's room exists only while the gear
+        // does. Pin both modes through the explicit-parameter cores -- mutating the process-wide
+        // configuration here would race the parallel suite.
+        let (head, tail) = stream_axis_reserves_for(true);
         assert_eq!(head, HEAD_STREAM_RESERVE);
         assert_eq!(tail, TAIL_SETTINGS_RESERVE);
 
         // A row: one 32pt keycap; estimated_total includes the 12pt nominal padding per end.
         let total = 32.0 + PANEL_SIDE_PADDING * 2.0;
-        let panel = content_sized_panel_length(total);
+        let panel = content_sized_panel_length_for(total, true);
         let cursor = centered_stream_cursor(panel, total, false, head, tail);
         assert_eq!(
             cursor, head,
@@ -4693,9 +4876,9 @@ mod tests {
 
         // A column counts down from the top: the handle's reserve is the top margin, the gear's the
         // bottom one.
-        let (head, tail) = stream_axis_reserves(Orientation::Vertical, NSSize::new(0.0, 0.0));
+        let (head, tail) = stream_axis_reserves_for(true);
         let column_total = 34.0 + PANEL_SIDE_PADDING * 2.0;
-        let column_panel = content_sized_panel_length(column_total);
+        let column_panel = content_sized_panel_length_for(column_total, true);
         let column_cursor = centered_stream_cursor(column_panel, column_total, true, head, tail);
         assert_eq!(
             column_panel - column_cursor,
@@ -4706,6 +4889,25 @@ mod tests {
             column_cursor - 34.0,
             tail,
             "the column's last keycap starts on the gear's reserve line"
+        );
+
+        // Hidden, the gear taxes nothing: the trailing reserve collapses to the plain side
+        // padding, so the margins match and the budget deduction shrinks by exactly the gear's
+        // room.
+        let (bare_head, bare_tail) = stream_axis_reserves_for(false);
+        assert_eq!(bare_tail, PANEL_SIDE_PADDING);
+        assert_eq!(
+            bare_head, bare_tail,
+            "a bare panel's ends mirror each other"
+        );
+        assert_eq!(
+            stream_budget_deduction_for(false),
+            HEAD_STREAM_RESERVE + PANEL_SIDE_PADDING - PANEL_SIDE_PADDING * 2.0
+        );
+        assert_eq!(
+            stream_budget_deduction_for(true),
+            STREAM_BUDGET_DEDUCTION,
+            "the runtime deduction is the constant the fixtures pin while the gear shows"
         );
     }
 

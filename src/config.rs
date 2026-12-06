@@ -75,7 +75,16 @@ pub struct KeystrokeDisplaySection {
     /// placement defines. Kept to whole tens so the slider's readout matches what is saved.
     #[serde(default = "default_keystroke_display_max_extent_percent")]
     pub max_extent_percent: u32,
+    /// Whether the panel carries its trailing settings gear. Off -- the default -- draws no gear,
+    /// hit-tests none and collapses the stream's trailing reserve to the plain side padding, so the
+    /// panel keeps the gear's room only when the gear exists.
+    #[serde(default = "default_keystroke_display_show_settings_button")]
+    pub show_settings_button: bool,
     pub position: Option<KeystrokeDisplayPosition>,
+}
+
+fn default_keystroke_display_show_settings_button() -> bool {
+    false
 }
 
 fn default_keystroke_display_position() -> String {
@@ -157,6 +166,7 @@ impl Default for KeystrokeDisplaySection {
             display_position: default_keystroke_display_position(),
             initial_position: default_keystroke_display_initial_position(),
             max_extent_percent: default_keystroke_display_max_extent_percent(),
+            show_settings_button: default_keystroke_display_show_settings_button(),
             position: None,
         }
     }
@@ -2325,6 +2335,10 @@ impl Config {
             self.keystroke_display = other.keystroke_display;
         } else {
             self.keystroke_display.enabled = other.keystroke_display.enabled;
+            // A boolean cannot fail validation, so a sibling field's error is no reason to drop
+            // the user's choice here either.
+            self.keystroke_display.show_settings_button =
+                other.keystroke_display.show_settings_button;
             if !errs
                 .iter()
                 .any(|e| e.starts_with("keystroke_display.max_extent_percent"))
@@ -7482,6 +7496,28 @@ trigger = "option+i"
         assert_eq!(
             cfg.layout.card_text_size, 13.0,
             "other sections keep theirs"
+        );
+
+        // keystroke display: an invalid tap level, a valid non-default sibling. The boolean
+        // sibling cannot itself be invalid, so the merge has no excuse to drop it.
+        let cfg = load(
+            &[
+                "[keystroke_display]",
+                "enabled = true",
+                "tap_level = \"usb\"",
+                "show_settings_button = true",
+                "",
+            ]
+            .join("\n"),
+        );
+        assert_eq!(
+            cfg.keystroke_display.tap_level,
+            KeystrokeDisplaySection::default().tap_level,
+            "the invalid field falls back to its default"
+        );
+        assert!(
+            cfg.keystroke_display.show_settings_button,
+            "a valid sibling keeps its value: the boolean must survive a brother's fallback"
         );
     }
 }

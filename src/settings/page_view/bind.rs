@@ -98,6 +98,9 @@ fn settings_ui_slot(ui: &mut SettingsUi, field: ControlField) -> Option<&mut *mu
         ControlField::QuitOnLastWindowClose => &mut ui.quit_on_last_window_close,
         ControlField::Modifier => &mut ui.modifier,
         ControlField::KeystrokeDisplayEnabled => &mut ui.keystroke_display_enabled,
+        ControlField::KeystrokeDisplayShowSettingsButton => {
+            &mut ui.keystroke_display_show_settings_button
+        }
         ControlField::KeystrokeDisplayMode => &mut ui.keystroke_display_mode,
         ControlField::KeystrokeDisplayTapLevel => &mut ui.keystroke_display_tap_level,
         ControlField::KeystrokeDisplayPosition => &mut ui.keystroke_display_position,
@@ -290,6 +293,7 @@ pub(super) fn settings_ui_slot_present(field: ControlField) -> bool {
             | ControlField::QuitOnLastWindowClose
             | ControlField::Modifier
             | ControlField::KeystrokeDisplayEnabled
+            | ControlField::KeystrokeDisplayShowSettingsButton
             | ControlField::KeystrokeDisplayMode
             | ControlField::KeystrokeDisplayTapLevel
             | ControlField::KeystrokeDisplayPosition

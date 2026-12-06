@@ -579,6 +579,7 @@ pub(super) struct SettingsUi {
     // was its last one.
     quit_on_last_window_close: *mut AnyObject,
     keystroke_display_enabled: *mut AnyObject,
+    keystroke_display_show_settings_button: *mut AnyObject,
     keystroke_display_mode: *mut AnyObject,
     keystroke_display_tap_level: *mut AnyObject,
     keystroke_display_position: *mut AnyObject,

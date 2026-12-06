@@ -349,8 +349,9 @@ The HUD's keycaps are nested glass controls rather than opaque chips. Each keyca
 inside carries only a faint translucent fill and its label. The shell supplies the edge, so the keycap
 itself draws neither a border nor a shadow.
 
-The HUD's own chrome — the trailing settings gear — is nested the same way
-on Liquid Glass: a clear shell supplies the edge, and the control paints the orb family's faint fill
+The HUD's own chrome — the trailing settings gear, which the
+`keystroke_display.show_settings_button` switch adds to an otherwise bare panel (off by default) —
+is nested the same way on Liquid Glass: a clear shell supplies the edge, and the control paints the orb family's faint fill
 (white at 38% resting / 48% hovered in light mode on clear glass, 20% / 30% in dark mode; the regular
 look keeps the orb table's other branch). On a transmissive panel this is the only arrangement that
 keeps the affordance legible: the bare corner-glyph ink is a fixed palette token, and pure clear glass
@@ -360,7 +361,7 @@ a sibling exactly under its button, so a press still reaches the button. On fros
 no shell and no fill: the material already carries the ink there, and the borderless corner-glyph
 recipe applies unchanged.
 
-The HUD has no dedicated drag handle: the whole panel surface (except the gear) is the drag surface,
+The HUD has no dedicated drag handle: the whole panel surface (except the gear, when shown) is the drag surface,
 so dragging anywhere moves the panel and double-clicking resets it to the default position. The
 former dotted grip was only a visual affordance with no unique function, and has been removed.
 
