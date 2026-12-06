@@ -262,6 +262,12 @@ pub(super) unsafe fn page_hooks(page: SettingsPageId) -> Box<dyn PageHooks> {
         SettingsPageId::Mouse => Box::new(MouseHooks {
             target: std::ptr::null_mut(),
         }),
+        // The gestures page without its hook renders an empty hotkey row: the capture row is the
+        // hook's own drawing, and NoHooks drew nothing into it.
+        SettingsPageId::Gestures => Box::new(GesturesHooks {
+            trigger_title: String::new(),
+            waiting: false,
+        }),
         _ => Box::new(NoHooks),
     }
 }

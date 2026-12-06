@@ -55,6 +55,13 @@ static CLOSE_PHASE: LazyLock<Mutex<Option<decisions::ClosePhase>>> =
 
 /// Whether a smoke case has switched the controlled room on (see `visible_frame_of`).
 static SMOKE_ROOM_H: AtomicBool = AtomicBool::new(false);
+/// A panel opened through a development entry (`dev_show_windows`/`dev_show_synthetic`) is pinned
+/// open: the smoke drives it with synthetic pointer positions, and the real close decision --
+/// which reads the REAL pointer, never inside the panel in a smoke run -- would fade it out from
+/// under the assertions. Nothing the smoke asserts is the close decision itself; that decision is
+/// covered by its pure unit tests. Cleared when the panel hides, so a later observer-opened panel
+/// in the same process closes normally.
+static DEV_PANEL_PINNED: AtomicBool = AtomicBool::new(false);
 /// The room the next development case opens with, when a smoke case set one (see `set_case_room`).
 static CASE_ROOM_H: Mutex<Option<f64>> = Mutex::new(None);
 static CASE_ROOM_W: Mutex<Option<f64>> = Mutex::new(None);
@@ -2928,6 +2935,7 @@ fn hide_panel_with_open_invalidation(invalidate_open: bool) {
     panel::flush_records();
     *CLOSE_PHASE.lock().unwrap() = None;
     *CURRENT_APP.lock().unwrap() = None;
+    DEV_PANEL_PINNED.store(false, Ordering::Release);
     if invalidate_open {
         PENDING_OPEN.lock().unwrap().take();
         REQUEST.fetch_add(1, Ordering::AcqRel);
@@ -3066,6 +3074,7 @@ pub(crate) fn dev_show_windows(titles: &[&str], edge: DockEdge) -> bool {
             request,
         });
         *CLOSE_PHASE.lock().unwrap() = None;
+        DEV_PANEL_PINNED.store(true, Ordering::Release);
     }
     shown
 }
@@ -3115,6 +3124,7 @@ pub(crate) fn dev_show_synthetic(titles: &[&str]) -> bool {
     if shown {
         *CURRENT_APP.lock().unwrap() = Some(app);
         *CLOSE_PHASE.lock().unwrap() = None;
+        DEV_PANEL_PINNED.store(true, Ordering::Release);
     }
     shown
 }
@@ -3569,33 +3579,40 @@ fn tick() {
             zone
         };
         let phase = *CLOSE_PHASE.lock().unwrap();
-        match decisions::close_decision(close_zone, on_dock, now, phase) {
-            CloseDecision::Keep => {
-                // A fade already playing out is cancelled here: the panel is the user's again,
-                // so it comes back whole rather than vanishing under the pointer.
-                panel::cancel_fade();
-                *CLOSE_PHASE.lock().unwrap() = None;
-            }
-            CloseDecision::Wait => {}
-            CloseDecision::Arm(at) => {
-                if on_dock {
-                    log_debug!(
-                        "[dock-preview] pointer left the anchor tile; the leave grace decides"
-                    );
+        if DEV_PANEL_PINNED.load(Ordering::Acquire) {
+            // A development-opened panel is pinned: the close decision reads the real pointer,
+            // which a smoke driving synthetic positions never places inside the panel, so every
+            // pump window would otherwise arm the fade and make the panel non-interactive under
+            // the assertions (a fading panel ignores reclassification by design).
+        } else {
+            match decisions::close_decision(close_zone, on_dock, now, phase) {
+                CloseDecision::Keep => {
+                    // A fade already playing out is cancelled here: the panel is the user's again,
+                    // so it comes back whole rather than vanishing under the pointer.
+                    panel::cancel_fade();
+                    *CLOSE_PHASE.lock().unwrap() = None;
                 }
-                *CLOSE_PHASE.lock().unwrap() = Some(decisions::ClosePhase::Armed(at));
-            }
-            CloseDecision::Fade => {
-                // Reduce Motion keeps the old instant close: a dissolve is exactly the motion it
-                // asks to be spared.
-                if crate::theme::reduce_motion_enabled() {
-                    hide_panel();
-                } else {
-                    panel::begin_fade();
-                    *CLOSE_PHASE.lock().unwrap() = Some(decisions::ClosePhase::Fading(now));
+                CloseDecision::Wait => {}
+                CloseDecision::Arm(at) => {
+                    if on_dock {
+                        log_debug!(
+                            "[dock-preview] pointer left the anchor tile; the leave grace decides"
+                        );
+                    }
+                    *CLOSE_PHASE.lock().unwrap() = Some(decisions::ClosePhase::Armed(at));
                 }
+                CloseDecision::Fade => {
+                    // Reduce Motion keeps the old instant close: a dissolve is exactly the motion it
+                    // asks to be spared.
+                    if crate::theme::reduce_motion_enabled() {
+                        hide_panel();
+                    } else {
+                        panel::begin_fade();
+                        *CLOSE_PHASE.lock().unwrap() = Some(decisions::ClosePhase::Fading(now));
+                    }
+                }
+                CloseDecision::HideNow => hide_panel(),
             }
-            CloseDecision::HideNow => hide_panel(),
         }
         // Only while the panel is up: the peek acts on its cards, and a hidden panel has none.
         if panel::is_visible() {
