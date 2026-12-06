@@ -55,8 +55,21 @@ fn seal_for_cache(hash: u64, kind: ObjectKind, suffix: &str, bytes: &[u8]) -> Op
 /// complete file moved to another hash's slot is rejected.
 fn open_from_cache(hash: u64, kind: ObjectKind, suffix: &str, bytes: &[u8]) -> Option<Vec<u8>> {
     let key = storage::key()?;
+    open_from_cache_with_key(&key, hash, kind, suffix, bytes)
+}
+
+/// As `open_from_cache`, but with an explicit key: the load worker restores entries BEFORE the
+/// session key is installed (the merge installs it on acceptance), so reading through
+/// `storage::key()` there would fail every authentication on a cold start.
+fn open_from_cache_with_key(
+    key: &MasterKey,
+    hash: u64,
+    kind: ObjectKind,
+    suffix: &str,
+    bytes: &[u8],
+) -> Option<Vec<u8>> {
     let logical = format!("{}{suffix}", image_logical_name(hash));
-    match open(&key, kind, &object_id_for(&logical), bytes) {
+    match open(key, kind, &object_id_for(&logical), bytes) {
         Ok(plaintext) => Some(plaintext),
         Err(error) => {
             log_debug!(
@@ -95,31 +108,32 @@ pub(super) fn cache_write_image(hash: u64, bytes: &[u8]) -> bool {
     ok
 }
 
-/// Whether a cache file can be read by this session. The load path needs the difference: a file
-/// that is PRESENT but does not authenticate must block the load, because treating it as "missing"
-/// would drop the entry and let the sweep delete a file that may still be recoverable. `Unreadable`
-/// is kept apart from `Failed` so a diagnostic line does not blame authentication for what is a
-/// permissions or IO failure.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum CacheFileState {
-    Readable,
+/// A classified cache read that KEEPS the decrypted bytes: the load's single pass validates and
+/// restores from the same read, so a cache file is decrypted once per launch instead of twice
+/// (validation on the worker, then again on the main thread before this change).
+pub(super) enum CacheRead {
+    /// Opened and authenticated; the plaintext bytes.
+    Readable(Vec<u8>),
+    /// No file at all: a state the recovery rules know how to handle.
     Missing,
-    /// Present, but the bytes could not be read (permissions, IO): an IO failure, not a
-    /// cryptographic one.
+    /// Present but the read itself failed (permissions, I/O): never read as "absent".
     Unreadable(std::io::ErrorKind),
-    /// Present and readable, but it does not authenticate under this key (damaged, a moved slot).
+    /// Present but does not authenticate: never read as "absent" either.
     Failed,
 }
 
-/// Whether the original bytes can be read (see `CacheFileState`).
-pub(super) fn cache_image_state(hash: u64) -> CacheFileState {
+impl CacheRead {}
+
+/// Read and classify the image data file, keeping the plaintext when it authenticates. The key
+/// is explicit: the load worker runs before the session key is installed.
+pub(super) fn cache_read_image_classified(key: &MasterKey, hash: u64) -> CacheRead {
     match std::fs::read(clip_image_path(hash)) {
-        Ok(bytes) => match open_from_cache(hash, ObjectKind::ImageData, "", &bytes) {
-            Some(_) => CacheFileState::Readable,
-            None => CacheFileState::Failed,
+        Ok(bytes) => match open_from_cache_with_key(key, hash, ObjectKind::ImageData, "", &bytes) {
+            Some(plain) => CacheRead::Readable(plain),
+            None => CacheRead::Failed,
         },
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => CacheFileState::Missing,
-        Err(error) => CacheFileState::Unreadable(error.kind()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => CacheRead::Missing,
+        Err(error) => CacheRead::Unreadable(error.kind()),
     }
 }
 
@@ -172,15 +186,18 @@ pub(super) fn cache_read_preview(hash: u64) -> Option<Vec<u8>> {
     open_from_cache(hash, ObjectKind::Thumbnail, ".preview", &bytes)
 }
 
-/// Whether the preview can be read (see `CacheFileState`).
-pub(super) fn cache_preview_state(hash: u64) -> CacheFileState {
+/// Read and classify the preview file, keeping the plaintext when it authenticates. The key is
+/// explicit for the same reason as `cache_read_image_classified`.
+pub(super) fn cache_read_preview_classified(key: &MasterKey, hash: u64) -> CacheRead {
     match std::fs::read(clip_image_preview_path(hash)) {
-        Ok(bytes) => match open_from_cache(hash, ObjectKind::Thumbnail, ".preview", &bytes) {
-            Some(_) => CacheFileState::Readable,
-            None => CacheFileState::Failed,
-        },
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => CacheFileState::Missing,
-        Err(error) => CacheFileState::Unreadable(error.kind()),
+        Ok(bytes) => {
+            match open_from_cache_with_key(key, hash, ObjectKind::Thumbnail, ".preview", &bytes) {
+                Some(plain) => CacheRead::Readable(plain),
+                None => CacheRead::Failed,
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => CacheRead::Missing,
+        Err(error) => CacheRead::Unreadable(error.kind()),
     }
 }
 
@@ -321,7 +338,12 @@ pub(super) fn write_while_current(generation: u64, write: impl FnOnce()) -> bool
 /// As `write_while_current`, but for one hash: the job's generation must still be current AND its
 /// hash epoch unchanged, so a record deleted while this job waited (`retire_image_hash`) never gets
 /// its files back. `hash == 0` means "no per-hash rule".
-fn write_while_current_for(hash: u64, generation: u64, epoch: u64, write: impl FnOnce()) -> bool {
+pub(super) fn write_while_current_for(
+    hash: u64,
+    generation: u64,
+    epoch: u64,
+    write: impl FnOnce(),
+) -> bool {
     let _guard = CACHE_WRITE_LOCK.lock().unwrap();
     if generation != cache_generation() || current_hash_epoch(hash) != epoch {
         return false;

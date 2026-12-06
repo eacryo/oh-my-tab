@@ -3739,9 +3739,22 @@ mod tests {
         assert_eq!(parse_history(&entries), Some(vec![]));
     }
     #[test]
-    fn restore_loaded_entry_recovers_preview_and_drops_broken_data_entries() {
+    fn worker_restore_recovers_preview_and_drops_broken_data_entries() {
         let _cache_guard = clip_cache_dir_guard();
-        use super::{cache_write_image, cache_write_preview, fnv1a64, restore_loaded_entry};
+        use super::{cache_write_image, cache_write_preview, fnv1a64, restore_entries_on_worker};
+        // The worker pass is the production restore path now: one entry in, non-strict (the
+        // migration semantics, which is what the old main-thread restore degraded as).
+        fn restore_entry(entry: ClipEntry) -> Option<ClipEntry> {
+            let (mut entries, _writebacks) = unsafe {
+                restore_entries_on_worker(vec![entry], &super::keyring::test_key(), false)
+            }
+            .expect("a non-strict restore never blocks");
+            if entries.is_empty() {
+                None
+            } else {
+                Some(entries.remove(0))
+            }
+        }
         // A data entry with a persisted preview -> the preview is restored and data_path
         // rebuilt.
         let bytes = b"restore-test-img";
@@ -3764,7 +3777,7 @@ mod tests {
             source_key: String::new(),
             copied_at: None,
         };
-        let restored = restore_loaded_entry(entry.clone()).expect("restore");
+        let restored = restore_entry(entry.clone()).expect("restore");
         let r_img = restored.image.as_ref().unwrap();
         assert_eq!(r_img.preview_png.as_slice(), preview);
         assert_eq!(r_img.data_path, super::clip_image_path(hash));
@@ -3785,7 +3798,7 @@ mod tests {
             source_key: String::new(),
             copied_at: None,
         };
-        assert!(restore_loaded_entry(ghost_entry).is_none());
+        assert!(restore_entry(ghost_entry).is_none());
         // a text entry passes through.
         let text_entry = ClipEntry {
             text: "hello".to_string(),
@@ -3795,7 +3808,7 @@ mod tests {
             source_key: String::new(),
             copied_at: None,
         };
-        assert_eq!(restore_loaded_entry(text_entry.clone()), Some(text_entry));
+        assert_eq!(restore_entry(text_entry.clone()), Some(text_entry));
         // A file-copy entry: the preview is restored from {hash}.preview, data_path stays
         // empty, the source path is kept.
         let fbytes = b"restore-test-file";
@@ -3811,7 +3824,7 @@ mod tests {
             source_key: String::new(),
             copied_at: None,
         };
-        let restored_file = restore_loaded_entry(file_entry.clone()).expect("restore file");
+        let restored_file = restore_entry(file_entry.clone()).expect("restore file");
         let rf_img = restored_file.image.as_ref().unwrap();
         assert_eq!(rf_img.preview_png.as_slice(), fpreview);
         assert!(rf_img.data_path.as_os_str().is_empty());
@@ -3832,8 +3845,180 @@ mod tests {
             source_key: String::new(),
             copied_at: None,
         };
-        assert_eq!(restore_loaded_entry(degen_entry.clone()), Some(degen_entry));
+        assert_eq!(restore_entry(degen_entry.clone()), Some(degen_entry));
     }
+    /// A 1x1 PNG, valid enough for NSImage: the regeneration tests need bytes that decode.
+    fn tiny_png() -> Vec<u8> {
+        vec![
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1,
+            8, 6, 0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 218, 99, 252, 207,
+            192, 80, 15, 0, 4, 133, 1, 128, 132, 169, 140, 33, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66,
+            96, 130,
+        ]
+    }
+
+    fn data_entry(hash: u64) -> ClipEntry {
+        ClipEntry {
+            text: String::new(),
+            image: Some(super::ImageEntry {
+                uti: NSPASTEBOARD_TYPE_PNG.to_string(),
+                hash,
+                data_path: std::path::PathBuf::new(),
+                preview_png: Arc::new(Vec::new()),
+                source_path: None,
+            }),
+            pinned: false,
+            source_app: String::new(),
+            source_key: String::new(),
+            copied_at: None,
+        }
+    }
+
+    #[test]
+    fn worker_restore_strict_batch_failure_blocks_and_leaves_the_disk_untouched() {
+        let _cache_guard = clip_cache_dir_guard();
+        use super::{
+            cache_write_image, cache_write_preview, clip_image_preview_path, fnv1a64,
+            restore_entries_on_worker,
+        };
+        // Entry A is healthy and DECODABLE: with its preview missing, the worker regenerates
+        // one -- proven first in isolation, so the batch assertion below really is about the
+        // regeneration being discarded rather than about a sample that cannot decode.
+        let a_bytes = tiny_png();
+        let a_hash = fnv1a64(&a_bytes);
+        assert!(cache_write_image(a_hash, &a_bytes));
+        let (_, probe_writebacks) = unsafe {
+            restore_entries_on_worker(vec![data_entry(a_hash)], &super::keyring::test_key(), true)
+        }
+        .expect("a lone healthy entry restores");
+        assert_eq!(
+            probe_writebacks.len(),
+            1,
+            "the sample must regenerate a preview, or the batch assertion below proves nothing"
+        );
+        let preview_path = super::clip_image_preview_path(a_hash);
+        assert!(
+            !preview_path.exists(),
+            "the worker prepares bytes only; nothing is written during the pass"
+        );
+        let b_hash = fnv1a64(b"strict-batch-b");
+        assert!(cache_write_image(b_hash, b"strict-batch-b"));
+        let corrupt = clip_image_preview_path(b_hash);
+        std::fs::write(&corrupt, b"not-a-sealed-cache-file").unwrap();
+        let snapshot = || {
+            std::fs::read_dir(corrupt.parent().unwrap())
+                .unwrap()
+                .filter_map(|e| {
+                    let e = e.unwrap();
+                    // Regular files only: the cache root can hold directories (the suite's own
+                    // history dir), which read() cannot open.
+                    e.file_type()
+                        .ok()
+                        .filter(|t| t.is_file())
+                        .map(|_| (e.file_name(), std::fs::read(e.path()).unwrap()))
+                })
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let before = snapshot();
+        // The strict pass must REFUSE the batch: one file that is present but does not
+        // authenticate blocks everything, exactly like the validation scan did.
+        assert!(unsafe {
+            restore_entries_on_worker(
+                vec![data_entry(a_hash), data_entry(b_hash)],
+                &super::keyring::test_key(),
+                true,
+            )
+        }
+        .is_err());
+        // And the disk is byte-for-byte what it was: nothing written, nothing deleted.
+        assert_eq!(before, snapshot());
+    }
+
+    #[test]
+    fn worker_restore_regenerates_a_missing_preview_and_the_writeback_roundtrips() {
+        let _cache_guard = clip_cache_dir_guard();
+        use super::{
+            cache_generation, cache_write_image, cache_write_preview, fnv1a64,
+            hash_epoch_for_new_job, restore_entries_on_worker, write_while_current_for,
+        };
+        let png = tiny_png();
+        let hash = fnv1a64(&png);
+        assert!(cache_write_image(hash, &png));
+        // First pass: the preview is missing, so the worker regenerates it and hands the bytes
+        // back for the post-merge write-back instead of writing them itself.
+        let (entries, writebacks) = unsafe {
+            restore_entries_on_worker(vec![data_entry(hash)], &super::keyring::test_key(), true)
+        }
+        .expect("restored");
+        let preview = entries[0].image.as_ref().unwrap().preview_png.clone();
+        assert!(!preview.is_empty(), "the worker regenerated the preview");
+        assert_eq!(writebacks.len(), 1);
+        assert_eq!(writebacks[0].0, hash);
+        // Commit the write-back the way apply does, then re-read: the second pass must hit the
+        // cache (no regeneration, no writeback) and see the same bytes.
+        let generation = cache_generation();
+        let epoch = hash_epoch_for_new_job(hash);
+        let bytes = writebacks.into_iter().next().unwrap().1;
+        assert!(write_while_current_for(hash, generation, epoch, || {
+            cache_write_preview(hash, &bytes);
+        }));
+        let (entries2, writebacks2) = unsafe {
+            restore_entries_on_worker(vec![data_entry(hash)], &super::keyring::test_key(), true)
+        }
+        .expect("restored");
+        assert!(
+            writebacks2.is_empty(),
+            "a cached preview is not regenerated"
+        );
+        assert_eq!(
+            entries2[0].image.as_ref().unwrap().preview_png.as_slice(),
+            preview.as_slice()
+        );
+    }
+
+    #[test]
+    fn writeback_with_a_stale_generation_is_discarded() {
+        let _cache_guard = clip_cache_dir_guard();
+        use super::{
+            cache_generation, cache_write_preview, clip_image_preview_path, fnv1a64,
+            hash_epoch_for_new_job, write_while_current_for,
+        };
+        let hash = fnv1a64(b"stale-generation-writeback");
+        let epoch = hash_epoch_for_new_job(hash);
+        // One generation ahead of reality: the write must be refused.
+        assert!(!write_while_current_for(
+            hash,
+            cache_generation() + 1,
+            epoch,
+            || {
+                cache_write_preview(hash, b"stale");
+            }
+        ));
+        assert!(!clip_image_preview_path(hash).exists());
+        // The current generation writes.
+        assert!(write_while_current_for(
+            hash,
+            cache_generation(),
+            epoch,
+            || {
+                cache_write_preview(hash, b"current");
+            }
+        ));
+        assert!(clip_image_preview_path(hash).exists());
+    }
+
+    #[test]
+    fn writebacks_for_entries_the_merge_dropped_are_never_written() {
+        let _cache_guard = clip_cache_dir_guard();
+        use super::{clip_image_preview_path, fnv1a64, submit_load_preview_writebacks};
+        // A hash nothing references: the merge is the sole arbiter, so this write-back is
+        // filtered out synchronously and no write ever happens.
+        let hash = fnv1a64(b"trimmed-entry-writeback");
+        assert!(!clip_image_preview_path(hash).exists());
+        submit_load_preview_writebacks(vec![(hash, b"orphaned-preview".to_vec())]);
+        assert!(!clip_image_preview_path(hash).exists());
+    }
+
     #[test]
     fn sensitive_marker_list_covers_the_securing_copy_protocol() {
         use super::SENSITIVE_PASTEBOARD_TYPES;

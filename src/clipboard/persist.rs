@@ -515,68 +515,6 @@ fn write_history_snapshot(job: PersistJob) {
     );
 }
 
-/// Restore a loaded entry's runtime fields (data_path/preview_png) on load:
-/// - data entries: a missing data file (the cache was swept) -> None (the broken entry is
-///   dropped); a missing preview is regenerated from the data bytes and re-persisted
-/// - file-copy entries: the preview is read back from `{hash}.preview` (when missing,
-///   regenerated from the source file and re-persisted; when the source is also gone, the
-///   preview stays empty and the row shows the filename); data_path is always empty
-///   (pasting goes through the file-url)
-/// - text entries: returned as-is
-pub(super) fn restore_loaded_entry(entry: ClipEntry) -> Option<ClipEntry> {
-    let Some(img) = &entry.image else {
-        return Some(entry); // a text entry
-    };
-    if img.hash == 0 {
-        return Some(entry); // a degenerate file entry
-    }
-    if let Some(path) = &img.source_path {
-        // File-copy entries: the preview comes from the persisted {hash}.preview; when
-        // missing it is regenerated from the source file.
-        let preview = cache_read_preview(img.hash).unwrap_or_else(|| {
-            std::fs::read(path)
-                .ok()
-                .and_then(|d| unsafe { any_image_to_preview_png(&d) })
-                .unwrap_or_default()
-        });
-        if !preview.is_empty() {
-            let _ = cache_write_preview(img.hash, &preview);
-        }
-        return Some(ClipEntry {
-            text: entry.text,
-            image: Some(ImageEntry {
-                uti: img.uti.clone(),
-                hash: img.hash,
-                data_path: std::path::PathBuf::new(),
-                preview_png: Arc::new(preview),
-                source_path: Some(path.clone()),
-            }),
-            pinned: entry.pinned,
-            source_app: entry.source_app,
-            source_key: entry.source_key,
-            copied_at: entry.copied_at,
-        });
-    }
-    let data = cache_read_image(img.hash)?;
-    let preview = cache_read_preview(img.hash)
-        .unwrap_or_else(|| unsafe { any_image_to_preview_png(&data) }.unwrap_or_default());
-    let _ = cache_write_preview(img.hash, &preview);
-    Some(ClipEntry {
-        text: entry.text,
-        image: Some(ImageEntry {
-            uti: img.uti.clone(),
-            hash: img.hash,
-            data_path: clip_image_path(img.hash),
-            preview_png: Arc::new(preview),
-            source_path: None,
-        }),
-        pinned: entry.pinned,
-        source_app: entry.source_app,
-        source_key: entry.source_key,
-        copied_at: entry.copied_at,
-    })
-}
-
 /// Save the current history to disk (sealed, atomic temp+rename, mode 600). Skipped entirely
 /// unless the session may write: `Unavailable` / `Blocked` must never write, and a skipped save
 /// is logged once per session (invariant R4).
@@ -680,10 +618,14 @@ struct LoadOutcome {
 
 #[derive(Clone)]
 enum LoadDecision {
-    /// Key and parsed entries, ready to merge.
+    /// Key, entries with their runtime materials already restored on the load worker, and the
+    /// regenerated previews awaiting their post-merge write-back (hash, bytes). The write-back is
+    /// deliberately NOT written during preparation: the session is not writable before the merge
+    /// accepts the batch, and a batch that is rejected must leave the disk byte-for-byte alone.
     Entries {
         key: MasterKey,
         entries: Vec<ClipEntry>,
+        writebacks: Vec<(u64, Vec<u8>)>,
     },
     /// Nothing on disk: start empty with this key.
     Empty { key: MasterKey },
@@ -922,8 +864,40 @@ pub(super) extern "C" fn apply_clipboard_load_on_main(
     });
 }
 
-/// Apply a finished load: set the session state, merge (AppKit preview regeneration happens here),
-/// then let the UI catch up.
+/// Commit the regenerated previews the load worker prepared. Runs after the merge and trim have
+/// settled, so the merge is the sole arbiter of which entries survive: a hash no longer referenced
+/// is never written. Each write rides the cache generation plus the per-hash epoch, so a discard
+/// or a newer job for the same hash cancels it exactly like any other cache write.
+pub(super) fn submit_load_preview_writebacks(writebacks: Vec<(u64, Vec<u8>)>) {
+    if writebacks.is_empty() {
+        return;
+    }
+    let referenced: std::collections::HashSet<u64> = CLIP_HISTORY
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|entry| entry.image.as_ref().map(|img| img.hash))
+        .collect();
+    let writebacks: Vec<(u64, Vec<u8>, u64)> = writebacks
+        .into_iter()
+        .filter(|(hash, _)| referenced.contains(hash))
+        .map(|(hash, png)| (hash, png, hash_epoch_for_new_job(hash)))
+        .collect();
+    if writebacks.is_empty() {
+        return;
+    }
+    let generation = cache_generation();
+    thread::spawn(move || {
+        for (hash, png, epoch) in writebacks {
+            write_while_current_for(hash, generation, epoch, || {
+                cache_write_preview(hash, &png);
+            });
+        }
+    });
+}
+
+/// Apply a finished load: set the session state, merge the worker-restored entries, then let the
+/// UI catch up.
 fn apply_load_outcome(outcome: LoadOutcome) {
     if outcome.generation != storage::generation() {
         // Stale: it decides nothing about the current generation, so it must not suppress the queued
@@ -935,7 +909,11 @@ fn apply_load_outcome(outcome: LoadOutcome) {
     LOAD_DECIDED_GENERATION.store(outcome.generation, Ordering::SeqCst);
     finish_load_attempt();
     match outcome.decision {
-        LoadDecision::Entries { key, entries } => {
+        LoadDecision::Entries {
+            key,
+            entries,
+            writebacks,
+        } => {
             storage::set_ready(key);
             // The recovery baseline is taken HERE, on the main thread, before the load opens
             // collection and refreshes the availability UI. Taking it lazily at the next poll could
@@ -947,6 +925,7 @@ fn apply_load_outcome(outcome: LoadOutcome) {
             // the image originals that could not be written earlier).
             resubmit_pending_image_writes();
             save_history();
+            submit_load_preview_writebacks(writebacks);
             // Warm up detail previews for restored image entries (background): after a restart
             // {hash}.detail may not exist yet, so generating ahead keeps the first open sharp.
             for entry in CLIP_HISTORY.lock().unwrap().iter() {
@@ -1144,12 +1123,20 @@ fn load_encrypted_history(path: &std::path::Path, generation: u64) -> LoadOutcom
                             );
                         }
                     };
-                    if !referenced_cache_files_ok(&entries) {
-                        log_info!(
-                            "Clipboard history left untouched: referenced cache files did not authenticate."
-                        );
-                        return outcome(generation, LoadDecision::Blocked(BlockedReason::Damaged));
-                    }
+                    let (entries, writebacks) = match unsafe {
+                        restore_entries_on_worker(entries, &key, true)
+                    } {
+                        Err(()) => {
+                            log_info!(
+                                "Clipboard history left untouched: referenced cache files did not authenticate."
+                            );
+                            return outcome(
+                                generation,
+                                LoadDecision::Blocked(BlockedReason::Damaged),
+                            );
+                        }
+                        Ok(restored) => restored,
+                    };
                     // A legacy plaintext index next to a healthy encrypted one is superseded: its
                     // content is not read, and leaving plaintext on disk is exactly what this
                     // feature removes. The removal is VERIFIED: while it fails, the store is not
@@ -1164,7 +1151,14 @@ fn load_encrypted_history(path: &std::path::Path, generation: u64) -> LoadOutcom
                             LoadDecision::Blocked(BlockedReason::MigrationIncomplete),
                         );
                     }
-                    outcome(generation, LoadDecision::Entries { key, entries })
+                    outcome(
+                        generation,
+                        LoadDecision::Entries {
+                            key,
+                            entries,
+                            writebacks,
+                        },
+                    )
                 }
                 Err(OpenError::ForeignKey { key_id }) => {
                     log_info!(
@@ -1210,52 +1204,160 @@ fn plaintext_cleanup_incomplete(legacy: &std::path::Path) -> bool {
         || !leftovers.is_empty()
 }
 
-/// Every referenced cache file must either open or be absent. A file that is PRESENT but does not
-/// authenticate must never become a dropped entry: the sweep would then delete a file that may
-/// still be recoverable, and the rewrite would drop its last reference.
-fn referenced_cache_files_ok(entries: &[ClipEntry]) -> bool {
-    let mut ok = true;
+/// Restore one entry on the load worker. This is what `restore_loaded_entry` used to produce on
+/// the main thread -- the difference is that every byte was read and decrypted HERE, once. Validation and restore are the SAME read: the classified
+/// read keeps the plaintext, so nothing is decrypted twice. `failed` accumulates the validation
+/// scan's exact verdicts -- a file that is present but unreadable or does not authenticate blocks
+/// the whole load -- so a dropped entry's files are still authenticated, and the scan's log lines
+/// are unchanged.
+unsafe fn prepare_entry_on_worker(
+    mut entry: ClipEntry,
+    key: &MasterKey,
+    strict: bool,
+    failed: &mut bool,
+) -> PreparedEntry {
+    let Some(img) = entry.image.clone() else {
+        return PreparedEntry::Restored(entry); // a text entry
+    };
+    if img.hash == 0 {
+        return PreparedEntry::Restored(entry); // a degenerate file entry
+    }
+    // The data read comes first for data entries: its bytes are the regeneration input when the
+    // preview is missing, and they drop with the entry either way -- per-entry, never batched.
+    let data_bytes = if img.source_path.is_none() {
+        match cache_read_image_classified(key, img.hash) {
+            CacheRead::Readable(bytes) => Some(bytes),
+            CacheRead::Missing => None,
+            CacheRead::Unreadable(kind) => {
+                log_info!(
+                    "Clipboard image cache file is present but unreadable (kind=image, stage=read, class=io({kind:?}))."
+                );
+                *failed |= strict;
+                None
+            }
+            CacheRead::Failed => {
+                log_info!(
+                    "Clipboard image cache file is present but does not authenticate (kind=image, stage=authenticate, class=authenticate)."
+                );
+                *failed |= strict;
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let preview = match cache_read_preview_classified(key, img.hash) {
+        CacheRead::Readable(bytes) => Some(bytes),
+        CacheRead::Missing => None,
+        CacheRead::Unreadable(kind) => {
+            log_info!(
+                "Clipboard image preview is present but unreadable (kind=preview, stage=read, class=io({kind:?}))."
+            );
+            *failed |= strict;
+            None
+        }
+        CacheRead::Failed => {
+            log_info!(
+                "Clipboard image preview is present but does not authenticate (kind=preview, stage=authenticate, class=authenticate)."
+            );
+            *failed |= strict;
+            None
+        }
+    };
+    if strict && *failed {
+        // The verdict is already decided; whether this entry would restore no longer matters.
+        return PreparedEntry::Restored(entry);
+    }
+    if img.source_path.is_none() && data_bytes.is_none() {
+        return PreparedEntry::Drop; // a data entry whose original is gone
+    }
+    let (preview_png, regenerated) = match preview {
+        Some(bytes) => (bytes, None),
+        None => {
+            // A missing preview is regenerated HERE, on the worker: the detail-preview path's
+            // precedent (background thread + autoreleasepool), never on the main thread any more.
+            // The bytes are NOT written back in this pass -- the session is not writable before
+            // the merge accepts the batch, and a rejected batch leaves the disk untouched; they
+            // travel with the outcome and are committed after the merge settles.
+            let source = match (&img.source_path, &data_bytes) {
+                (Some(path), _) => std::fs::read(path).ok(),
+                (None, Some(bytes)) => Some(bytes.clone()),
+                (None, None) => None,
+            };
+            let regenerated = source.and_then(|bytes| {
+                let pool: *mut AnyObject = msg_send![class!(NSAutoreleasePool), new];
+                let png = any_image_to_preview_png(&bytes);
+                let _: () = msg_send![pool, drain];
+                png
+            });
+            (regenerated.clone().unwrap_or_default(), regenerated)
+        }
+    };
+    entry.image = Some(ImageEntry {
+        uti: img.uti,
+        hash: img.hash,
+        data_path: if img.source_path.is_some() {
+            std::path::PathBuf::new()
+        } else {
+            clip_image_path(img.hash)
+        },
+        preview_png: std::sync::Arc::new(preview_png),
+        source_path: img.source_path,
+    });
+    if let Some(png) = regenerated.filter(|png| !png.is_empty()) {
+        // Stash the write-back on the entry's own hash: the merge decides whether this entry
+        // survives, and only a still-referenced hash is committed afterwards.
+        return PreparedEntry::RestoredWithWriteback(entry, img.hash, png);
+    }
+    PreparedEntry::Restored(entry)
+}
+
+/// The merge-ready result of the worker pass: restored entries plus the regenerated previews
+/// awaiting their post-merge write-back.
+enum PreparedEntry {
+    /// The entry joins the merge with these runtime fields filled.
+    Restored(ClipEntry),
+    /// The entry restored, and its preview was regenerated: (entry, hash, bytes) to write back
+    /// after the merge settles.
+    RestoredWithWriteback(ClipEntry, u64, Vec<u8>),
+    /// A data entry whose original bytes are gone: dropped, exactly as before.
+    Drop,
+}
+
+/// Restore every entry in ONE worker-side pass. Validation and restore are the same read, so a
+/// cache file is decrypted exactly once per launch. Returns Err(()) when any referenced file is
+/// present but unreadable or fails to authenticate -- the caller then reports the load blocked,
+/// exactly as the validation scan did, and the disk stays untouched.
+/// `strict` is the encrypted load's validation-scan semantics (a present-but-unreadable or
+/// unauthenticatable file blocks the batch); the migration path passes false and degrades per
+/// entry exactly as the old main-thread restore did.
+/// The worker pass's result: the restored entries and the regenerated previews awaiting their
+/// post-merge write-back (hash, bytes).
+type WorkerRestore = Result<(Vec<ClipEntry>, Vec<(u64, Vec<u8>)>), ()>;
+
+pub(super) unsafe fn restore_entries_on_worker(
+    entries: Vec<ClipEntry>,
+    key: &MasterKey,
+    strict: bool,
+) -> WorkerRestore {
+    let mut failed = false;
+    let mut restored = Vec::with_capacity(entries.len());
+    let mut writebacks = Vec::new();
     for entry in entries {
-        let Some(img) = &entry.image else {
-            continue;
-        };
-        if img.hash == 0 {
-            continue;
-        }
-        if img.source_path.is_none() {
-            match cache_image_state(img.hash) {
-                CacheFileState::Unreadable(kind) => {
-                    log_info!(
-                        "Clipboard image cache file is present but unreadable (kind=image, stage=read, class=io({kind:?}))."
-                    );
-                    ok = false;
-                }
-                CacheFileState::Failed => {
-                    log_info!(
-                        "Clipboard image cache file is present but does not authenticate (kind=image, stage=authenticate, class=authenticate)."
-                    );
-                    ok = false;
-                }
-                CacheFileState::Readable | CacheFileState::Missing => {}
+        match prepare_entry_on_worker(entry, key, strict, &mut failed) {
+            PreparedEntry::Restored(entry) => restored.push(entry),
+            PreparedEntry::RestoredWithWriteback(entry, hash, png) => {
+                writebacks.push((hash, png));
+                restored.push(entry);
             }
-        }
-        match cache_preview_state(img.hash) {
-            CacheFileState::Unreadable(kind) => {
-                log_info!(
-                    "Clipboard image preview is present but unreadable (kind=preview, stage=read, class=io({kind:?}))."
-                );
-                ok = false;
-            }
-            CacheFileState::Failed => {
-                log_info!(
-                    "Clipboard image preview is present but does not authenticate (kind=preview, stage=authenticate, class=authenticate)."
-                );
-                ok = false;
-            }
-            CacheFileState::Readable | CacheFileState::Missing => {}
+            PreparedEntry::Drop => {}
         }
     }
-    ok
+    if failed {
+        Err(())
+    } else {
+        Ok((restored, writebacks))
+    }
 }
 
 /// Set when a superseded plaintext index could not be removed: the promise "no plaintext on disk"
@@ -1565,11 +1667,8 @@ fn merge_loaded_entries(entries: Vec<ClipEntry>) {
         }) {
             continue;
         }
-        // Data entries: a missing data file (cache was swept) drops the broken entry; a
-        // missing preview is regenerated from the data bytes.
-        let Some(entry) = restore_loaded_entry(entry) else {
-            continue;
-        };
+        // The entries arrive restored from the load worker: a data entry whose original was
+        // missing is already dropped, and a missing preview is already regenerated.
         // Dedup follows record_image, **split by entry kind**: data entries (source_path
         // is ALWAYS None) dedup by content hash -- comparing every image by source_path
         // used to make data entries dedup against each other (None==None), dropping all
@@ -1768,7 +1867,31 @@ fn migrate_legacy_history(legacy: &std::path::Path, generation: u64) -> LoadOutc
                 );
             }
             log_info!("Clipboard history migrated to the encrypted format.");
-            outcome(generation, LoadDecision::Entries { key, entries })
+            // The conversion, the commit and the plaintext cleanup are all the locking the
+            // migration needs. The restore scan must NOT run under either lock: a missing preview
+            // can mean reading a source file on an external volume plus a decode/encode, and the
+            // main thread takes the same locks when the feature is switched off -- a slow or
+            // unreachable volume would freeze it again, which is exactly what this change removes.
+            // A purge that slips in here only makes the outcome stale, and the generation recheck
+            // in apply_load_outcome drops it before anything is merged.
+            drop(_cache);
+            drop(_io);
+            // Restored on this worker like the encrypted load, but non-strict: the migration
+            // never had a validation scan, so a file that does not authenticate degrades per
+            // entry exactly as the old main-thread restore did (missing reads as missing).
+            let (entries, writebacks) =
+                match unsafe { restore_entries_on_worker(entries, &key, false) } {
+                    Err(()) => unreachable!("a non-strict restore never blocks"),
+                    Ok(restored) => restored,
+                };
+            outcome(
+                generation,
+                LoadDecision::Entries {
+                    key,
+                    entries,
+                    writebacks,
+                },
+            )
         }
         Err(KeyUnavailable::Missing) if sealed == Some(true) => {
             // CONFIRMED sealed data without a key: unrecoverable by design (the plan's §4.5 row).
