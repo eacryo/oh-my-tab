@@ -683,7 +683,7 @@ else
             verdict="$(python3 - "$state" "$trunc_wid" "$screen_x" "$screen_y" "$screen_w_state" "$screen_h_state" "$panel_center" "$trunc_bundle" "$trunc_pid" <<'PY'
 import json, sys
 s = json.load(open(sys.argv[1]))
-wid, sx, sy, sw, sh, panel_center = sys.argv[2], *(float(v) for v in sys.argv[3:])
+wid, sx, sy, sw, sh, panel_center = sys.argv[2], *(float(v) for v in sys.argv[3:8])
 expect_bundle, expect_pid = sys.argv[8], sys.argv[9]
 p = (s.get('dock_preview') or {}).get('panel') or {}
 tt = p.get('tooltip_rect')

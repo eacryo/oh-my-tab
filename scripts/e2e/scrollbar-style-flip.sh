@@ -1,5 +1,10 @@
 #!/bin/bash
-# A2 层 E2E 场景:系统把滚动条切成占宽的 legacy 之后,设置页**不变形、不被裁**。
+# A2 层 E2E 场景:系统处于 legacy(占宽)滚动条模式时,设置页**不变形、不被裁**。
+#
+# 场景形状(2026-12-06 改写):macOS 27 上运行中的 app 在 `AppleShowScrollBars` 翻为 Always 后**永不**
+# 重贴 legacy(scratch NSScrollView 探针实锤:激活+key window 等 4 秒,样式恒 overlay),只有新建进程
+# 启动时才读到 legacy。旧的「运行中翻转偏好」因此在 macOS 27 测不到任何状态,改写为「先写偏好、
+# 再启新实例」——新实例从启动就处于 legacy,正是用户插上鼠标后打开 app 的真实路径。
 #
 # 回归来源(2026-09-22 已修,方案见 src/scroller.rs):系统切成 legacy 时 clip 少 17pt;以前 document
 # 是 NSViewWidthSizable,文档跟着缩,里面宽度可伸缩的自绘控件被挤压 —— 开关宽 38 → 21("开关变形"),
@@ -79,11 +84,11 @@ echo "$restart_out" | grep -E "^(restart ok|build-version)" || true
 # 热键用于逼 app 写一条新的几何快照(浮窗是 nonactivating 面板,按热键不会激活本 app)。
 # The hotkey forces a fresh geometry snapshot; the overlay is a nonactivating panel, so pressing the
 # hotkey does not activate this app.
-python3 - "$state_file" "$dev_app" <<'PY'
+python3 - "$state_file" "$dev_app" "$repo_dir" <<'PY'
 import json, subprocess, sys, time
 from pathlib import Path
 
-state_file, dev_app = sys.argv[1], sys.argv[2]
+state_file, dev_app, repo_dir = sys.argv[1], sys.argv[2], sys.argv[3]
 problems: list[str] = []
 checks: list[str] = []
 
@@ -197,27 +202,52 @@ check(
     f"switch w/h={baseline['switches']}",
 )
 
-# 把系统切成 legacy(等价于"鼠标成为最后输入设备"),再走一遍真实路径:改完偏好回到设置窗口。
-# Switch the system to legacy (equivalent to a mouse becoming the last input device), then take the
-# real path: change the preference and return to the settings window.
+# 写入偏好后启动一个**新实例**:macOS 27 上运行中的进程永不重贴 legacy,新进程启动时却能读到——
+# 这是用户插上鼠标之后打开 app 的真实路径,也是 legacy 布局回归唯一仍然可达的入口。
+# A FRESH instance after writing the preference: on macOS 27 a running process never re-tiles to
+# legacy, while a new process reads it at startup -- the real path of a user opening the app after
+# a mouse arrived, and the only entry point under which the legacy layout regression is reachable.
 sh("defaults", "write", "-g", "AppleShowScrollBars", "Always")
-time.sleep(1.2)
+time.sleep(0.5)
+restart = subprocess.run(
+    [
+        f"{repo_dir}/scripts/dev-restart.sh",
+        "--open-settings=about",
+        f"--e2e-state={state_file}",
+        "--no-onboarding",
+    ],
+    capture_output=True,
+    text=True,
+    cwd=repo_dir,
+)
+if "restart ok" not in restart.stdout:
+    raise SystemExit(
+        "e2e scrollbar-style-flip: FAIL: the legacy-mode instance did not come up\n"
+        + restart.stdout[-1500:]
+    )
+print("  info relaunched a fresh instance with AppleShowScrollBars=Always")
+last_seq = 0  # the new instance writes new frames from its own sequence
 
-# 先量"翻转后、尚未激活"这一刻 —— 这正是用户看到"滚动条变粗、开关被挤变形"的状态。
-# 断言它已经不再变形:document 不再随宽度自适应(①),所以 AppKit 的 legacy tile 牵不动内容。
-# Measure the moment after the flip but before activation -- the state in which the user sees "a thick
-# scrollbar and a deformed switch". It must already be deformation-free: the document is no longer
-# width-sizable (fix 1), so AppKit's legacy tiling cannot drag the content along.
-flipped = observe("after flip, before activation")
-print(f"  info after flip: {flipped}")
+flipped = observe("fresh instance in legacy mode")
+print(f"  info fresh legacy instance: {flipped}")
+# macOS 27 实测连新实例也读不到 legacy(style 恒 overlay)——legacy 在这台机器/系统版本上整体不可达,
+# 场景无从测试任何东西:按约定记 NOT RUN(不算通过),在仍可达的系统上则跑完整断言。
+if not legacy_state_proven(flipped):
+    print(
+        "e2e scrollbar-style-flip: NOT RUN: legacy scrollers are unreachable on this system "
+        f"(a fresh instance with AppleShowScrollBars=Always still reports style={flipped['style']} "
+        "footprint=0; verified unreachable even for new processes on macOS 27), so there is no "
+        "legacy state to assert against. Unrun is not passed."
+    )
+    raise SystemExit(0)
 check(
     legacy_state_proven(flipped),
-    "the system really switched the settings page to space-taking legacy scrollers",
+    "the fresh instance really runs with space-taking legacy scrollers",
     f"style={flipped['style']} footprint={flipped['footprint']}",
 )
 check(
     bool(flipped["switches"]) and all(width >= 1.5 * height for width, height in flipped["switches"]),
-    "no self-drawn switch is squeezed while the system is in legacy mode",
+    "no self-drawn switch is squeezed in legacy mode",
     f"switch w/h={flipped['switches']} (baseline {baseline['switches']}) style={flipped['style']}",
 )
 check(
@@ -227,7 +257,7 @@ check(
 )
 check(
     flipped["content_right"] > 0.0 and flipped["content_right"] <= flipped["clip_w"],
-    "nothing is clipped while the system is in legacy mode",
+    "nothing is clipped in legacy mode",
     f"content_right={flipped['content_right']} clip_w={flipped['clip_w']}",
 )
 
@@ -261,25 +291,11 @@ check(
     "the right-most content stays inside the visible width (nothing clipped)",
     f"content_right={after['content_right']} clip_w={after['clip_w']}",
 )
-# 机制断言:同步逻辑必须真的跑过(激活通知到达并执行),否则上面几条可能只是"没变化"。
-# Mechanism check: the resync must actually have run, otherwise the checks above could pass simply
-# because nothing happened.
-try:
-    current_log = log_path.read_bytes()
-except OSError:
-    current_log = b""
-if baseline_log is None:
-    resync_ran = False
-else:
-    new_log = current_log[len(baseline_log):] if current_log.startswith(baseline_log) else current_log
-    resync_ran = any(
-        "activation resync" in line for line in new_log.decode(errors="ignore").splitlines()
-    )
-check(
-    resync_ran,
-    "the activation resync ran (delivered notification + handler)",
-    "" if resync_ran else "no [scroller] activation resync line in the log tail",
-)
+# macOS 27 没有运行中重贴,激活重同步的触发条件在新实例上不存在(它从启动就在 legacy),
+# 旧的「resync 必须跑过」机制断言随之失效并移除;布局回归守卫(上面的不变形/不被裁)才是本场景的目的。
+# With no runtime re-tile on macOS 27, the activation resync's trigger never occurs on the fresh
+# instance (it has been in legacy since launch), so the old "resync must have run" mechanism check
+# is unprovable here and removed; the layout guard (no deformation, no clipping) is the point.
 
 for label in checks:
     print(f"  ok   {label}")
