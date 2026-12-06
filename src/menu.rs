@@ -35,7 +35,7 @@ pub(crate) struct ThumbnailState {
 }
 
 pub(crate) struct ServiceMenuState {
-    pub(crate) items: [*mut AnyObject; 6],
+    pub(crate) items: [*mut AnyObject; SERVICE_MENU_ENTRIES.len()],
 }
 
 // Fixed-title menu items (settings / reload / clear_caches / quit); re-titled in bulk by refresh_menu_titles on locale change.
@@ -555,22 +555,44 @@ pub(crate) fn set_thumbnail_mode(thumbnails_enabled: bool) {
     }
 }
 
-const SERVICE_MENU_TITLE_KEYS: [&str; 6] = [
-    "menu.service_windows",
-    "menu.service_mouse",
-    "menu.service_clipboard",
-    "menu.service_key_bindings",
-    "menu.service_keystroke_display",
-    "menu.service_gestures",
-];
-
-const SERVICE_MENU_SYMBOLS: [&str; 6] = [
-    "rectangle.on.rectangle",
-    "computermouse",
-    "doc.text",
-    "command.square",
-    "keyboard",
-    "hand.draw",
+// A row's index is its AppKit tag. Build, refresh and dispatch share this order.
+const SERVICE_MENU_ENTRIES: [(ServiceToggle, &str, &str); 8] = [
+    (
+        ServiceToggle::Windows,
+        "menu.service_windows",
+        "rectangle.on.rectangle",
+    ),
+    (ServiceToggle::Mouse, "menu.service_mouse", "computermouse"),
+    (
+        ServiceToggle::Clipboard,
+        "menu.service_clipboard",
+        "doc.text",
+    ),
+    (
+        ServiceToggle::KeyBindings,
+        "menu.service_key_bindings",
+        "command.square",
+    ),
+    (
+        ServiceToggle::KeystrokeDisplay,
+        "menu.service_keystroke_display",
+        "keyboard",
+    ),
+    (
+        ServiceToggle::Gestures,
+        "menu.service_gestures",
+        "hand.draw",
+    ),
+    (
+        ServiceToggle::DockPreview,
+        "settings.header_dock_preview",
+        "dock.rectangle",
+    ),
+    (
+        ServiceToggle::FinderMenu,
+        "settings.sidebar_finder_menu",
+        "folder",
+    ),
 ];
 
 /// The status-bar service switches. `KeyBindings` is one item over one master switch: window
@@ -585,19 +607,15 @@ pub(crate) enum ServiceToggle {
     /// Mouse gestures. Their own switch, not the mouse module's: the two are independent settings
     /// sections, and the dropdown must be able to say what the gesture page says.
     Gestures,
+    DockPreview,
+    FinderMenu,
 }
 
 impl ServiceToggle {
     fn from_tag(tag: isize) -> Option<Self> {
-        match tag {
-            0 => Some(Self::Windows),
-            1 => Some(Self::Mouse),
-            2 => Some(Self::Clipboard),
-            3 => Some(Self::KeyBindings),
-            4 => Some(Self::KeystrokeDisplay),
-            5 => Some(Self::Gestures),
-            _ => None,
-        }
+        SERVICE_MENU_ENTRIES
+            .get(usize::try_from(tag).ok()?)
+            .map(|&(service, _, _)| service)
     }
 
     fn enabled(self, cfg: &crate::config::Config) -> bool {
@@ -612,6 +630,8 @@ impl ServiceToggle {
             // A gesture still needs the mouse module, but that is the tap's business: the menu
             // reports the switch this item owns.
             Self::Gestures => cfg.mouse.gestures_enabled,
+            Self::DockPreview => cfg.dock_preview.enabled,
+            Self::FinderMenu => cfg.finder_menu.enabled,
         }
     }
 
@@ -623,6 +643,8 @@ impl ServiceToggle {
             Self::KeyBindings => cfg.key_bindings.enabled = enabled,
             Self::KeystrokeDisplay => cfg.keystroke_display.enabled = enabled,
             Self::Gestures => cfg.mouse.gestures_enabled = enabled,
+            Self::DockPreview => cfg.dock_preview.enabled = enabled,
+            Self::FinderMenu => cfg.finder_menu.enabled = enabled,
         }
     }
 }
@@ -668,13 +690,14 @@ unsafe fn make_menu_item(
 
 /// Build the directly expanded service-toggle section between Settings and shortcut mode.
 pub(crate) unsafe fn build_service_menu(menu: *mut AnyObject, target: *mut AnyObject) {
-    let items: [*mut AnyObject; 6] = std::array::from_fn(|index| {
+    let items = std::array::from_fn(|index| {
+        let (_, title_key, symbol) = SERVICE_MENU_ENTRIES[index];
         let item = make_menu_item(
             target,
-            &t(SERVICE_MENU_TITLE_KEYS[index]),
+            &t(title_key),
             sel!(handleToggleService:),
             index as isize,
-            Some(SERVICE_MENU_SYMBOLS[index]),
+            Some(symbol),
         );
         // Use native NSMenuItem image/title/state so AppKit owns column alignment, hover, and clicks.
         let _: () = msg_send![item, setState: 0isize];
@@ -696,22 +719,19 @@ pub(crate) fn refresh_service_menu() {
     // The pause item lives beside the service switches but carries its own state; refresh it here
     // so enabling/disabling the module also updates whether it can be pressed.
     refresh_clipboard_pause_item();
-    let enabled: [bool; 6] = {
+    let enabled = {
         let cfg = CONFIG.read().unwrap();
-        std::array::from_fn(|index| {
-            ServiceToggle::from_tag(index as isize)
-                .expect("service menu index")
-                .enabled(&cfg)
-        })
+        SERVICE_MENU_ENTRIES.map(|(service, _, _)| service.enabled(&cfg))
     };
     let Some(items) = with_menu_ui(|ui| ui.services.as_ref().map(|state| state.items)) else {
         return;
     };
     unsafe {
-        for (index, item) in items.into_iter().enumerate() {
-            let title = t(SERVICE_MENU_TITLE_KEYS[index]);
+        for (index, (item, enabled)) in items.into_iter().zip(enabled).enumerate() {
+            let (_, title_key, _) = SERVICE_MENU_ENTRIES[index];
+            let title = t(title_key);
             set_menu_item_full_title(item, &title);
-            let _: () = msg_send![item, setState: if enabled[index] { 1isize } else { 0isize }];
+            let _: () = msg_send![item, setState: if enabled { 1isize } else { 0isize }];
             // Service items deliberately carry no `toolTip`. Setting one on an `NSMenuItem` makes
             // AppKit materialize its own help-tag window with no anchor, and it is left stranded at
             // the screen origin (2026-10-04: the clipboard warning's tooltip reappeared there every
@@ -745,8 +765,7 @@ const CLIPBOARD_PIN_SYMBOL: &str = "pin";
 
 /// Add the "show and pin clipboard history" item.
 ///
-/// Deliberately its own item and its own state, not a sixth entry in the service array: those
-/// switches write persisted configuration, while the pin is in-process state that lasts until the
+/// The service switches write persisted configuration, while the pin is in-process state that lasts until the
 /// app restarts (decision G). The action is idempotent, not a toggle - unpinned shows and pins,
 /// pinned-but-visible does nothing, pinned-but-hidden brings it back at the frozen height - so the
 /// menu can never leave the user without the way back the design relies on.
@@ -1119,9 +1138,41 @@ pub(crate) extern "C" fn handle_clear_caches(_self: *mut c_void, _cmd: Sel, _sen
 mod tests {
     use super::{
         capped_menu_title_width, compact_menu_title_by, shortcut_config_index_for_tag,
-        shortcut_menu_tag, shortcut_menu_value, MENU_TITLE_MAX_WIDTH, MENU_TITLE_MIN_WIDTH,
-        SHORTCUT_MENU_ORDER,
+        shortcut_menu_tag, shortcut_menu_value, ServiceToggle, MENU_TITLE_MAX_WIDTH,
+        MENU_TITLE_MIN_WIDTH, SHORTCUT_MENU_ORDER,
     };
+
+    #[test]
+    fn dock_preview_and_finder_menu_use_their_settings_switches() {
+        for (tag, expected_service) in [
+            (6, ServiceToggle::DockPreview),
+            (7, ServiceToggle::FinderMenu),
+        ] {
+            let service = ServiceToggle::from_tag(tag).expect("visible service row");
+            assert_eq!(service, expected_service);
+            for enabled in [false, true] {
+                let mut original = crate::config::Config::default();
+                original.dock_preview.enabled = !enabled;
+                original.finder_menu.enabled = !enabled;
+
+                let mut expected = original.clone();
+                match expected_service {
+                    ServiceToggle::DockPreview => expected.dock_preview.enabled = enabled,
+                    ServiceToggle::FinderMenu => expected.finder_menu.enabled = enabled,
+                    _ => unreachable!(),
+                }
+
+                let mut config = original.clone();
+                assert_eq!(service.enabled(&config), !enabled);
+                service.set_enabled(&mut config, enabled);
+                assert_eq!(config, expected);
+                assert_eq!(service.enabled(&config), enabled);
+                assert!(crate::runtime_config::change_needs_in_place_control_sync(
+                    &original, &config
+                ));
+            }
+        }
+    }
 
     #[test]
     fn every_modifier_reaches_the_menu_and_the_config() {
