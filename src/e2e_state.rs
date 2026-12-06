@@ -1195,6 +1195,15 @@ fn write(event: &str, committed: Option<(i32, u32, String, usize)>) {
         crate::clipboard::legacy_index_leftover(),
         json_string(crate::clipboard::keychain_acl_label())
     ));
+    // Whether the history load/recovery is still in flight: the sequence distinguishes "the same
+    // recovery is still underway" from "a new one started". A launch-time scenario asserts the
+    // overlay answers its hotkey while this reads true, proving input is processed during the
+    // recovery rather than only after it.
+    json.push_str(&format!(
+        "  \"clipboard_load\": {{\"in_flight\": {}, \"sequence\": {}}},\n",
+        crate::clipboard::load_in_flight(),
+        crate::clipboard::load_sequence()
+    ));
     // The privacy controls: whether recording is paused right now, and which applications the
     // exclusion list names. A scenario that copies while paused asserts this plus the history
     // itself; the app's own claim is a hint, not evidence.

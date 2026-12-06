@@ -685,7 +685,21 @@ fn begin_load() -> Result<(), bool> {
         return Err(true);
     }
     gate.in_flight = true;
+    LOAD_SEQUENCE.fetch_add(1, Ordering::SeqCst);
     Ok(())
+}
+
+/// Monotonic counter of load attempts begun: a scenario reads it together with `load_in_flight`
+/// to tell "the SAME recovery is still in progress" apart from "input was processed only after
+/// it finished" (the sequence advancing means a new load, not the one that was underway).
+static LOAD_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(super) fn load_sequence() -> u64 {
+    LOAD_SEQUENCE.load(Ordering::SeqCst)
+}
+
+pub(super) fn load_in_flight() -> bool {
+    LOAD_GATE.lock().unwrap().in_flight
 }
 
 /// Release the load slot and report whether a request was waiting for it. The caller then decides

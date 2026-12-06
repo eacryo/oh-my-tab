@@ -136,6 +136,17 @@ pub(crate) fn storage_state_label() -> &'static str {
     storage::state_label()
 }
 
+/// Whether a history load/recovery is in flight right now, and the load sequence. `--e2e-state`
+/// exposes both so a scenario can tell "the overlay responded while the SAME recovery was still
+/// underway" apart from "input was processed only after it finished".
+pub(crate) fn load_in_flight() -> bool {
+    persist::load_in_flight()
+}
+
+pub(crate) fn load_sequence() -> u64 {
+    persist::load_sequence()
+}
+
 /// Why the storage state is what it is (a short label, never key material).
 pub(crate) fn storage_reason_label() -> &'static str {
     storage::reason_label()
