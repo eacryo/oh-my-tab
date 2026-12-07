@@ -89,6 +89,10 @@ pub(super) fn general_page_view(input: &PageInput) -> PageView {
             ControlField::GlassTintEnabled,
             cfg.appearance.glass_tint_enabled,
         )
+        // The caption is the rendered line; `desc_glass_tint` stays search-only and keeps the
+        // detail about which glass the tint acts on (the Finder menu's master switch makes the
+        // same split). The two are not interchangeable: a `desc` is never drawn on a row.
+        .caption("settings.caption_glass_tint")
         .desc("settings.desc_glass_tint")
         .group(RowGroup::GlassStyle)
         .into_spec(),

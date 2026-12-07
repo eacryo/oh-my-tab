@@ -255,6 +255,29 @@ fn general_page_view_describes_every_row_with_its_identity_and_copy() {
     assert_eq!(view.rows[4].group, Some(RowGroup::GlassStyle));
     assert_eq!(view.rows[5].group, Some(RowGroup::GlassStyle));
     assert_eq!(view.rows[5].value, Value::Switch(true));
+    // The tint switch draws its own line under the label, and keeps the long search-only
+    // description: a `desc` is never rendered, so the visible sentence has to be the caption.
+    assert_eq!(view.rows[5].copy, RowCopy::Captioned);
+    assert_eq!(
+        view.rows[5].caption_key,
+        Some("settings.caption_glass_tint")
+    );
+    let tint_caption = view.rows[5].subtitle_text();
+    assert_ne!(
+        tint_caption, "settings.caption_glass_tint",
+        "a missing key would ship the raw key to the row"
+    );
+    assert!(
+        !tint_caption.trim().is_empty(),
+        "the caption states what the switch buys"
+    );
+    // The search line is still the long one: a short visible sentence must not silently replace
+    // the copy that names clear Liquid Glass, the icons and the regular-glass exemption.
+    assert_eq!(
+        view.rows[5].desc_key,
+        Some("settings.desc_glass_tint"),
+        "the search description stays too"
+    );
     assert_eq!(view.rows[9].copy, RowCopy::Captioned);
     assert_eq!(view.rows[10].copy, RowCopy::Captioned);
     // The permission banner belongs to the page, with the action its button runs.
