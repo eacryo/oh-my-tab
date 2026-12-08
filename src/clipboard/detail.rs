@@ -835,6 +835,7 @@ const QR_CARD_PAD: f64 = 12.0;
 const QR_TITLE_H: f64 = 16.0;
 const QR_BUTTON_H: f64 = 22.0;
 const QR_CARD_GAP: f64 = 8.0;
+const QR_PREVIEW_GAP: f64 = 8.0;
 
 /// The selected image entry's recognized payloads, classified at display time. Persisted data is
 /// only the verbatim payload; the open/copy affordances are derived here every time.
@@ -893,6 +894,7 @@ fn barcode_section_height(entry: &ClipEntry, content_w: f64) -> f64 {
         .map(|row| qr_card_height(row, payload_w))
         .sum::<f64>()
         + QR_CARD_GAP * rows.len().saturating_sub(1) as f64
+        + QR_PREVIEW_GAP
 }
 
 /// A small bordered action button inside a QR card. Its tag is an opaque token registered with
@@ -1156,7 +1158,7 @@ unsafe fn paint_barcode_cards(document: *mut AnyObject, entry: &ClipEntry, conte
         release_obj(card);
         y += card_h + QR_CARD_GAP;
     }
-    y - QR_CARD_GAP
+    y - QR_CARD_GAP + QR_PREVIEW_GAP
 }
 
 /// The image entry and payload index a detail QR button refers to, re-validated at click time.
@@ -5987,6 +5989,32 @@ mod tests {
             visible_selection_for_entry(&reordered, "", ClipFilter::Text, &source),
             None,
             "a source filtered out of the list has no display selection to restore"
+        );
+    }
+
+    #[test]
+    fn qr_section_reserves_space_between_the_last_card_and_the_preview() {
+        let pane = detail_pane_layout(520.0, 520.0, meta_table_field_count());
+        let payload_w = (pane.content_w - QR_CARD_PAD * 2.0).max(1.0);
+
+        let one = qr_entry(7, &["https://example.com"]);
+        let one_rows = classified_image_barcodes(&one);
+        assert_eq!(one_rows.len(), 1);
+        assert_eq!(
+            barcode_section_height(&one, pane.content_w),
+            qr_card_height(&one_rows[0], payload_w) + QR_PREVIEW_GAP
+        );
+
+        let multi = qr_entry(7, &["https://a.example", "https://b.example"]);
+        let multi_rows = classified_image_barcodes(&multi);
+        assert_eq!(multi_rows.len(), 2);
+        let cards_h = multi_rows
+            .iter()
+            .map(|row| qr_card_height(row, payload_w))
+            .sum::<f64>();
+        assert_eq!(
+            barcode_section_height(&multi, pane.content_w),
+            cards_h + QR_CARD_GAP + QR_PREVIEW_GAP
         );
     }
 
