@@ -21,8 +21,8 @@
 //!   downsampled PNG preview in memory; pasting reads the bytes back on demand and writes
 //!   them under the original UTI (a JPG pastes back as JPG, an animated GIF as a GIF).
 //!   FILE-COPY entries read the file ONCE at record time (transiently) for a content hash
-//!   and a thumbnail preview, then discard the bytes (no data-cache write, no shadow
-//!   copy -- the reference semantics of Windows Win+V / Maccy): pasting restores
+//!   and a thumbnail preview, then discard the bytes after any bounded QR scan handoff (no
+//!   data-cache write, no persistent shadow copy -- the reference semantics of Windows Win+V / Maccy): pasting restores
 //!   `public.file-url` and the target app reads the original file on demand; a deleted or
 //!   moved source makes the entry unpastable; the content hash collapses a file and its
 //!   Finder duplicate (different paths, identical bytes) into one entry. The row shows the
@@ -61,6 +61,7 @@ use std::ffi::{c_void, CString};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+mod barcode;
 mod crypto;
 mod detail;
 mod drag;
@@ -79,6 +80,7 @@ mod search;
 mod smoke;
 mod storage;
 mod text_style;
+use barcode::*;
 use crypto::*;
 use detail::*;
 use image_cache::*;
@@ -95,6 +97,7 @@ use smoke::*;
 use storage::*;
 use text_style::*;
 // Entry points exposed to the rest of the crate (implemented in the child modules).
+pub(crate) use barcode::note_barcode_recognition_disabled;
 pub(crate) use detail::{apply_backdrop_material, apply_theme, set_picker_glass_inactive};
 /// The detail pane's pure geometry (the mock's `.detail-pane` padding and `.meta-table` grid),
 /// re-exported so the sizing helpers and their tests can name it without the model module.
@@ -806,6 +809,11 @@ pub(crate) fn history_stats() -> HistoryStats {
             if let Some(source_path) = &image.source_path {
                 stats.metadata_bytes += source_path.capacity() as u64;
             }
+            if let Some(payloads) = &image.barcode_payloads {
+                stats.metadata_bytes +=
+                    (payloads.capacity() * std::mem::size_of::<String>()) as u64;
+                stats.metadata_bytes += payloads.iter().map(|p| p.capacity() as u64).sum::<u64>();
+            }
             stats.preview_bytes += image.preview_png.capacity() as u64;
         }
     }
@@ -825,6 +833,10 @@ fn estimated_entry_bytes(entry: &ClipEntry) -> u64 {
         bytes += image.preview_png.capacity() as u64;
         if let Some(source_path) = &image.source_path {
             bytes += source_path.capacity() as u64;
+        }
+        if let Some(payloads) = &image.barcode_payloads {
+            bytes += (payloads.capacity() * std::mem::size_of::<String>()) as u64;
+            bytes += payloads.iter().map(|p| p.capacity() as u64).sum::<u64>();
         }
     }
     bytes
@@ -1395,6 +1407,9 @@ struct RowHoverViews {
     group_clear: Option<ObjPtr>,
     tile: ObjPtr,
     content: ObjPtr,
+    /// The QR discovery badge. Optional because most rows have no recognized payload, but when
+    /// present it is owned by exactly this row and must follow the row's teardown/re-layout.
+    barcode_badge: Option<ObjPtr>,
     detail: ObjPtr,
     pin: ObjPtr,
     del: ObjPtr,
@@ -1403,12 +1418,13 @@ struct RowHoverViews {
 impl RowHoverViews {
     /// Every view this row owns. Destructured exhaustively on purpose: a new field stops compiling
     /// here until it is added to the list, so a view cannot be created without also being torn down.
-    fn owned(self) -> [Option<ObjPtr>; 7] {
+    fn owned(self) -> [Option<ObjPtr>; 8] {
         let RowHoverViews {
             group_label,
             group_clear,
             tile,
             content,
+            barcode_badge,
             detail,
             pin,
             del,
@@ -1418,6 +1434,7 @@ impl RowHoverViews {
             group_clear,
             Some(tile),
             Some(content),
+            barcode_badge,
             Some(detail),
             Some(pin),
             Some(del),
@@ -2879,12 +2896,17 @@ mod tests {
             + entry.source_app.capacity() as u64
             + entry.source_key.capacity() as u64;
         assert_eq!(estimated_entry_bytes(&entry), expected);
+        let mut payload = String::with_capacity(48);
+        payload.push_str("https://example.com");
+        let mut payloads = Vec::with_capacity(2);
+        payloads.push(payload);
         let image = ImageEntry {
             uti: String::with_capacity(16),
             hash: 1,
             data_path: std::path::PathBuf::from("/tmp/image"),
             preview_png: Arc::new(Vec::with_capacity(64)),
             source_path: Some(String::with_capacity(32)),
+            barcode_payloads: Some(payloads),
         };
         let image_entry = ClipEntry {
             text: String::new(),
@@ -2902,7 +2924,16 @@ mod tests {
             + image.uti.capacity() as u64
             + image.data_path.capacity() as u64
             + image.preview_png.capacity() as u64
-            + image.source_path.as_ref().unwrap().capacity() as u64;
+            + image.source_path.as_ref().unwrap().capacity() as u64
+            + (image.barcode_payloads.as_ref().unwrap().capacity() * std::mem::size_of::<String>())
+                as u64
+            + image
+                .barcode_payloads
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|payload| payload.capacity() as u64)
+                .sum::<u64>();
         assert_eq!(estimated_entry_bytes(&image_entry), expected);
     }
     #[test]
@@ -3107,6 +3138,7 @@ mod tests {
             data_path: super::clip_image_path(hash),
             preview_png: Arc::new(data.to_vec()),
             source_path: None,
+            barcode_payloads: None,
         }
     }
     /// A test FILE-COPY entry: bytes -> content hash + preview (data doubles as the
@@ -3119,6 +3151,7 @@ mod tests {
             data_path: std::path::PathBuf::new(),
             preview_png: Arc::new(data.to_vec()),
             source_path: Some(path.to_string()),
+            barcode_payloads: None,
         }
     }
     /// an image entry for tests.
@@ -3282,6 +3315,120 @@ mod tests {
             50
         ));
     }
+    #[test]
+    fn image_dedup_adopts_a_successful_scan_without_overwriting_one() {
+        use super::record_image;
+        let mut first = image(b"same-qr-image");
+        let mut scanned = image(b"same-qr-image");
+        scanned
+            .barcode_payloads
+            .replace(vec!["https://example.com".to_string()]);
+        let mut newer_scan = image(b"same-qr-image");
+        newer_scan
+            .barcode_payloads
+            .replace(vec!["https://later.example".to_string()]);
+
+        let mut h = Vec::new();
+        first.barcode_payloads = None;
+        assert!(record_image(
+            &mut h,
+            &first,
+            "Safari",
+            "com.apple.Safari",
+            50
+        ));
+        assert!(record_image(
+            &mut h,
+            &scanned,
+            "Safari",
+            "com.apple.Safari",
+            50
+        ));
+        assert_eq!(
+            h[0].image.as_ref().unwrap().barcode_payloads,
+            Some(vec!["https://example.com".to_string()])
+        );
+
+        assert!(record_image(
+            &mut h,
+            &newer_scan,
+            "Safari",
+            "com.apple.Safari",
+            50
+        ));
+        assert_eq!(
+            h[0].image.as_ref().unwrap().barcode_payloads,
+            Some(vec!["https://example.com".to_string()]),
+            "a later capture must not erase an actionable scan"
+        );
+    }
+
+    #[test]
+    fn file_image_dedup_adopts_a_successful_scan() {
+        use super::record_image;
+        let first = image_from_file(b"same-file-qr-image", "/tmp/one.png");
+        let mut scanned = image_from_file(b"same-file-qr-image", "/tmp/two.png");
+        scanned
+            .barcode_payloads
+            .replace(vec!["WIFI:S:Home;T:WPA;P:secret;;".to_string()]);
+
+        let mut h = Vec::new();
+        assert!(record_image(
+            &mut h,
+            &first,
+            "Finder",
+            "com.apple.finder",
+            50
+        ));
+        assert!(record_image(
+            &mut h,
+            &scanned,
+            "Finder",
+            "com.apple.finder",
+            50
+        ));
+        assert_eq!(h.len(), 1);
+        assert_eq!(
+            h[0].image.as_ref().unwrap().barcode_payloads,
+            Some(vec!["WIFI:S:Home;T:WPA;P:secret;;".to_string()])
+        );
+        assert_eq!(
+            h[0].image.as_ref().unwrap().source_path.as_deref(),
+            Some("/tmp/two.png")
+        );
+    }
+
+    #[test]
+    fn image_insert_adopts_a_completed_scan_across_entry_kinds() {
+        use super::record_image;
+        let mut scanned_data = image(b"same-cross-kind-qr");
+        scanned_data
+            .barcode_payloads
+            .replace(vec!["https://example.com".to_string()]);
+        let file_copy = image_from_file(b"same-cross-kind-qr", "/tmp/same.png");
+
+        let mut h = Vec::new();
+        assert!(record_image(
+            &mut h,
+            &scanned_data,
+            "Safari",
+            "com.apple.Safari",
+            50
+        ));
+        assert!(record_image(
+            &mut h,
+            &file_copy,
+            "Finder",
+            "com.apple.finder",
+            50
+        ));
+        assert_eq!(h.len(), 2, "data and file entries still dedup separately");
+        assert!(h.iter().all(|entry| {
+            entry.image.as_ref().unwrap().barcode_payloads
+                == Some(vec!["https://example.com".to_string()])
+        }));
+    }
+
     #[test]
     fn record_image_respects_the_max_cap() {
         use super::record_image;
@@ -3637,6 +3784,7 @@ mod tests {
                     data_path: clip_image_path(hash),
                     preview_png: Arc::new(bytes.to_vec()),
                     source_path: None,
+                    barcode_payloads: None,
                 }),
                 pinned: false,
                 source_app: String::new(),
@@ -3750,6 +3898,48 @@ mod tests {
         assert_eq!(parse_history(&entries), Some(vec![]));
     }
     #[test]
+    fn image_barcode_payloads_round_trip_through_the_encrypted_history_shape() {
+        let entry = ClipEntry {
+            text: String::new(),
+            image: Some(super::ImageEntry {
+                uti: NSPASTEBOARD_TYPE_PNG.to_string(),
+                hash: 7,
+                data_path: std::path::PathBuf::new(),
+                preview_png: Arc::new(Vec::new()),
+                source_path: None,
+                barcode_payloads: Some(vec!["https://example.com/qr\u{0}tail".to_string()]),
+            }),
+            pinned: false,
+            source_app: String::new(),
+            source_key: String::new(),
+            copied_at: Some(1),
+        };
+        let serialized = super::serialize_history(&[entry]).expect("history serializes");
+        let parsed = super::parse_history(&serialized).expect("history parses");
+        assert_eq!(
+            parsed[0]
+                .image
+                .as_ref()
+                .and_then(|image| image.barcode_payloads.as_ref()),
+            Some(&vec!["https://example.com/qr\u{0}tail".to_string()])
+        );
+        // A legacy entry without the field still loads as unscanned rather than failing the file.
+        let legacy = serialized
+            .lines()
+            .filter(|line| !line.starts_with("barcode_payloads"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let parsed = super::parse_history(&legacy).expect("legacy history parses");
+        assert_eq!(
+            parsed[0]
+                .image
+                .as_ref()
+                .and_then(|image| image.barcode_payloads.as_ref()),
+            None
+        );
+    }
+
+    #[test]
     fn worker_restore_recovers_preview_and_drops_broken_data_entries() {
         let _cache_guard = clip_cache_dir_guard();
         use super::{cache_write_image, cache_write_preview, fnv1a64, restore_entries_on_worker};
@@ -3779,6 +3969,7 @@ mod tests {
             data_path: std::path::PathBuf::new(),
             preview_png: Arc::new(Vec::new()),
             source_path: None,
+            barcode_payloads: None,
         };
         let entry = ClipEntry {
             text: String::new(),
@@ -3800,6 +3991,7 @@ mod tests {
             data_path: std::path::PathBuf::new(),
             preview_png: Arc::new(Vec::new()),
             source_path: None,
+            barcode_payloads: None,
         };
         let ghost_entry = ClipEntry {
             text: String::new(),
@@ -3847,6 +4039,7 @@ mod tests {
             data_path: std::path::PathBuf::new(),
             preview_png: Arc::new(Vec::new()),
             source_path: Some("/tmp/broken.gif".to_string()),
+            barcode_payloads: None,
         };
         let degen_entry = ClipEntry {
             text: "broken.gif".to_string(),
@@ -3877,6 +4070,7 @@ mod tests {
                 data_path: std::path::PathBuf::new(),
                 preview_png: Arc::new(Vec::new()),
                 source_path: None,
+                barcode_payloads: None,
             }),
             pinned: false,
             source_app: String::new(),
@@ -3889,8 +4083,7 @@ mod tests {
     fn worker_restore_strict_batch_failure_blocks_and_leaves_the_disk_untouched() {
         let _cache_guard = clip_cache_dir_guard();
         use super::{
-            cache_write_image, cache_write_preview, clip_image_preview_path, fnv1a64,
-            restore_entries_on_worker,
+            cache_write_image, clip_image_preview_path, fnv1a64, restore_entries_on_worker,
         };
         // Entry A is healthy and DECODABLE: with its preview missing, the worker regenerates
         // one -- proven first in isolation, so the batch assertion below really is about the
@@ -4447,6 +4640,7 @@ mod tests {
             data_path: std::path::PathBuf::new(),
             preview_png: std::sync::Arc::new(bytes.to_vec()),
             source_path: Some(fifo.to_string_lossy().to_string()),
+            barcode_payloads: None,
         };
         request_detail_preview(&first, false);
         // Opening the FIFO for write without blocking succeeds only once the worker is inside its
@@ -4482,6 +4676,7 @@ mod tests {
             data_path: super::clip_image_path(hash),
             preview_png: std::sync::Arc::new(bytes.to_vec()),
             source_path: None,
+            barcode_payloads: None,
         };
         request_detail_preview(&second, false);
         assert!(
@@ -5022,6 +5217,7 @@ mod tests {
             data_path: std::path::PathBuf::new(),
             preview_png: Arc::new(Vec::new()),
             source_path: None,
+            barcode_payloads: None,
         };
         assert!(!record_image(&mut h, &dead, "Safari", "", 50));
         assert_eq!(h.len(), 3);
@@ -5267,7 +5463,7 @@ mod tests {
     }
     #[test]
     fn detail_copy_refresh_restores_source_selection_in_filtered_list() {
-        use super::{visible_selection_for_text, ClipFilter};
+        use super::{visible_selection_for_entry, ClipFilter};
         // After copying an excerpt, the new entry goes to the top; the detail source moves
         // down, but the displayed selection must follow it.
         let h = vec![
@@ -5276,15 +5472,15 @@ mod tests {
             entry("other"),
         ];
         assert_eq!(
-            visible_selection_for_text(&h, "", ClipFilter::All, "source detail"),
+            visible_selection_for_entry(&h, "", ClipFilter::All, &entry("source detail")),
             Some(1)
         );
         assert_eq!(
-            visible_selection_for_text(&h, "source", ClipFilter::All, "source detail"),
+            visible_selection_for_entry(&h, "source", ClipFilter::All, &entry("source detail")),
             Some(0)
         );
         assert_eq!(
-            visible_selection_for_text(&h, "", ClipFilter::Link, "source detail"),
+            visible_selection_for_entry(&h, "", ClipFilter::Link, &entry("source detail")),
             None
         );
     }
@@ -5504,9 +5700,10 @@ mod tests {
             group_clear: Some(sentinel(2)),
             tile: sentinel(3),
             content: sentinel(4),
-            detail: sentinel(5),
-            pin: sentinel(6),
-            del: sentinel(7),
+            barcode_badge: Some(sentinel(5)),
+            detail: sentinel(6),
+            pin: sentinel(7),
+            del: sentinel(8),
         };
         let owned: Vec<usize> = view
             .owned()
@@ -5514,7 +5711,7 @@ mod tests {
             .flatten()
             .map(|ptr| ptr.0 as usize)
             .collect();
-        assert_eq!(owned, vec![1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(owned, vec![1, 2, 3, 4, 5, 6, 7, 8]);
     }
     #[test]
     fn the_options_popover_rows_match_the_filter_order() {

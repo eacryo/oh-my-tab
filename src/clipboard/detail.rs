@@ -780,18 +780,25 @@ pub(crate) unsafe fn install_image_section(
     entry: &ClipEntry,
 ) -> *mut AnyObject {
     let content_w = pane.content_w;
-    let frames = media_body_frames(px.0, px.1, content_w, pane.body_h);
+    let barcode_h = barcode_section_height(entry, content_w);
+    let body_budget = image_body_budget_with_barcodes(pane.body_h, barcode_h);
+    let frames = media_body_frames(px.0, px.1, content_w, body_budget);
     let body_h = frames.section_h.max(1.0);
-    let document_h = detail_document_height(visible_h, body_h, pane.meta.height);
+    let document_h = detail_document_height(visible_h, body_h + barcode_h, pane.meta.height);
     let document: *mut AnyObject = msg_send![detail_document_class(), alloc];
     let document: *mut AnyObject = msg_send![
         document,
         initWithFrame: NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(content_w, document_h))
     ];
+    let painted_barcode_h = paint_barcode_cards(document, entry, content_w);
+    debug_assert!((painted_barcode_h - barcode_h).abs() < 0.5);
     // The preview's clipped, rounded well is a layer on the image view itself (radius 12, the
-    // mock's `.image-preview`), with the mock's soft shadow under it.
+    // mock's `.image-preview`), with the mock's soft shadow under it. QR cards own the top of the
+    // document, so the preview section begins below them.
+    let mut media_frame = frames.media;
+    media_frame.origin.y += painted_barcode_h;
     let view: *mut AnyObject = msg_send![class!(NSImageView), alloc];
-    let view: *mut AnyObject = msg_send![view, initWithFrame: frames.media];
+    let view: *mut AnyObject = msg_send![view, initWithFrame: media_frame];
     let _: () = msg_send![view, setImage: image];
     let _: () = msg_send![view, setImageScaling: 3u64]; // NSImageScaleProportionallyUpOrDown
     let _: () = msg_send![view, setEditable: false];
@@ -802,6 +809,477 @@ pub(crate) unsafe fn install_image_section(
     let _: () = msg_send![scroll, setDocumentView: document];
     release_obj(document);
     view
+}
+
+/// The vertical budget an image preview gets once QR cards own the top of the same detail
+/// document. Without this subtraction a full-height preview plus even one short card always
+/// overflows the pane. While at least the detail body's normal minimum remains, the preview gets
+/// exactly that remaining space so one short card does not create overflow. Below that threshold a
+/// few-pixel preview would not be a usable preview at all, so the document keeps the normal
+/// minimum height and lets the shared outer scroller cover the small overflow.
+pub(super) fn image_body_budget_with_barcodes(pane_body_h: f64, barcode_h: f64) -> f64 {
+    if barcode_h <= 0.0 {
+        return pane_body_h;
+    }
+    let remaining = pane_body_h - barcode_h;
+    if remaining >= DETAIL_TEXT_MIN_H {
+        remaining
+    } else {
+        DETAIL_TEXT_MIN_H
+    }
+}
+
+// ---- QR payload cards -------------------------------------------------------
+
+const QR_CARD_PAD: f64 = 12.0;
+const QR_TITLE_H: f64 = 16.0;
+const QR_BUTTON_H: f64 = 22.0;
+const QR_CARD_GAP: f64 = 8.0;
+
+/// The selected image entry's recognized payloads, classified at display time. Persisted data is
+/// only the verbatim payload; the open/copy affordances are derived here every time.
+fn classified_image_barcodes(entry: &ClipEntry) -> Vec<ClassifiedBarcode> {
+    entry
+        .image
+        .as_ref()
+        .and_then(|image| image.barcode_payloads.as_ref())
+        .map(|payloads| {
+            payloads
+                .iter()
+                .map(|payload| classify_barcode_payload(payload))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Measure the wrapped payload field at exactly the font and width it will use. QR payloads are
+/// bounded by the symbology itself, so the whole payload stays visible in the outer detail scroll
+/// instead of being clipped inside a second nested scrolling surface.
+unsafe fn qr_payload_height(payload: &str, width: f64) -> f64 {
+    let text = make_nsstring(payload);
+    let font: *mut AnyObject =
+        msg_send![class!(NSFont), systemFontOfSize: crate::theme::FONT_CAPTION];
+    let storage: *mut AnyObject = msg_send![class!(NSMutableAttributedString), alloc];
+    let storage: *mut AnyObject =
+        msg_send![storage, initWithString: text, attributes: std::ptr::null_mut::<AnyObject>()];
+    let len: usize = msg_send![text, length];
+    let font_key = make_nsstring("NSFont");
+    let _: () =
+        msg_send![storage, addAttribute: font_key, value: font, range: NSRange::new(0, len)];
+    CFRelease(font_key as *const c_void);
+    let rect: NSRect = msg_send![
+        storage,
+        boundingRectWithSize: NSSize::new(width.max(1.0), 1.0e4),
+        options: 1usize
+    ];
+    CFRelease(text as *const c_void);
+    release_obj(storage);
+    (rect.size.height.ceil() + 4.0).max(18.0)
+}
+
+fn qr_card_height(classified: &ClassifiedBarcode, payload_w: f64) -> f64 {
+    let payload_h = unsafe { qr_payload_height(&classified.payload, payload_w) };
+    QR_CARD_PAD + QR_TITLE_H + 4.0 + payload_h + 8.0 + QR_BUTTON_H + QR_CARD_PAD
+}
+
+/// The full QR section height at the top of an image detail document.
+fn barcode_section_height(entry: &ClipEntry, content_w: f64) -> f64 {
+    let rows = classified_image_barcodes(entry);
+    if rows.is_empty() {
+        return 0.0;
+    }
+    let payload_w = (content_w - QR_CARD_PAD * 2.0).max(1.0);
+    rows.iter()
+        .map(|row| qr_card_height(row, payload_w))
+        .sum::<f64>()
+        + QR_CARD_GAP * rows.len().saturating_sub(1) as f64
+}
+
+/// A small bordered action button inside a QR card. Its tag is an opaque token registered with
+/// the rendered entry identity and payload index; the handler re-reads live history so a stale
+/// button cannot act on a payload whose entry has disappeared.
+unsafe fn make_barcode_action_button(
+    title: &str,
+    action: Sel,
+    tag: isize,
+    x: f64,
+    y: f64,
+) -> *mut AnyObject {
+    let width = localized_string_width(title, crate::theme::FONT_CAPTION) + 18.0;
+    let button: *mut AnyObject = msg_send![class!(NSButton), alloc];
+    let button: *mut AnyObject = msg_send![
+        button,
+        initWithFrame: NSRect::new(NSPoint::new(x, y), NSSize::new(width.max(48.0), QR_BUTTON_H))
+    ];
+    let title_ns = make_nsstring(title);
+    let _: () = msg_send![button, setTitle: title_ns];
+    CFRelease(title_ns as *const c_void);
+    let font: *mut AnyObject =
+        msg_send![class!(NSFont), systemFontOfSize: crate::theme::FONT_CAPTION];
+    let _: () = msg_send![button, setFont: font];
+    let _: () = msg_send![button, setBezelStyle: 1isize]; // NSBezelStyleRounded
+    let _: () = msg_send![button, setTag: tag];
+    let _: () = msg_send![button, setTarget: observer()];
+    let _: () = msg_send![button, setAction: action];
+    button
+}
+
+/// Add one action button and return the next x position.
+unsafe fn add_barcode_action(
+    card: *mut AnyObject,
+    title: &str,
+    action: Sel,
+    tag: isize,
+    x: f64,
+    y: f64,
+) -> f64 {
+    let button = make_barcode_action_button(title, action, tag, x, y);
+    let frame: NSRect = msg_send![button, frame];
+    let _: () = msg_send![card, addSubview: button];
+    release_obj(button);
+    x + frame.size.width + 8.0
+}
+
+/// The stable target a rendered QR action belongs to. Buttons carry only a token; this map keeps
+/// the entry identity and payload index. The map is rebuilt with the detail document, so stale
+/// buttons can never retain payload data after their card is gone.
+#[derive(Clone)]
+struct BarcodeActionTarget {
+    entry: ClipEntry,
+    payload_index: usize,
+}
+
+static BARCODE_ACTION_TARGETS: LazyLock<Mutex<HashMap<isize, BarcodeActionTarget>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static BARCODE_ACTION_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+fn register_barcode_action_target(entry: &ClipEntry, payload_index: usize) -> isize {
+    // Keep the high bit clear so the value remains a valid positive NSControl tag on both 32-bit
+    // documentation assumptions and the 64-bit platforms this app actually runs on.
+    let token =
+        (BARCODE_ACTION_TOKEN.fetch_add(1, Ordering::Relaxed) & 0x3fff_ffff_ffff_ffff) as isize;
+    // The token map needs only the identity fields `same_clip_entry_identity` compares. Holding a
+    // whole entry would retain its preview and payload after the detail is rebuilt or the entry is
+    // deleted; the payload itself is re-read from live history at click time.
+    let identity_image = entry.image.as_ref().map(|image| ImageEntry {
+        uti: String::new(),
+        hash: image.hash,
+        data_path: std::path::PathBuf::new(),
+        preview_png: Arc::new(Vec::new()),
+        source_path: image.source_path.clone(),
+        barcode_payloads: None,
+    });
+    let identity = ClipEntry {
+        text: if identity_image.is_some() {
+            String::new()
+        } else {
+            entry.text.clone()
+        },
+        image: identity_image,
+        pinned: false,
+        source_app: String::new(),
+        source_key: String::new(),
+        copied_at: None,
+    };
+    BARCODE_ACTION_TARGETS.lock().unwrap().insert(
+        token,
+        BarcodeActionTarget {
+            entry: identity,
+            payload_index,
+        },
+    );
+    token
+}
+
+/// Find the current history entry a rendered QR action was bound to. The entry must still exist;
+/// index-only lookup is deliberately not enough because insertion, expiry or filtering can move rows.
+fn barcode_entry_for_target(history: &[ClipEntry], target: &ClipEntry) -> Option<ClipEntry> {
+    history
+        .iter()
+        .find(|entry| same_clip_entry_identity(entry, target))
+        .cloned()
+}
+
+/// Build one selectable payload view. This must not be an NSTextField: clicking a selectable
+/// multi-line field lets AppKit's field editor/cell machinery adjust its internal scrolling
+/// position, which visibly moves the same payload downward. A fixed, non-resizable NSTextView with
+/// no container inset keeps TextKit's layout anchored at the card position while still allowing
+/// drag-selection and the native Copy menu.
+unsafe fn make_qr_payload_view(
+    frame: NSRect,
+    payload: &str,
+    font: *mut AnyObject,
+    color: *mut AnyObject,
+) -> *mut AnyObject {
+    let view: *mut AnyObject = msg_send![class!(NSTextView), alloc];
+    let view: *mut AnyObject = msg_send![view, initWithFrame: frame];
+    let text = make_nsstring(payload);
+    let _: () = msg_send![view, setString: text];
+    CFRelease(text as *const c_void);
+    let _: () = msg_send![view, setEditable: false];
+    let _: () = msg_send![view, setSelectable: true];
+    let _: () = msg_send![view, setDrawsBackground: false];
+    let _: () = msg_send![view, setFont: font];
+    let _: () = msg_send![view, setTextColor: color];
+    let _: () = msg_send![view, setTextContainerInset: NSSize::new(0.0, 0.0)];
+    let _: () = msg_send![view, setHorizontallyResizable: false];
+    let _: () = msg_send![view, setVerticallyResizable: false];
+    let container: *mut AnyObject = msg_send![view, textContainer];
+    let _: () = msg_send![container, setLineFragmentPadding: 0.0f64];
+    let _: () = msg_send![container, setWidthTracksTextView: true];
+    let _: () = msg_send![
+        container,
+        setContainerSize: NSSize::new(frame.size.width.max(1.0), 1_000_000_000.0)
+    ];
+    if msg_send![view, respondsToSelector: sel!(setAutomaticLinkDetectionEnabled:)] {
+        let _: () = msg_send![view, setAutomaticLinkDetectionEnabled: false];
+    }
+    let layout: *mut AnyObject = msg_send![view, layoutManager];
+    let _: () = msg_send![layout, setAllowsNonContiguousLayout: false];
+    let _: () = msg_send![layout, setBackgroundLayoutEnabled: false];
+    let _: () = msg_send![layout, ensureLayoutForTextContainer: container];
+    let _: () = msg_send![view, setSelectedRange: NSRange::new(0, 0)];
+    view
+}
+
+/// Paint the QR result cards at the top of the detail document. One card per deduplicated payload;
+/// cards are ordinary document children, so they scroll with the preview and metadata instead of
+/// opening a second nested surface.
+unsafe fn paint_barcode_cards(document: *mut AnyObject, entry: &ClipEntry, content_w: f64) -> f64 {
+    BARCODE_ACTION_TARGETS.lock().unwrap().clear();
+    let rows = classified_image_barcodes(entry);
+    if rows.is_empty() {
+        return 0.0;
+    }
+    let payload_w = (content_w - QR_CARD_PAD * 2.0).max(1.0);
+    let palette = clipboard_palette();
+    let title_font: *mut AnyObject = msg_send![
+        class!(NSFont),
+        systemFontOfSize: crate::theme::FONT_CAPTION,
+        weight: crate::theme::FONT_WEIGHT_MEDIUM
+    ];
+    let payload_font: *mut AnyObject =
+        msg_send![class!(NSFont), systemFontOfSize: crate::theme::FONT_CAPTION];
+    let title_color =
+        crate::glass::panel_ink(palette.primary_text, crate::glass::PanelInk::Primary);
+    let payload_color =
+        crate::glass::panel_ink(palette.secondary_text, crate::glass::PanelInk::Secondary);
+    let mut y = 0.0;
+    for (index, classified) in rows.iter().enumerate() {
+        let payload_h = qr_payload_height(&classified.payload, payload_w);
+        let card_h = QR_CARD_PAD + QR_TITLE_H + 4.0 + payload_h + 8.0 + QR_BUTTON_H + QR_CARD_PAD;
+        // The card shares the document view's flipped class: its title, payload and actions are
+        // laid out top-down just like the document itself.
+        let card: *mut AnyObject = msg_send![detail_document_class(), alloc];
+        let card: *mut AnyObject = msg_send![
+            card,
+            initWithFrame: NSRect::new(NSPoint::new(0.0, y), NSSize::new(content_w, card_h))
+        ];
+        let _: () = msg_send![card, setWantsLayer: true];
+        let layer: *mut AnyObject = msg_send![card, layer];
+        crate::ffi::layer_set_background(layer, crate::ffi::hex_to_cg_color(palette.field_bg));
+        crate::ffi::layer_set_border(layer, crate::ffi::hex_to_cg_color(palette.card_border));
+        let _: () = msg_send![layer, setBorderWidth: 1.0f64];
+        let _: () = msg_send![layer, setCornerRadius: crate::theme::RADIUS_CARD];
+
+        let title = barcode_title(classified);
+        let title_label = make_meta_cell(
+            NSRect::new(
+                NSPoint::new(QR_CARD_PAD, QR_CARD_PAD),
+                NSSize::new(payload_w, QR_TITLE_H),
+            ),
+            &title,
+            title_font,
+            title_color,
+            0isize,
+        );
+        let _: () = msg_send![card, addSubview: title_label];
+        release_obj(title_label);
+
+        let payload_y = QR_CARD_PAD + QR_TITLE_H + 4.0;
+        let payload_view = make_qr_payload_view(
+            NSRect::new(
+                NSPoint::new(QR_CARD_PAD, payload_y),
+                NSSize::new(payload_w, payload_h),
+            ),
+            &classified.payload,
+            payload_font,
+            payload_color,
+        );
+        let _: () = msg_send![card, addSubview: payload_view];
+        release_obj(payload_view);
+
+        let button_y = card_h - QR_CARD_PAD - QR_BUTTON_H;
+        let action_tag = register_barcode_action_target(entry, index);
+        let mut x = QR_CARD_PAD;
+        x = add_barcode_action(
+            card,
+            &t("clipboard.qr_copy_payload"),
+            sel!(barcodeCopyPayload:),
+            action_tag,
+            x,
+            button_y,
+        );
+        if classified.open_target.is_some() {
+            let open_key = match classified.kind {
+                BarcodeKind::Link => "clipboard.qr_open_browser",
+                BarcodeKind::Email => "clipboard.qr_send_email",
+                BarcodeKind::Phone => "clipboard.qr_call",
+                _ => "clipboard.qr_open_browser",
+            };
+            x = add_barcode_action(
+                card,
+                &t(open_key),
+                sel!(barcodeOpenTarget:),
+                action_tag,
+                x,
+                button_y,
+            );
+        }
+        if classified
+            .wifi
+            .as_ref()
+            .and_then(|wifi| wifi.password.as_ref())
+            .is_some()
+        {
+            let _ = add_barcode_action(
+                card,
+                &t("clipboard.qr_copy_wifi_password"),
+                sel!(barcodeCopyWifiPassword:),
+                action_tag,
+                x,
+                button_y,
+            );
+        }
+
+        let _: () = msg_send![document, addSubview: card];
+        release_obj(card);
+        y += card_h + QR_CARD_GAP;
+    }
+    y - QR_CARD_GAP
+}
+
+/// The image entry and payload index a detail QR button refers to, re-validated at click time.
+/// The button token binds the entry identity captured when its card was rendered; the row's current
+/// numeric selection is presentation state and is never part of the lookup.
+fn barcode_selection(sender: *mut AnyObject) -> Option<(ClipEntry, usize)> {
+    let token: isize = unsafe { msg_send![sender, tag] };
+    let target = BARCODE_ACTION_TARGETS
+        .lock()
+        .unwrap()
+        .get(&token)
+        .cloned()?;
+    let history = CLIP_HISTORY.lock().unwrap();
+    let entry = barcode_entry_for_target(&history, &target.entry)?;
+    let count = entry
+        .image
+        .as_ref()
+        .and_then(|image| image.barcode_payloads.as_ref())
+        .map_or(0, Vec::len);
+    target
+        .payload_index
+        .lt(&count)
+        .then_some((entry, target.payload_index))
+}
+
+fn barcode_at(entry: &ClipEntry, index: usize) -> Option<ClassifiedBarcode> {
+    let payload = entry
+        .image
+        .as_ref()?
+        .barcode_payloads
+        .as_ref()?
+        .get(index)?;
+    Some(classify_barcode_payload(payload))
+}
+
+/// Copy one QR payload verbatim. This is an explicit user copy, so it is a genuine pasteboard copy
+/// and is allowed to enter the clipboard history like any other copy.
+pub(super) extern "C" fn barcode_copy_payload_action(
+    _self: *mut c_void,
+    _cmd: Sel,
+    sender: *mut AnyObject,
+) {
+    callback_guard::void("barcode_copy_payload_action", || {
+        let Some((entry, index)) = barcode_selection(sender) else {
+            return;
+        };
+        let Some(barcode) = barcode_at(&entry, index) else {
+            return;
+        };
+        unsafe {
+            if write_pasteboard_text(&barcode.payload, false) {
+                poll_clipboard();
+                refresh_open_picker_after_detail_copy(Some(&entry));
+                show_toast(&t("clipboard.toast_copied"));
+            } else {
+                show_toast(&t("clipboard.toast_copy_failed"));
+            }
+        }
+    });
+}
+
+/// Copy only a Wi-Fi payload's password. The original payload remains intact and visible, but the
+/// password is never pasted implicitly and never joins a network by itself.
+pub(super) extern "C" fn barcode_copy_wifi_password_action(
+    _self: *mut c_void,
+    _cmd: Sel,
+    sender: *mut AnyObject,
+) {
+    callback_guard::void("barcode_copy_wifi_password_action", || {
+        let Some((entry, index)) = barcode_selection(sender) else {
+            return;
+        };
+        let Some(barcode) = barcode_at(&entry, index) else {
+            return;
+        };
+        let Some(password) = barcode
+            .wifi
+            .as_ref()
+            .and_then(|wifi| wifi.password.as_ref())
+        else {
+            return;
+        };
+        unsafe {
+            if write_pasteboard_text(password, false) {
+                poll_clipboard();
+                refresh_open_picker_after_detail_copy(Some(&entry));
+                show_toast(&t("clipboard.toast_copied"));
+            } else {
+                show_toast(&t("clipboard.toast_copy_failed"));
+            }
+        }
+    });
+}
+
+/// Open a classified payload's already validated target. No target is synthesized here: if the
+/// classifier did not accept the exact http/https, mailto or tel form, the button does not exist.
+pub(super) extern "C" fn barcode_open_target_action(
+    _self: *mut c_void,
+    _cmd: Sel,
+    sender: *mut AnyObject,
+) {
+    callback_guard::void("barcode_open_target_action", || {
+        let Some((entry, index)) = barcode_selection(sender) else {
+            return;
+        };
+        let Some(target) = barcode_at(&entry, index).and_then(|barcode| barcode.open_target) else {
+            return;
+        };
+        unsafe {
+            let target_ns = make_nsstring(&target);
+            let url: *mut AnyObject = msg_send![class!(NSURL), URLWithString: target_ns];
+            CFRelease(target_ns as *const c_void);
+            if url.is_null() {
+                show_toast(&t("clipboard.qr_open_failed"));
+                return;
+            }
+            let workspace: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
+            let opened: bool = msg_send![workspace, openURL: url];
+            if !opened {
+                show_toast(&t("clipboard.qr_open_failed"));
+            }
+        }
+    });
 }
 
 /// The mock's `.image-preview`: a 12pt rounded container, a translucent light well and a soft
@@ -1044,24 +1522,25 @@ unsafe fn make_meta_cell(
     label
 }
 
-/// Find a text entry's display index in the current filters. History deduplicates text
-/// globally, so text is a stable detail-entry identity; after a copied excerpt is inserted,
-/// the source detail must stay selected and remain visible.
 /// The empty-state document covers at least the minimum list area, otherwise exactly the
 /// live visible height so its hint is truly centered.
 pub(super) fn empty_state_doc_height(visible_h: f64) -> f64 {
     visible_h.max(picker_min_height() - header_strip_h() - FOOTER_H)
 }
 
-pub(super) fn visible_selection_for_text(
+/// Find an entry's display index in the current filters by clipboard identity. History
+/// deduplicates entries by content, so this survives inserting a copied excerpt above the source;
+/// the numeric row captured before the copy is not an identity and must never be carried across
+/// the rebuild.
+pub(super) fn visible_selection_for_entry(
     history: &[ClipEntry],
     query: &str,
     filter: ClipFilter,
-    text: &str,
+    target: &ClipEntry,
 ) -> Option<usize> {
     let history_idx = history
         .iter()
-        .position(|entry| entry.image.is_none() && entry.text == text)?;
+        .position(|entry| same_clip_entry_identity(entry, target))?;
     filtered_indices(history, query, filter)
         .iter()
         .position(|&idx| idx == history_idx)
@@ -1105,7 +1584,7 @@ unsafe fn pointer_in_picker_window() -> bool {
 /// memory, but existing row views do not read the new history until the next summon. Restore
 /// the source-detail selection before rebuilding, so a new excerpt at the top does not make
 /// the highlight point at it while the right panel still shows the old detail.
-fn refresh_open_picker_after_detail_copy(source_detail_text: Option<&str>) {
+fn refresh_open_picker_after_detail_copy(source_detail_entry: Option<&ClipEntry>) {
     if !PICKER_VISIBLE.load(Ordering::SeqCst) {
         return;
     }
@@ -1114,12 +1593,12 @@ fn refresh_open_picker_after_detail_copy(source_detail_text: Option<&str>) {
     // the newly inserted top entry (the phantom hover fill). A second line of defense --
     // the pointer gate in rebuild_rows is the primary one.
     *HOVER_ROW.lock().unwrap() = NO_SELECTION;
-    if let Some(text) = source_detail_text {
+    if let Some(target) = source_detail_entry {
         let selection = {
             let history = CLIP_HISTORY.lock().unwrap();
             let query = with_clipboard_ui(|ui| ui.search_query.clone());
             let filter = *CLIP_FILTER.lock().unwrap();
-            visible_selection_for_text(&history, &query, filter, text)
+            visible_selection_for_entry(&history, &query, filter, target)
         };
         if let Some(selection) = selection {
             set_picker_selection(selection);
@@ -1141,17 +1620,8 @@ pub(super) fn copy_detail_selection() {
         Some(t) => t.0,
         None => return,
     };
-    let source_detail_text = {
-        let sel = picker_selection();
-        mapped_index(sel).and_then(|history_idx| {
-            CLIP_HISTORY
-                .lock()
-                .unwrap()
-                .get(history_idx)
-                .filter(|entry| entry.image.is_none())
-                .map(|entry| entry.text.clone())
-        })
-    };
+    let source_detail_entry =
+        super::picker::detail_rendered_entry().filter(|entry| entry.image.is_none());
     unsafe {
         let sel_range: NSRange = msg_send![tv, selectedRange];
         let mapped = {
@@ -1185,7 +1655,7 @@ pub(super) fn copy_detail_selection() {
         // of relying only on the 0.5s poll/notification; otherwise the new excerpt appears
         // only after the next picker summon while detail remains open.
         poll_clipboard();
-        refresh_open_picker_after_detail_copy(source_detail_text.as_deref());
+        refresh_open_picker_after_detail_copy(source_detail_entry.as_ref());
         show_toast(&t("clipboard.toast_copied"));
     }
 }
@@ -2424,6 +2894,70 @@ unsafe fn create_row_views(
     let _: () = msg_send![container, addSubview: content_btn];
     release_obj(content_btn);
 
+    // A recognized QR payload is a discovery affordance, not part of the cached row bitmap: the
+    // bitmap is keyed by image bytes and theme, while recognition state can arrive with the entry's
+    // metadata. The capsule is therefore a separate overlay button. It opens this row's details and
+    // never pastes, copies or opens the payload by itself.
+    let mut row_barcode_badge = None;
+    if let Some(count) = entry
+        .image
+        .as_ref()
+        .and_then(|image| image.barcode_payloads.as_ref())
+        .filter(|payloads| !payloads.is_empty())
+        .map(Vec::len)
+    {
+        let title = if count == 1 {
+            "QR".to_string()
+        } else {
+            format!("QR×{count}")
+        };
+        let badge_h = 18.0;
+        let badge_w = localized_string_width(&title, crate::theme::FONT_CAPTION) + 12.0;
+        let content_btn_h = content_h - ROW_PAD_TOP - ROW_PAD_BOT;
+        let badge_x = content_x + content_w - badge_w - 4.0;
+        let badge_y = content_y + ROW_PAD_TOP + content_btn_h - badge_h - 4.0;
+        let badge = make_action_button(
+            &title,
+            sel!(showBarcodeDetails:),
+            i as isize,
+            badge_x,
+            badge_y,
+            1.0,
+        );
+        if !badge.is_null() {
+            let _: () = msg_send![
+                badge,
+                setFrame: NSRect::new(NSPoint::new(badge_x, badge_y), NSSize::new(badge_w, badge_h))
+            ];
+            let font: *mut AnyObject = msg_send![
+                class!(NSFont),
+                systemFontOfSize: crate::theme::FONT_CAPTION,
+                weight: crate::theme::FONT_WEIGHT_MEDIUM
+            ];
+            let _: () = msg_send![badge, setFont: font];
+            let layer: *mut AnyObject = msg_send![badge, layer];
+            if !layer.is_null() {
+                let palette = clipboard_palette();
+                let _: () = msg_send![layer, setCornerRadius: badge_h / 2.0];
+                let _: () = msg_send![layer, setBorderWidth: 1.0f64];
+                crate::ffi::layer_set_background(
+                    layer,
+                    crate::ffi::hex_to_cg_color(palette.field_bg),
+                );
+                crate::ffi::layer_set_border(
+                    layer,
+                    crate::ffi::hex_to_cg_color(palette.card_border),
+                );
+            }
+            let tooltip = make_nsstring(&t("clipboard.qr_row_tooltip"));
+            let _: () = msg_send![badge, setToolTip: tooltip];
+            CFRelease(tooltip as *const c_void);
+            let _: () = msg_send![container, addSubview: badge];
+            row_barcode_badge = Some(ObjPtr::new(badge));
+            release_obj(badge);
+        }
+    }
+
     // Action buttons (detail ▤ · pin ☆/★ · delete ⌫), trailing edge right-to-left: ALWAYS visible
     // on PINNED entries; on unpinned entries they appear only when the row is hovered or selected
     // (the mock's `.row-actions` opacity 0.62->1). Vertically centred on the single-line row; they
@@ -2483,6 +3017,7 @@ unsafe fn create_row_views(
         group_clear: row_group_clear,
         tile: ObjPtr::new(tile),
         content: ObjPtr::new(content_btn),
+        barcode_badge: row_barcode_badge,
         detail: ObjPtr::new(detail_btn),
         pin: ObjPtr::new(pin_btn),
         del: ObjPtr::new(del_btn),
@@ -3290,6 +3825,17 @@ unsafe fn try_delete_picker_row_incremental(idx: usize) -> bool {
                 let _: () = msg_send![button.0, setTag: i as isize];
             }
         }
+        if let Some(badge) = view.barcode_badge {
+            let frame: NSRect = msg_send![badge.0, frame];
+            let content_btn_h = row_h - ROW_PAD_TOP - ROW_PAD_BOT;
+            let badge_x = content_x + content_w - frame.size.width - 4.0;
+            let badge_y = content_y + ROW_PAD_TOP + content_btn_h - frame.size.height - 4.0;
+            let _: () = msg_send![badge.0, setFrame: NSRect::new(
+                NSPoint::new(badge_x, badge_y),
+                frame.size
+            )];
+            let _: () = msg_send![badge.0, setTag: i as isize];
+        }
 
         let selected = i == selection;
         let hovered = i == new_hover;
@@ -3774,6 +4320,27 @@ fn selection_after_pin(new_h_idx: usize) -> bool {
     } else {
         false
     }
+}
+
+/// QR badge callback: like the row's detail button it selects that row, but it is explicitly a
+/// discovery entry rather than a toggle, so it never closes an already-open detail panel.
+pub(super) extern "C" fn show_barcode_details_cb(
+    _self: *mut c_void,
+    _cmd: Sel,
+    sender: *mut c_void,
+) {
+    callback_guard::void("show_barcode_details_cb", || {
+        let idx: isize = unsafe { msg_send![sender as *mut AnyObject, tag] };
+        if idx < 0 {
+            return;
+        }
+        let previous = picker_selection();
+        set_picker_selection(idx as usize);
+        unsafe {
+            refresh_selection(previous, idx as usize);
+            show_detail_for_sel();
+        }
+    });
 }
 
 /// Delete-button callback (tag = display row index) -> mapped history index, remove, refresh.
@@ -5340,6 +5907,199 @@ mod tests {
             source_app: String::new(),
             source_key: String::new(),
             copied_at: None,
+        }
+    }
+
+    fn qr_entry(hash: u64, payloads: &[&str]) -> ClipEntry {
+        ClipEntry {
+            text: String::new(),
+            image: Some(ImageEntry {
+                uti: "public.png".to_string(),
+                hash,
+                data_path: std::path::PathBuf::new(),
+                preview_png: Arc::new(vec![1]),
+                source_path: None,
+                barcode_payloads: Some(
+                    payloads.iter().map(|payload| payload.to_string()).collect(),
+                ),
+            }),
+            pinned: false,
+            source_app: String::new(),
+            source_key: String::new(),
+            copied_at: None,
+        }
+    }
+
+    #[test]
+    fn barcode_action_lookup_uses_entry_identity_not_the_numeric_row() {
+        let target = qr_entry(7, &["https://a.example"]);
+        let other = qr_entry(8, &["https://b.example"]);
+        let history = vec![other.clone(), target.clone()];
+        let found =
+            barcode_entry_for_target(&history, &target).expect("the target survives reorder");
+        assert_eq!(found.image.as_ref().unwrap().hash, 7);
+
+        let reordered = vec![target.clone(), other];
+        let found =
+            barcode_entry_for_target(&reordered, &target).expect("identity is not an index");
+        assert_eq!(found.image.as_ref().unwrap().hash, 7);
+        assert!(barcode_entry_for_target(&reordered[1..], &target).is_none());
+    }
+
+    #[test]
+    fn detail_copy_restores_the_source_row_by_entry_identity() {
+        let source = qr_entry(7, &["https://example.com"]);
+        let copied_payload = text_entry("https://example.com");
+        let reordered = vec![copied_payload, source.clone()];
+        assert_eq!(
+            visible_selection_for_entry(&reordered, "", ClipFilter::All, &source),
+            Some(1),
+            "the copied payload row must not inherit the source image's selection"
+        );
+        assert_eq!(
+            visible_selection_for_entry(&reordered, "", ClipFilter::Image, &source),
+            Some(0),
+            "filters are applied after identity lookup, not before it"
+        );
+        assert_eq!(
+            visible_selection_for_entry(&reordered, "", ClipFilter::Text, &source),
+            None,
+            "a source filtered out of the list has no display selection to restore"
+        );
+    }
+
+    #[test]
+    fn one_short_qr_card_borrows_height_from_the_preview_instead_of_adding_scroll() {
+        let pane = detail_pane_layout(520.0, 520.0, meta_table_field_count());
+        let entry = qr_entry(7, &["https://example.com"]);
+        let barcode_h = barcode_section_height(&entry, pane.content_w);
+        assert!(barcode_h > 0.0);
+        assert!(barcode_h < pane.body_h - DETAIL_TEXT_MIN_H);
+        let body_budget = image_body_budget_with_barcodes(pane.body_h, barcode_h);
+        assert_eq!(body_budget, pane.body_h - barcode_h);
+        let document_h = detail_document_height(
+            pane.scroll.size.height,
+            body_budget + barcode_h,
+            pane.meta.height,
+        );
+        assert_eq!(
+            document_h, pane.scroll.size.height,
+            "a short QR result must fit by shrinking the preview budget, not by adding a page of scroll"
+        );
+    }
+
+    #[test]
+    fn long_and_multiple_qr_payloads_stay_in_the_outer_document_height() {
+        let pane = detail_pane_layout(520.0, 520.0, meta_table_field_count());
+        let long_payload = format!("https://example.com/{}", "segment/".repeat(160));
+        let one_long = qr_entry(7, &[long_payload.as_str()]);
+        let long_h = barcode_section_height(&one_long, pane.content_w);
+        let short_h =
+            barcode_section_height(&qr_entry(7, &["https://example.com"]), pane.content_w);
+        assert!(
+            long_h > short_h * 2.0,
+            "the card measurement must include the wrapped payload's full height ({long_h} vs {short_h})"
+        );
+
+        let multi = qr_entry(7, &["https://a.example", "https://b.example"]);
+        let multi_h = barcode_section_height(&multi, pane.content_w);
+        assert!(multi_h > short_h + QR_CARD_GAP);
+        let body_budget = image_body_budget_with_barcodes(pane.body_h, multi_h + long_h);
+        assert_eq!(body_budget, DETAIL_TEXT_MIN_H);
+        let media = media_body_frames(500.0, 500.0, pane.content_w, body_budget);
+        assert_eq!(
+            media.media.size.height, DETAIL_TEXT_MIN_H,
+            "once scrolling is unavoidable, the preview remains usable instead of collapsing"
+        );
+        let document_h = detail_document_height(
+            pane.scroll.size.height,
+            body_budget + multi_h + long_h,
+            pane.meta.height,
+        );
+        assert!(
+            document_h > pane.scroll.size.height,
+            "only genuinely tall QR content may make the shared outer document scroll"
+        );
+    }
+
+    #[test]
+    fn an_image_without_qr_codes_keeps_the_original_short_pane_budget() {
+        let pane = detail_pane_layout_with(
+            detail_insets(true, 420.0),
+            420.0,
+            190.0,
+            meta_table_field_count(),
+        );
+        let no_codes = qr_entry(7, &[]);
+        let barcode_h = barcode_section_height(&no_codes, pane.content_w);
+        assert_eq!(barcode_h, 0.0);
+        assert!(pane.body_h < DETAIL_TEXT_MIN_H);
+        let body_budget = image_body_budget_with_barcodes(pane.body_h, barcode_h);
+        assert_eq!(body_budget, pane.body_h);
+        let document_h =
+            detail_document_height(pane.scroll.size.height, body_budget, pane.meta.height);
+        assert_eq!(
+            document_h, pane.scroll.size.height,
+            "the QR-only minimum preview height must not add scrolling to ordinary images"
+        );
+    }
+
+    #[test]
+    fn a_compact_short_qr_detail_keeps_a_usable_preview_instead_of_a_sliver() {
+        let entry = qr_entry(7, &["https://example.com"]);
+        let mut compact = None;
+        for h_tenth in 180..520 {
+            let h = f64::from(h_tenth);
+            let pane = detail_pane_layout_with(
+                detail_insets(true, 420.0),
+                420.0,
+                h,
+                meta_table_field_count(),
+            );
+            let barcode_h = barcode_section_height(&entry, pane.content_w);
+            let remaining = pane.body_h - barcode_h;
+            if remaining > 1.0 && remaining < DETAIL_TEXT_MIN_H {
+                compact = Some((pane, barcode_h, remaining));
+                break;
+            }
+        }
+        let (pane, barcode_h, remaining) =
+            compact.expect("test geometry covers the compact branch");
+        let body_budget = image_body_budget_with_barcodes(pane.body_h, barcode_h);
+        assert_eq!(body_budget, DETAIL_TEXT_MIN_H);
+        assert!(remaining < DETAIL_TEXT_MIN_H);
+        let document_h = detail_document_height(
+            pane.scroll.size.height,
+            body_budget + barcode_h,
+            pane.meta.height,
+        );
+        assert!(
+            document_h > pane.scroll.size.height,
+            "the small overflow is intentional: scrolling beats an unrecognizable preview sliver"
+        );
+    }
+
+    #[test]
+    fn preview_budget_is_continuous_enough_across_the_usable_height_threshold() {
+        let pane_body_h = 300.0;
+        let content_w = 500.0;
+        for (remaining, expected) in [
+            (DETAIL_TEXT_MIN_H + 1.0, DETAIL_TEXT_MIN_H + 1.0),
+            (DETAIL_TEXT_MIN_H, DETAIL_TEXT_MIN_H),
+            (DETAIL_TEXT_MIN_H - 1.0, DETAIL_TEXT_MIN_H),
+            (2.0, DETAIL_TEXT_MIN_H),
+        ] {
+            let budget = image_body_budget_with_barcodes(pane_body_h, pane_body_h - remaining);
+            assert_eq!(budget, expected, "remaining={remaining}");
+            let media = media_body_frames(500.0, 500.0, content_w, budget);
+            assert_eq!(
+                media.media.size.height, expected,
+                "the actual preview must follow the budget at remaining={remaining}"
+            );
+            assert!(
+                media.media.size.height >= DETAIL_TEXT_MIN_H,
+                "no side of the threshold may produce a few-pixel preview"
+            );
         }
     }
 

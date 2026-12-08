@@ -108,6 +108,7 @@ fn settings_ui_slot(ui: &mut SettingsUi, field: ControlField) -> Option<&mut *mu
         ControlField::KeystrokeDisplayMaxExtent => &mut ui.keystroke_display_max_extent,
         ControlField::ClipboardEnabled => &mut ui.clipboard_enabled,
         ControlField::ClipboardPaused => &mut ui.clipboard_paused,
+        ControlField::ClipboardRecognizeQrCodes => &mut ui.clipboard_recognize_qr_codes,
         ControlField::ClipboardClearOnQuit => &mut ui.clipboard_clear_on_quit,
         ControlField::ClipboardSeparateClearAll => &mut ui.clipboard_separate_clear_all,
         ControlField::ClipboardShowSourceApp => &mut ui.clipboard_show_source_app,
@@ -304,6 +305,7 @@ pub(super) fn settings_ui_slot_present(field: ControlField) -> bool {
             // `SettingsUi` fields directly) can be handed the control the table identified.
             | ControlField::ClipboardEnabled
             | ControlField::ClipboardPaused
+            | ControlField::ClipboardRecognizeQrCodes
             | ControlField::ClipboardClearOnQuit
             | ControlField::ClipboardSeparateClearAll
             | ControlField::ClipboardShowSourceApp

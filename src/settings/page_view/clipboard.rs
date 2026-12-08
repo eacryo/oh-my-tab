@@ -105,6 +105,15 @@ pub(super) fn clipboard_page_view(input: &PageInput) -> PageView {
         .caption("settings.desc_clipboard_paused")
         .into_spec(),
     );
+    w.push(
+        switch(
+            "settings.row_clipboard_recognize_qr_codes",
+            ControlField::ClipboardRecognizeQrCodes,
+            clipboard.recognize_qr_codes,
+        )
+        .caption("settings.desc_clipboard_recognize_qr_codes")
+        .into_spec(),
+    );
 
     // ---- History: the shortcut recorder stays page-built (a button with a capture state), then
     // where the picker opens ----
@@ -809,6 +818,7 @@ mod tests {
             vec![
                 ControlField::ClipboardEnabled,
                 ControlField::ClipboardPaused,
+                ControlField::ClipboardRecognizeQrCodes,
                 ControlField::ClipboardPinFollow,
                 ControlField::ClipboardPickerPlacement,
                 ControlField::ClipboardClearOnQuit,
@@ -825,14 +835,15 @@ mod tests {
         // hint), and the one that is a plain switch.
         assert_eq!(view.rows[0].copy, RowCopy::Captioned);
         assert_eq!(view.rows[1].copy, RowCopy::Captioned);
-        assert_eq!(view.rows[8].copy, RowCopy::Captioned);
-        assert_eq!(view.rows[2].copy, RowCopy::Plain);
+        assert_eq!(view.rows[2].copy, RowCopy::Captioned);
+        assert_eq!(view.rows[9].copy, RowCopy::Captioned);
+        assert_eq!(view.rows[3].copy, RowCopy::Plain);
         // The numeric entry limit is page-built: it is not a described row at all.
         let ids: Vec<&str> = view.rows.iter().map(|row| row.label_key).collect();
         assert!(!ids.contains(&"settings.row_clipboard_max_entries"));
         // The clear-system-pasteboard row is the child of "delete after paste".
         assert_eq!(
-            view.rows[9].group,
+            view.rows[10].group,
             Some(RowGroup::ClipboardDeleteChild),
             "the clear-pasteboard row is the child of delete-after-paste"
         );
@@ -850,7 +861,7 @@ mod tests {
         assert!(actions.is_empty(), "{actions:?}");
         // The cards are the page's own, in order.
         assert_eq!(view.rows[0].section, "settings.header_clipboard");
-        assert_eq!(view.rows[2].section, "settings.header_clipboard_options");
+        assert_eq!(view.rows[3].section, "settings.header_clipboard_options");
         assert_eq!(
             view.rows.last().unwrap().section,
             "settings.header_clipboard_options"

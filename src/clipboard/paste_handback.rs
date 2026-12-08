@@ -264,7 +264,7 @@ enum TickAction {
     Abort,
     /// The selected target process can safely receive the direct event.
     Send {
-        entry: ClipEntry,
+        entry: Box<ClipEntry>,
         burn: bool,
         target_pid: i32,
     },
@@ -354,7 +354,7 @@ fn inspect_pending(sequence: u64) -> TickAction {
     // Claim the request before releasing the lock, so a second tick cannot also send.
     guard.take();
     TickAction::Send {
-        entry,
+        entry: Box::new(entry),
         burn,
         target_pid,
     }

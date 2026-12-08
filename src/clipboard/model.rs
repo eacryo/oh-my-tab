@@ -602,6 +602,12 @@ pub(super) struct ImageEntry {
     pub(super) preview_png: Arc<Vec<u8>>,
     /// The source path of a file copy (None = a data entry, a bare image copy).
     pub(super) source_path: Option<String>,
+    /// QR payloads recognized locally by Vision. None = not scanned (an old entry, a disabled
+    /// switch or a scan failure); Some(vec![]) = scanned and empty. Serialized with the encrypted
+    /// history because the payloads are clipboard content themselves; derived actions are never
+    /// persisted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) barcode_payloads: Option<Vec<String>>,
 }
 
 /// A history entry: text + a pinned flag + the source app name + the source icon-cache key.
@@ -1018,10 +1024,26 @@ pub(super) fn record_text(
     true
 }
 
+/// A completed QR scan is content-derived. Entry class (data copy vs file reference) affects
+/// persistence and dedup, but not what the same bytes scan as, so a newly inserted copy can adopt
+/// the existing result for the same hash.
+pub(super) fn completed_barcode_payloads_for_hash(
+    history: &[ClipEntry],
+    hash: u64,
+) -> Option<Vec<String>> {
+    history.iter().find_map(|entry| {
+        entry.image.as_ref().and_then(|image| {
+            (image.hash == hash)
+                .then(|| image.barcode_payloads.clone())
+                .flatten()
+        })
+    })
+}
+
 /// Record an image into the history (two kinds, EACH deduped within its own class):
 /// - a DATA entry (image-data copy, bytes already cached by the caller): dedup by content
 ///   hash
-/// - a FILE-COPY entry (the file is read once for a hash + thumbnail, bytes never
+/// - a FILE-COPY entry (the file is read once for a hash + thumbnail, bytes are not persistently
 ///   stored): dedup by content hash -- a file and its Finder duplicate (different paths,
 ///   identical bytes) collapse into one entry; degenerate entries whose decode failed
 ///   (hash=0) fall back to dedup by source path
@@ -1077,11 +1099,24 @@ pub(super) fn record_image(
         if image.source_path.is_some() {
             history[idx].image.as_mut().unwrap().source_path = image.source_path.clone();
         }
+        // A successful scan attached to the new capture is content-derived, so it is valid for
+        // the existing entry with the same bytes. Never overwrite an existing result: a disabled
+        // or failed rescan must not erase payloads the user can already act on.
+        let shared_payloads = completed_barcode_payloads_for_hash(history, image.hash);
+        if let Some(existing) = history[idx].image.as_mut() {
+            if existing.barcode_payloads.is_none() {
+                existing.barcode_payloads = image.barcode_payloads.clone().or(shared_payloads);
+            }
+        }
         move_entry_to_front(history, idx);
         super::bump_history_revision();
         return true;
     }
     let pos = insert_position(history);
+    let mut image = image.clone();
+    if image.barcode_payloads.is_none() {
+        image.barcode_payloads = completed_barcode_payloads_for_hash(history, image.hash);
+    }
     history.insert(
         pos,
         ClipEntry {
@@ -1093,7 +1128,7 @@ pub(super) fn record_image(
                 .as_deref()
                 .map(|p| p.rsplit('/').next().unwrap_or("").to_string())
                 .unwrap_or_default(),
-            image: Some(image.clone()),
+            image: Some(image),
             pinned: false,
             source_app: source.to_string(),
             source_key: source_key.to_string(),

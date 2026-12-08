@@ -77,6 +77,24 @@ pub(super) unsafe fn observer() -> *mut AnyObject {
                 detail_save_as_action as *mut c_void,
                 types.as_ptr(),
             );
+            class_addMethod(
+                cls,
+                sel!(barcodeCopyPayload:),
+                barcode_copy_payload_action as *mut c_void,
+                types.as_ptr(),
+            );
+            class_addMethod(
+                cls,
+                sel!(barcodeOpenTarget:),
+                barcode_open_target_action as *mut c_void,
+                types.as_ptr(),
+            );
+            class_addMethod(
+                cls,
+                sel!(barcodeCopyWifiPassword:),
+                barcode_copy_wifi_password_action as *mut c_void,
+                types.as_ptr(),
+            );
             // Main-thread re-entry for save-as: the action only stashes and hops from
             // inside the button tracking loop; the NSSavePanel is presented here (see
             // the PENDING_SAVE_AS comment).
@@ -92,6 +110,14 @@ pub(super) unsafe fn observer() -> *mut AnyObject {
                 cls,
                 sel!(detailPreviewReady:),
                 detail_preview_ready as *mut c_void,
+                types.as_ptr(),
+            );
+            // Local QR recognition finished on its worker. The callback applies only results whose
+            // cache generation, hash epoch and recognition setting are still current.
+            class_addMethod(
+                cls,
+                sel!(barcodeScanReady:),
+                barcode_scan_ready as *mut c_void,
                 types.as_ptr(),
             );
             class_addMethod(

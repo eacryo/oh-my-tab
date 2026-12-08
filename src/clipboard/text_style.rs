@@ -1924,6 +1924,12 @@ pub(super) unsafe fn row_target() -> *mut AnyObject {
                 show_item_details_cb as *mut c_void,
                 types.as_ptr(),
             );
+            class_addMethod(
+                cls,
+                sel!(showBarcodeDetails:),
+                show_barcode_details_cb as *mut c_void,
+                types.as_ptr(),
+            );
             objc_registerClassPair(cls);
             // Instance alloc (+1): process-level singleton, never released (matches the
             // static's lifetime).

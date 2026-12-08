@@ -422,6 +422,10 @@ pub(crate) fn apply_config_change(old: &Config, new: &Config, source: ConfigChan
     // the clipboard switch is on or off (`clear_on_quit` failures happen with it on). It must come
     // before anything loads or writes, or the user sees records they asked to delete. Cheap when
     // nothing is pending: two existence checks.
+    if old.clipboard.recognize_qr_codes && !new.clipboard.recognize_qr_codes {
+        crate::clipboard::note_barcode_recognition_disabled();
+    }
+
     let purge = crate::clipboard::process_pending_purge();
     if purge == crate::clipboard::PurgeProgress::Completed
         && new.clipboard.enabled
@@ -963,6 +967,21 @@ mod tests {
         let mut other = old.clone();
         other.clipboard.image_rows = 3;
         assert!(!change_flags(&old, &other, ConfigChangeSource::Settings).clipboard_max_entries);
+    }
+
+    #[test]
+    fn disabling_qr_recognition_invalidates_queued_scans_in_the_apply_path() {
+        let source = include_str!("runtime_config.rs");
+        let body_start = source
+            .find("pub(crate) fn apply_config_change")
+            .expect("apply_config_change is in this file");
+        let body = &source[body_start..];
+        let body_end = body.find("\n#[cfg(test)]").unwrap_or(body.len());
+        let body = &body[..body_end];
+        assert!(
+            body.contains("old.clipboard.recognize_qr_codes && !new.clipboard.recognize_qr_codes")
+        );
+        assert!(body.contains("note_barcode_recognition_disabled()"));
     }
 
     #[test]

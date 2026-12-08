@@ -336,11 +336,23 @@ pub(super) unsafe fn read_pasteboard_image() -> Option<(ImageEntry, PendingCache
                 data_path: clip_image_path(hash),
                 preview_png,
                 source_path: None,
+                // Recognition is asynchronous: the capture boundary and history insert must not
+                // wait for Vision. A completed scan fills this field later.
+                barcode_payloads: None,
             },
             pending,
         ));
     }
     None
+}
+
+/// Whether QR recognition is enabled (read live from CONFIG). Recognition itself stays local:
+/// it uses the system Vision framework on bytes already captured by the clipboard history.
+pub(super) fn recognize_qr_codes() -> bool {
+    CONFIG
+        .read()
+        .map(|c| c.clipboard.recognize_qr_codes)
+        .unwrap_or(true)
 }
 
 /// A cache write that belongs to a capture still being validated.
@@ -357,6 +369,7 @@ pub(super) enum PendingCacheWrite {
     },
     FilePreview {
         hash: u64,
+        bytes: Arc<Vec<u8>>,
         preview: Arc<Vec<u8>>,
         path: String,
     },
@@ -370,12 +383,19 @@ impl PendingCacheWrite {
                 hash,
                 bytes,
                 preview,
-            } => schedule_image_cache_write(hash, Some(bytes), preview, None, true),
+            } => {
+                schedule_image_cache_write(hash, Some(bytes.clone()), preview, None, true);
+                schedule_barcode_scan(hash, Some(bytes));
+            }
             Self::FilePreview {
                 hash,
+                bytes,
                 preview,
                 path,
-            } => schedule_image_cache_write(hash, None, preview, Some(path), false),
+            } => {
+                schedule_image_cache_write(hash, None, preview, Some(path), false);
+                schedule_barcode_scan(hash, Some(bytes));
+            }
         }
     }
 }
@@ -420,8 +440,8 @@ pub(super) unsafe fn pasteboard_has_file_url() -> bool {
 /// filename as text plus a `public.file-url`. Recognition: a file-url exists AND the text
 /// is exactly that file's name -- then it is a FILE copy: the file is read ONCE
 /// (transiently) to compute a content hash and decode a first-frame thumbnail preview,
-/// then the bytes are DISCARDED (no data-cache write, no shadow copy -- nothing held on
-/// disk or in RAM; pasting still restores `public.file-url`, the reference semantics of
+/// then the bytes are DISCARDED after the bounded QR scan handoff (no data-cache write, no
+/// persistent shadow copy; pasting still restores `public.file-url`, the reference semantics of
 /// Windows Win+V / Maccy). The content hash enables CONTENT dedup: a file and its Finder
 /// duplicate (different paths, identical bytes) collapse into one entry. Pasting restores
 /// `public.file-url` and the target app reads the original file on demand; a deleted or
@@ -459,14 +479,16 @@ pub(super) unsafe fn file_copy_image(text: &str) -> Option<(ImageEntry, PendingC
     let uti = ext_to_uti(&path)?;
     // Read the file once (transient): the content hash is the content-dedup key, the first
     // frame becomes the thumbnail.
-    let bytes = std::fs::read(&path).ok()?;
+    let bytes = Arc::new(std::fs::read(&path).ok()?);
     let hash = fnv1a64(&bytes);
     let preview_png = Arc::new(unsafe { any_image_to_preview_png(&bytes) }.unwrap_or_default());
     // The preview is persisted ({hash}.preview) via the same background thread (preview only;
-    // the original bytes stay uncached per the file-reference semantics). The write is deferred
+    // the original bytes stay uncached per the file-reference semantics; one transient Arc may
+    // remain only until its bounded QR scan finishes). The write is deferred
     // until the caller has verified the capture boundary.
     let pending = PendingCacheWrite::FilePreview {
         hash,
+        bytes,
         preview: preview_png.clone(),
         path: path.clone(),
     };
@@ -477,6 +499,8 @@ pub(super) unsafe fn file_copy_image(text: &str) -> Option<(ImageEntry, PendingC
             data_path: std::path::PathBuf::new(),
             preview_png,
             source_path: Some(path),
+            // Recognition is asynchronous for the same reason as data-image copies.
+            barcode_payloads: None,
         },
         pending,
     ))

@@ -360,6 +360,7 @@ clipboard/
 ├── model.rs            # entries, grouping, filters, row/document geometry helpers
 ├── monitor.rs          # pasteboard change polling
 ├── pasteboard.rs       # pasteboard reads and writes
+├── barcode.rs          # local QR recognition and payload classification
 ├── picker.rs           # the history overlay: window, rows, keyboard navigation
 ├── detail.rs           # the detail pane, header chrome, and the filter/options popover
 ├── drag.rs             # dragging the panel by any blank region
@@ -385,6 +386,13 @@ clipboard/
   each say so. Deletion is a verified transaction — an unreadable record set, a failed delete, or an unrevoked
   purge marker blocks loading and writing rather than overwriting anything. See
   `docs/clipboard-encryption-plan.md`.
+- QR recognition in copied images is local-only and enabled by default (`clipboard.recognize_qr_codes`): after
+  the pasteboard boundary has been validated, a bounded background worker scans the original image bytes through
+  the macOS Vision framework and applies the result back by cache generation and per-hash epoch, so a deleted or
+  replaced entry cannot be resurrected by a late scan. Only deduplicated verbatim payloads are persisted with the
+  encrypted entry; openability, Wi-Fi parsing and the detail actions are derived at display time. Payloads never
+  enter logs, never join a network, and open only an explicitly validated http/https, mailto or tel target when
+  the user clicks the action.
 - `clipboard/smoke.rs` switches the whole subsystem into an isolated session (fixed test key, per-process temp
   directory, no pasteboard observers) for **every** `--smoke-*` launch, so a smoke process never prompts for the
   keychain or records the developer's clipboard.

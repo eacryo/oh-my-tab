@@ -1087,12 +1087,27 @@ pub(super) fn hide_picker() {
     }
 }
 
+static DETAIL_RENDERED_ENTRY: LazyLock<Mutex<Option<ClipEntry>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+fn set_detail_rendered_entry(entry: Option<ClipEntry>) {
+    *DETAIL_RENDERED_ENTRY.lock().unwrap() = entry;
+}
+
+/// The entry whose detail body was actually rendered, independent of the list's current numeric
+/// selection. Barcode completion revalidates this identity in history before repainting, so a
+/// newer copy cannot make a completion for detail A render entry B.
+pub(super) fn detail_rendered_entry() -> Option<ClipEntry> {
+    DETAIL_RENDERED_ENTRY.lock().unwrap().clone()
+}
+
 /// panel never becomes key so orderOut fires no resign-key notification, but the
 /// pointer-outside-the-lock discipline is kept anyway).
 pub(super) fn hide_detail() {
     if !take_detail_visible() {
         return;
     }
+    set_detail_rendered_entry(None);
     let mut clock = DetailPhaseClock::new();
     unsafe {
         let detail_content = *DETAIL_CONTENT.lock().unwrap();
@@ -1398,6 +1413,18 @@ unsafe fn run_detail_save_as(entry: &ClipEntry) {
     }
 }
 
+/// Resolve the entry a save-as action may use. The detail body is the authority here: copying a
+/// QR payload inserts a text row above the source image, so the list's numeric selection can move
+/// while the right pane still shows the image that must be saved.
+fn detail_save_entry_for_rendered<'a>(
+    history: &'a [ClipEntry],
+    rendered: &ClipEntry,
+) -> Option<&'a ClipEntry> {
+    history
+        .iter()
+        .find(|entry| same_clip_entry_identity(entry, rendered))
+}
+
 /// Save-as action: the detail view follows the selected list entry; text saves as txt and images save by source.
 pub(super) extern "C" fn detail_save_as_action(
     _self: *mut c_void,
@@ -1405,14 +1432,16 @@ pub(super) extern "C" fn detail_save_as_action(
     _sender: *mut AnyObject,
 ) {
     callback_guard::void("detail_save_as_action", || {
-        let sel = picker_selection();
-        if sel == NO_SELECTION {
-            return;
-        }
-        let Some(h_idx) = mapped_index(sel) else {
+        // Save the entry whose detail is actually rendered, not the row the numeric selection may
+        // point at after copying a QR payload or excerpt inserted a new row above the source.
+        let Some(rendered) = detail_rendered_entry() else {
             return;
         };
-        let Some(entry) = CLIP_HISTORY.lock().unwrap().get(h_idx).cloned() else {
+        let entry = {
+            let history = CLIP_HISTORY.lock().unwrap();
+            detail_save_entry_for_rendered(&history, &rendered).cloned()
+        };
+        let Some(entry) = entry else {
             return;
         };
         // This action is invoked synchronously inside the button's mouseDown tracking
@@ -1764,7 +1793,7 @@ unsafe fn add_save_as_action(content: *mut AnyObject, is_image: bool) -> DetailA
 
 /// Select the entry the detail follows, or `None` when nothing is selected (search-field focus)
 /// or the list is empty.
-fn selected_detail_entry() -> Option<ClipEntry> {
+pub(super) fn selected_detail_entry() -> Option<ClipEntry> {
     let sel = picker_selection();
     if sel == NO_SELECTION {
         return None;
@@ -1827,6 +1856,16 @@ impl DetailPhaseClock {
 /// Show the selected entry's detail: the expanding pane when [`detail_expands_in_pane`] says the
 /// panel is narrow, else the side panel right of the picker.
 pub(super) unsafe fn show_detail_for_sel() {
+    let Some(entry) = selected_detail_entry() else {
+        return;
+    };
+    show_detail_for_entry(entry);
+}
+
+/// Render one specific entry's detail. Unlike the selected-row entry point, this path carries the
+/// entry identity through the repaint; barcode completion uses it after revalidating that identity
+/// against live history.
+pub(super) unsafe fn show_detail_for_entry(entry: ClipEntry) {
     // Every step below sends AppKit messages, and objc2's debug `msg_send!` verification traps
     // (a panic that cannot unwind out of the AppKit callback that called here, i.e. an abort)
     // when a send lands off the main thread: an NSImage's size, for instance, only answers on
@@ -1836,9 +1875,6 @@ pub(super) unsafe fn show_detail_for_sel() {
         return;
     }
     let mut clock = DetailPhaseClock::new();
-    let Some(entry) = selected_detail_entry() else {
-        return;
-    };
     clock.lap("pick");
     let detail_was_visible = detail_visible();
     let window_existed = DETAIL_WINDOW.lock().unwrap().is_some();
@@ -1951,6 +1987,7 @@ pub(super) unsafe fn show_detail_for_sel() {
     clock.lap("rows");
     install_detail_divider(parent, body, layout.list_w, layout.split);
     super::drag::raise_drag_surface(parent);
+    set_detail_rendered_entry(Some(entry.clone()));
     set_detail_visible(true);
     clock.lap("show");
     // Once full document layout and the final window frame are both applied, unconditionally
@@ -2468,6 +2505,40 @@ mod tests {
         assert_eq!(ext_for_image_uti("public.png"), "png");
         assert_eq!(ext_for_image_uti("com.example.foo"), "png");
         assert_eq!(ext_for_image_uti(""), "png");
+    }
+
+    #[test]
+    fn save_as_resolves_the_rendered_image_after_a_copy_reorders_the_rows() {
+        let image = |hash| ClipEntry {
+            text: String::new(),
+            image: Some(ImageEntry {
+                uti: "public.png".to_string(),
+                hash,
+                data_path: std::path::PathBuf::new(),
+                preview_png: Arc::new(vec![1]),
+                source_path: None,
+                barcode_payloads: Some(vec!["https://example.com".to_string()]),
+            }),
+            pinned: false,
+            source_app: String::new(),
+            source_key: String::new(),
+            copied_at: None,
+        };
+        let copied_payload = ClipEntry {
+            text: "https://example.com".to_string(),
+            image: None,
+            pinned: false,
+            source_app: String::new(),
+            source_key: String::new(),
+            copied_at: None,
+        };
+        let rendered_image = image(7);
+        let reordered_history = vec![copied_payload, image(7)];
+        let saved = detail_save_entry_for_rendered(&reordered_history, &rendered_image)
+            .expect("the rendered image must survive the copied text's insertion");
+        assert_eq!(saved.image.as_ref().unwrap().hash, 7);
+        assert!(detail_save_entry_for_rendered(&reordered_history[1..], &rendered_image).is_some());
+        assert!(detail_save_entry_for_rendered(&[], &rendered_image).is_none());
     }
 
     /// The soft-wrap switch carries a visible caption, left of it and inside the pane.

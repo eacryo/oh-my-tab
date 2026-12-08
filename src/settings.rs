@@ -668,6 +668,7 @@ pub(super) struct SettingsUi {
     clipboard_picker_placement: *mut AnyObject, // clipboard on the cursor screen
     // (follow the cursor / screen center)
     clipboard_paused: *mut AnyObject, // pause recording (persisted, unlike the panel pin)
+    clipboard_recognize_qr_codes: *mut AnyObject, // recognize QR codes locally in copied images
     /// Per-row "remove" buttons of the excluded-applications list. The SENDER POINTER identifies
     /// which entry to drop: a button's tag selects its hover/normal palette, so it must never carry
     /// an action id.

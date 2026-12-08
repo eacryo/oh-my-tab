@@ -1317,6 +1317,7 @@ unsafe fn prepare_entry_on_worker(
         },
         preview_png: std::sync::Arc::new(preview_png),
         source_path: img.source_path,
+        barcode_payloads: img.barcode_payloads,
     });
     if let Some(png) = regenerated.filter(|png| !png.is_empty()) {
         // Stash the write-back on the entry's own hash: the merge decides whether this entry
@@ -1662,6 +1663,30 @@ fn discard_isolation_marker(remaining: &mut Vec<std::path::PathBuf>) {
     }
 }
 
+/// Adopt a scan already completed on disk when startup capture created the same in-memory
+/// entry before the restore merge ran. Existing in-memory results still win; this only fills
+/// entries that have not completed recognition yet.
+pub(super) fn adopt_restored_barcode_payloads(
+    existing: &mut ClipEntry,
+    restored: &ClipEntry,
+) -> bool {
+    let Some(existing_image) = existing.image.as_mut() else {
+        return false;
+    };
+    let Some(restored_payloads) = restored
+        .image
+        .as_ref()
+        .and_then(|image| image.barcode_payloads.as_ref())
+    else {
+        return false;
+    };
+    if existing_image.barcode_payloads.is_some() {
+        return false;
+    }
+    existing_image.barcode_payloads = Some(restored_payloads.clone());
+    true
+}
+
 /// Merge loaded entries into the in-memory history (dedup by kind, pinned first, trim to
 /// max_entries), then sweep orphans and rewrite so disk and memory agree.
 fn merge_loaded_entries(entries: Vec<ClipEntry>) {
@@ -1688,8 +1713,8 @@ fn merge_loaded_entries(entries: Vec<ClipEntry>) {
         // used to make data entries dedup against each other (None==None), dropping all
         // but the first on every load (orphan cache files were the evidence). File entries
         // dedup by content hash; degenerate entries (hash=0) by source path.
-        let dup = match &entry.image {
-            Some(img) if img.source_path.is_some() => hist.iter().any(|e| {
+        let dup_pos = match &entry.image {
+            Some(img) if img.source_path.is_some() => hist.iter().position(|e| {
                 e.image.as_ref().is_some_and(|i| {
                     i.source_path.is_some()
                         && if img.hash != 0 {
@@ -1699,16 +1724,19 @@ fn merge_loaded_entries(entries: Vec<ClipEntry>) {
                         }
                 })
             }),
-            Some(img) => hist.iter().any(|e| {
+            Some(img) => hist.iter().position(|e| {
                 e.image
                     .as_ref()
                     .is_some_and(|i| i.source_path.is_none() && i.hash == img.hash)
             }),
             None => hist
                 .iter()
-                .any(|e| e.image.is_none() && e.text == entry.text),
+                .position(|e| e.image.is_none() && e.text == entry.text),
         };
-        if dup {
+        if let Some(pos) = dup_pos {
+            if adopt_restored_barcode_payloads(&mut hist[pos], &entry) {
+                history_changed = true;
+            }
             continue;
         }
         // Pinned entries join the top of the pinned block (newest first); the rest append
@@ -2320,6 +2348,40 @@ mod encryption_tests {
         );
     }
 
+    #[test]
+    fn restored_barcode_payloads_fill_only_an_unscanned_duplicate() {
+        let mut existing = image_entry(7);
+        let mut restored = image_entry(7);
+        let payloads = vec!["https://example.com".to_string()];
+        restored.image.as_mut().unwrap().barcode_payloads = Some(payloads.clone());
+
+        assert!(super::adopt_restored_barcode_payloads(
+            &mut existing,
+            &restored
+        ));
+        assert_eq!(
+            existing.image.as_ref().unwrap().barcode_payloads,
+            Some(payloads.clone())
+        );
+        assert!(!super::adopt_restored_barcode_payloads(
+            &mut existing,
+            &restored
+        ));
+
+        let kept = vec!["https://kept.example".to_string()];
+        existing.image.as_mut().unwrap().barcode_payloads = Some(kept.clone());
+        restored.image.as_mut().unwrap().barcode_payloads =
+            Some(vec!["https://new.example".to_string()]);
+        assert!(!super::adopt_restored_barcode_payloads(
+            &mut existing,
+            &restored
+        ));
+        assert_eq!(
+            existing.image.as_ref().unwrap().barcode_payloads,
+            Some(kept)
+        );
+    }
+
     fn clean_disk() {
         let _ = std::fs::remove_file(history_file_path());
         let _ = std::fs::remove_file(legacy_history_file_path());
@@ -2372,6 +2434,7 @@ mod encryption_tests {
                 data_path: clip_image_path(hash),
                 preview_png: Arc::new(Vec::new()),
                 source_path: None,
+                barcode_payloads: None,
             }),
             pinned: false,
             source_app: String::new(),

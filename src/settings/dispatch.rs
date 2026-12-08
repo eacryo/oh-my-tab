@@ -70,6 +70,7 @@ pub(super) enum ControlField {
     MappingEnabled,
     ClipboardEnabled,
     ClipboardPaused,
+    ClipboardRecognizeQrCodes,
     ClipboardClearOnQuit,
     ClipboardSeparateClearAll,
     ClipboardShowSourceApp,
@@ -1145,6 +1146,10 @@ fn apply_control_field(field: ControlField) {
                     let state: isize = msg_send![u.clipboard_paused, state];
                     cfg.clipboard.paused = state == 1;
                 }
+                ControlField::ClipboardRecognizeQrCodes => {
+                    let state: isize = msg_send![u.clipboard_recognize_qr_codes, state];
+                    cfg.clipboard.recognize_qr_codes = state == 1;
+                }
                 ControlField::ClipboardClearOnQuit => {
                     let state: isize = msg_send![u.clipboard_clear_on_quit, state];
                     cfg.clipboard.clear_on_quit = state == 1;
@@ -2026,6 +2031,7 @@ pub(super) unsafe fn update_clipboard_controls_enabled(ui: &SettingsUi) {
     // update_clipboard_delete_dependent_visibility), so it no longer stacks a second condition.
     for &ctrl in &[
         ui.clipboard_paused,
+        ui.clipboard_recognize_qr_codes,
         ui.clipboard_shortcut,
         ui.clipboard_pin_follow,
         ui.clipboard_picker_placement,

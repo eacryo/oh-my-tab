@@ -1080,6 +1080,9 @@ pub struct ClipboardSection {
     // keeps running and advances the changeCount baseline, so nothing copied during the pause is
     // recorded afterwards (see clipboard::set_collection_paused).
     pub paused: bool,
+    // Recognize QR codes in copied images locally with the macOS Vision framework. The payloads
+    // are treated as clipboard content and are never uploaded or logged. Default true.
+    pub recognize_qr_codes: bool,
     // Applications whose copies are never recorded. Matched by bundle identifier against the
     // frontmost app and, when the pasteboard declares one, the copier named by
     // `org.nspasteboard.source`. The built-in list is the default; an explicitly emptied list stays
@@ -1145,6 +1148,7 @@ impl Default for ClipboardSection {
             picker_position_legacy: None,
             pin_follow_selection: true,
             paused: false,
+            recognize_qr_codes: true,
             excluded_apps: default_excluded_apps(),
         }
     }
@@ -2447,6 +2451,8 @@ impl Config {
         // pin_follow_selection and paused are bools, always valid.
         self.clipboard.pin_follow_selection = other.clipboard.pin_follow_selection;
         self.clipboard.paused = other.clipboard.paused;
+        // QR recognition is a bool, always valid.
+        self.clipboard.recognize_qr_codes = other.clipboard.recognize_qr_codes;
         // A list of identifiers has no invalid member to fall back on: take it as written
         // (duplicates are tolerated here and collapsed when the settings page adds an entry).
         self.clipboard.excluded_apps = other.clipboard.excluded_apps.clone();

@@ -5,12 +5,19 @@ use crate::log_info;
 use objc2::runtime::{AnyObject, Sel};
 use objc2::{class, msg_send, sel};
 use std::cell::{BorrowMutError, RefCell, RefMut};
-use std::ffi::{c_char, c_void, CString};
+use std::ffi::{c_char, c_void};
 use std::marker::PhantomData;
 use std::rc::Rc;
 
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
+    pub(crate) fn CFStringCreateWithBytes(
+        alloc: *const c_void,
+        bytes: *const u8,
+        length: isize,
+        encoding: u32,
+        is_external_representation: bool,
+    ) -> *const c_void;
     pub(crate) fn CFStringCreateWithCString(
         alloc: *const c_void,
         c_str: *const c_char,
@@ -107,6 +114,16 @@ extern "C" {
         range: CFRange,
     ) -> *const c_void;
     pub(crate) fn CFStringGetMaximumSizeForEncoding(length: isize, encoding: u32) -> isize;
+    pub(crate) fn CFStringGetBytes(
+        string: *const c_void,
+        range: CFRange,
+        encoding: u32,
+        loss_byte: u8,
+        is_external_representation: bool,
+        buffer: *mut u8,
+        max_buffer_length: isize,
+        used_buffer_length: *mut isize,
+    ) -> isize;
     /// CFString value comparison: 0 when equal (kCFCompareEqualTo).
     pub(crate) fn CFStringCompare(a: *const c_void, b: *const c_void, options: usize) -> isize;
     pub(crate) fn CFUUIDCreateString(alloc: *const c_void, uuid: *const c_void) -> *const c_void;
@@ -768,13 +785,21 @@ pub(crate) unsafe fn enable_cursor_in_background() {
     });
 }
 
-/// Build an NSString from a Rust &str (CFStringCreateWithCString returns +1; caller must release).
+/// Build an NSString from a Rust &str (CFStringCreateWithBytes returns +1; caller must release).
+/// Bytes are passed with an explicit length so embedded NULs survive the bridge and can never
+/// turn a recoverable conversion failure into a Rust panic. The failure log deliberately omits
+/// the string itself: callers pass clipboard contents through this helper.
 pub(crate) fn make_nsstring(s: &str) -> *mut AnyObject {
     unsafe {
-        let c_str = CString::new(s).unwrap();
-        let cf = CFStringCreateWithCString(std::ptr::null(), c_str.as_ptr(), 0x08000100u32);
+        let cf = CFStringCreateWithBytes(
+            std::ptr::null(),
+            s.as_ptr(),
+            s.len() as isize,
+            0x08000100u32,
+            false,
+        );
         if cf.is_null() {
-            log_info!("CFStringCreateWithCString failed for '{}'", s);
+            log_info!("CFStringCreateWithBytes failed while bridging a string");
         }
         cf as *mut AnyObject
     }
@@ -1092,18 +1117,41 @@ pub(crate) fn has_accessibility_permission() -> bool {
     unsafe { AXIsProcessTrusted() }
 }
 
-/// Convert an NSString to a Rust String.
+/// Convert an NSString to a Rust String. CFStringGetBytes uses an explicit character range, so an
+/// embedded NUL is data like any other scalar rather than a terminator that silently truncates the
+/// string (or merges two distinct strings after conversion).
 pub(crate) unsafe fn nsstring_to_rust(ns: *mut AnyObject) -> String {
     if ns.is_null() {
         return String::new();
     }
-    let utf8: *const c_char = msg_send![ns, UTF8String];
-    if utf8.is_null() {
+    let length = CFStringGetLength(ns as *const c_void);
+    if length <= 0 {
         return String::new();
     }
-    std::ffi::CStr::from_ptr(utf8)
-        .to_string_lossy()
-        .into_owned()
+    let max_bytes = CFStringGetMaximumSizeForEncoding(length, 0x08000100u32);
+    if max_bytes <= 0 {
+        return String::new();
+    }
+    let mut bytes = vec![0u8; max_bytes as usize];
+    let mut used = 0isize;
+    let converted = CFStringGetBytes(
+        ns as *const c_void,
+        CFRange {
+            location: 0,
+            length,
+        },
+        0x08000100u32,
+        0,
+        false,
+        bytes.as_mut_ptr(),
+        max_bytes,
+        &mut used,
+    );
+    if converted != length || used < 0 {
+        return String::new();
+    }
+    bytes.truncate(used as usize);
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 /// The NSRunningApplication's localizedName (canonical UTF-8; empty = failure). Shared by the
@@ -2039,6 +2087,23 @@ mod dynamic_class_tests {
             1,
             "the pool must drain while a panic unwinds"
         );
+    }
+}
+
+#[cfg(test)]
+mod string_bridge_tests {
+    use super::{make_nsstring, nsstring_to_rust, CFRelease};
+    use std::ffi::c_void;
+
+    #[test]
+    fn nsstring_round_trip_preserves_embedded_nul_bytes() {
+        let original = "abc\u{0}def";
+        unsafe {
+            let ns = make_nsstring(original);
+            assert!(!ns.is_null());
+            assert_eq!(nsstring_to_rust(ns), original);
+            CFRelease(ns as *const c_void);
+        }
     }
 }
 

@@ -165,6 +165,7 @@ pub(crate) unsafe fn headless_settings_ui() -> SettingsUi {
         clipboard_pin_follow: std::ptr::null_mut(),
         clipboard_picker_placement: std::ptr::null_mut(),
         clipboard_paused: std::ptr::null_mut(),
+        clipboard_recognize_qr_codes: std::ptr::null_mut(),
         clipboard_excluded_remove: Vec::new(),
         clipboard_excluded_add: std::ptr::null_mut(),
         clipboard_excluded_candidates: Vec::new(),

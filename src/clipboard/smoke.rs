@@ -96,6 +96,27 @@ unsafe fn date_heading_clear_button_count(container: *mut AnyObject) -> usize {
     buttons
 }
 
+/// The tags of every QR badge currently materialized in the row container. Counting the live
+/// view tree (rather than the row bookkeeping) is the regression check for duplicated or stale
+/// badges: a badge that escaped row teardown is still visible here.
+unsafe fn barcode_badge_tags(container: *mut AnyObject) -> Vec<isize> {
+    let subviews: *mut AnyObject = msg_send![container, subviews];
+    let count: usize = msg_send![subviews, count];
+    let mut tags = Vec::new();
+    for index in 0..count {
+        let view: *mut AnyObject = msg_send![subviews, objectAtIndex: index as isize];
+        let responds: bool = msg_send![view, respondsToSelector: sel!(action)];
+        if !responds {
+            continue;
+        }
+        let action: Sel = msg_send![view, action];
+        if action == sel!(showBarcodeDetails:) {
+            tags.push(msg_send![view, tag]);
+        }
+    }
+    tags
+}
+
 /// Detail and list belong to the same visible panel. Read their actual AppKit ownership and
 /// frames so the smoke catches a detached detail or a desktop layout that hides the list.
 unsafe fn assert_detail_uses_picker_panel() {
@@ -287,6 +308,14 @@ pub(crate) fn smoke_runner() -> bool {
         0x16, 0x6B, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
     ];
     let tiny_hash = fnv1a64(TINY_PNG);
+    let tiny_image_entry = |barcode_payloads: Option<Vec<String>>| ImageEntry {
+        uti: NSPASTEBOARD_TYPE_PNG.to_string(),
+        hash: tiny_hash,
+        data_path: clip_image_path(tiny_hash),
+        preview_png: Arc::new(TINY_PNG.to_vec()),
+        source_path: None,
+        barcode_payloads,
+    };
     {
         let mut hist = CLIP_HISTORY.lock().unwrap();
         // Inject 12 entries: more than the visible rows (10), covering the scroll-document
@@ -323,13 +352,7 @@ pub(crate) fn smoke_runner() -> bool {
         // An image entry: written into the cache dir and referenced, covering the thumbnail
         // render/cleanup paths.
         let _ = cache_write_image(tiny_hash, TINY_PNG);
-        let tiny = ImageEntry {
-            uti: NSPASTEBOARD_TYPE_PNG.to_string(),
-            hash: tiny_hash,
-            data_path: clip_image_path(tiny_hash),
-            preview_png: Arc::new(TINY_PNG.to_vec()),
-            source_path: None,
-        };
+        let tiny = tiny_image_entry(Some(vec!["https://example.com/qr-smoke".to_string()]));
         record_image(&mut hist, &tiny, "Safari", "com.apple.Safari", 50);
         // Re-copying the same image: the content-hash dedup keeps the history from growing
         // (exercises image dedup).
@@ -339,9 +362,33 @@ pub(crate) fn smoke_runner() -> bool {
     }
     show_picker();
     hide_picker();
-    // Second show: rebuild_rows removes the old rows first (the former UAF path).
+    // Second show: rebuild_rows removes the old rows first (the former UAF path). The QR badge
+    // count is read from the live container, so a badge left behind by row cleanup would be a
+    // visible duplicate here rather than an invisible bookkeeping mismatch.
     show_picker();
     unsafe {
+        let container = (*PICKER_CONTAINER.lock().unwrap())
+            .expect("picker container")
+            .0;
+        assert_eq!(
+            barcode_badge_tags(container),
+            vec![0],
+            "exactly one QR badge must survive a hide/show rebuild"
+        );
+        *CLIP_FILTER.lock().unwrap() = ClipFilter::Image;
+        rebuild_rows();
+        assert_eq!(
+            barcode_badge_tags(container),
+            vec![0],
+            "filtering to images must rebuild exactly one QR badge"
+        );
+        *CLIP_FILTER.lock().unwrap() = ClipFilter::All;
+        rebuild_rows();
+        assert_eq!(
+            barcode_badge_tags(container),
+            vec![0],
+            "restoring the unfiltered list must not duplicate the QR badge"
+        );
         let window = (*PICKER_WINDOW.lock().unwrap()).expect("picker window after show");
         let original_frame = crate::glass::panel_frame_of(window.0);
         let original_appearance = CONFIG.read().unwrap().appearance.clone();
@@ -2638,6 +2685,96 @@ pub(crate) fn smoke_runner() -> bool {
             }
         }
     }
+    // QR badge lifecycle under virtualization and row deletion. These fixtures intentionally
+    // replace the smoke history near the end: scrolling far enough must unmaterialize the QR row
+    // without leaving its badge behind, and deleting the row above it in a fully materialized
+    // small list must retag the surviving badge rather than leaving it bound to the deleted row.
+    unsafe {
+        let container = (*PICKER_CONTAINER.lock().unwrap())
+            .expect("picker container")
+            .0;
+        {
+            let mut hist = CLIP_HISTORY.lock().unwrap();
+            hist.clear();
+            for index in 0..48 {
+                record_text(
+                    &mut hist,
+                    &format!("qr virtualization filler {index:02}"),
+                    "Ghostty",
+                    "com.mitchellh.ghostty",
+                    80,
+                );
+            }
+            let tiny = tiny_image_entry(Some(vec!["https://example.com/qr-smoke".to_string()]));
+            record_image(&mut hist, &tiny, "Safari", "com.apple.Safari", 80);
+        }
+        clear_search();
+        *CLIP_FILTER.lock().unwrap() = ClipFilter::All;
+        rebuild_rows();
+        assert_eq!(barcode_badge_tags(container), vec![0]);
+        let document_h: f64 = {
+            let frame: NSRect = msg_send![container, frame];
+            frame.size.height
+        };
+        let clip: *mut AnyObject = msg_send![container, superview];
+        let clip_h: f64 = {
+            let bounds: NSRect = msg_send![clip, bounds];
+            bounds.size.height
+        };
+        let bottom = (document_h - clip_h).max(0.0);
+        let _: () = msg_send![container, scrollPoint: NSPoint::new(0.0, bottom)];
+        detail::sync_visible_rows();
+        assert!(
+            barcode_badge_tags(container).is_empty(),
+            "scrolling the QR row out of the overscan must remove its badge with the row"
+        );
+        let _: () = msg_send![container, scrollPoint: NSPoint::new(0.0, 0.0)];
+        detail::sync_visible_rows();
+        assert_eq!(
+            barcode_badge_tags(container),
+            vec![0],
+            "scrolling back must materialize exactly one badge again"
+        );
+
+        {
+            let mut hist = CLIP_HISTORY.lock().unwrap();
+            hist.clear();
+            record_text(
+                &mut hist,
+                "below the qr row",
+                "Ghostty",
+                "com.mitchellh.ghostty",
+                80,
+            );
+            let tiny = tiny_image_entry(Some(vec!["https://example.com/qr-smoke".to_string()]));
+            record_image(&mut hist, &tiny, "Safari", "com.apple.Safari", 80);
+            record_text(
+                &mut hist,
+                "temporary row before the qr row",
+                "Ghostty",
+                "com.mitchellh.ghostty",
+                80,
+            );
+        }
+        rebuild_rows();
+        assert_eq!(
+            barcode_badge_tags(container),
+            vec![1],
+            "the QR row starts below the temporary row"
+        );
+        let first_row = row_view_for_display_index(0).expect("the temporary row is materialized");
+        delete_entry_cb(
+            row_target() as *mut c_void,
+            sel!(deleteEntry:),
+            first_row.del.0 as *mut c_void,
+        );
+        assert_eq!(
+            barcode_badge_tags(container),
+            vec![0],
+            "deleting the row above must move exactly one badge to display row zero"
+        );
+    }
+
     // Empty-state placement: the hint's vertical center and the document height are derived from
     // the live viewport, but the row cache key carries no geometry and the clear actions rebuild in
     // place without resizing the panel. Reproduces the reported "empty picker with no hint and a
