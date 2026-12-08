@@ -2913,9 +2913,8 @@ unsafe fn create_row_views(
         };
         let badge_h = 18.0;
         let badge_w = localized_string_width(&title, crate::theme::FONT_CAPTION) + 12.0;
-        let content_btn_h = content_h - ROW_PAD_TOP - ROW_PAD_BOT;
         let badge_x = content_x + content_w - badge_w - 4.0;
-        let badge_y = content_y + ROW_PAD_TOP + content_btn_h - badge_h - 4.0;
+        let badge_y = row_barcode_badge_y(content_y, row_h, badge_h);
         let badge = make_action_button(
             &title,
             sel!(showBarcodeDetails:),
@@ -3022,6 +3021,14 @@ unsafe fn create_row_views(
         pin: ObjPtr::new(pin_btn),
         del: ObjPtr::new(del_btn),
     }
+}
+
+/// The QR badge shares the row actions' visual centre. It is not part of the image preview even
+/// though it describes the image: horizontally it lives in the trailing control cluster, so
+/// bottom-aligning it to the tall image content makes it visibly sag below the detail/pin/delete
+/// buttons beside it.
+pub(super) fn row_barcode_badge_y(content_y: f64, row_h: f64, badge_h: f64) -> f64 {
+    content_y + (row_h - badge_h) / 2.0
 }
 
 /// Remove one row's views from the container (the bar is a tile subview and goes with it, and the
@@ -3827,9 +3834,8 @@ unsafe fn try_delete_picker_row_incremental(idx: usize) -> bool {
         }
         if let Some(badge) = view.barcode_badge {
             let frame: NSRect = msg_send![badge.0, frame];
-            let content_btn_h = row_h - ROW_PAD_TOP - ROW_PAD_BOT;
             let badge_x = content_x + content_w - frame.size.width - 4.0;
-            let badge_y = content_y + ROW_PAD_TOP + content_btn_h - frame.size.height - 4.0;
+            let badge_y = row_barcode_badge_y(content_y, row_h, frame.size.height);
             let _: () = msg_send![badge.0, setFrame: NSRect::new(
                 NSPoint::new(badge_x, badge_y),
                 frame.size
@@ -5927,6 +5933,22 @@ mod tests {
             source_app: String::new(),
             source_key: String::new(),
             copied_at: None,
+        }
+    }
+
+    #[test]
+    fn the_row_qr_badge_shares_the_action_buttons_vertical_center() {
+        for row_h in [40.0, 56.0, 76.0] {
+            let content_y = 113.0;
+            let badge_h = 18.0;
+            let badge_y = row_barcode_badge_y(content_y, row_h, badge_h);
+            let action_y = content_y + (row_h - ACTION_H) / 2.0;
+            let badge_center = badge_y + badge_h / 2.0;
+            let action_center = action_y + ACTION_H / 2.0;
+            assert!(
+                (badge_center - action_center).abs() < 1e-9,
+                "row_h={row_h}: badge center {badge_center}, action center {action_center}"
+            );
         }
     }
 
