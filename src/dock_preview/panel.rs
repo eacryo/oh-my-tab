@@ -609,6 +609,34 @@ pub(crate) fn item_window(pid: i32, wid: u32) -> Option<PreviewWindow> {
         })
 }
 
+/// Whether a click's target is still an activatable item of the same panel generation: the content
+/// is exactly what the click resolved under, and the item is not mid-close. Both facts are read
+/// under the one lock, so a commit never acts on rows the user no longer sees.
+pub(crate) fn item_activatable(request: u64, pid: i32, wid: u32) -> bool {
+    let Ok(slot) = PANEL.lock() else {
+        return false;
+    };
+    let Some(state) = slot.as_ref() else {
+        return false;
+    };
+    if state.request != request {
+        return false;
+    }
+    state
+        .cards
+        .iter()
+        .find(|card| card.window.pid == pid && card.window.wid == wid)
+        .map(|card| !card.close_pending)
+        .or_else(|| {
+            state
+                .rows
+                .iter()
+                .find(|row| row.window.pid == pid && row.window.wid == wid)
+                .map(|row| !row.close_pending)
+        })
+        .unwrap_or(false)
+}
+
 /// A close was requested and the worker is about to ask the target's Accessibility API. The item
 /// stops taking clicks immediately; an accepted close removes it (`commit_close_if_pending`).
 ///

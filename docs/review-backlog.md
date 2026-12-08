@@ -795,3 +795,11 @@ Gate: `scripts/gate.sh --offline` -> 75 (INCOMPLETE), six headless tiers PASSED.
 - **零模糊开发对照会被 owned-blur 层数断言误报**（clear-hud 轮，R2 LOW，2026-12-01，**延后**：诊断路径）。`--glass-blur=0` 是合法的 no-blur 对照，`apply_blur_underlay` 会有意移除命名层；但剪贴板冒烟和 HUD 的 Backdrop 检查目前固定期望一层，因此强制 `--panel-material=backdrop --glass-blur=0` 这类开发对照会被误判。
   **为什么延后：** 这只影响显式开发对照，不影响任何 shipped 材质路径；正确修法是让每条断言读取该材质实际生效的半径，零半径期望零层、正半径期望一层。它不是本轮功能路径的准入证据。
   **重新审视的触发条件：** 下一次改动 owned-blur 开发对照、`--glass-blur` 语义或这两处冒烟时，按实际生效半径分层断言。
+
+- **Dock 预览点击提交：smoke 未在抬窗边界断言精确的 pid/wid**（dock-preview-click 轮，R1 MEDIUM，2026-12-08，**延后**：测试仪器）。`smoke_click_commit_follows_panel_generation` 把合成 wid=900_001 的校验成功结果送进生产 `drain_activate_results`，提交路径会调用真实的 `overlay::activate_and_raise`（对不存在的窗口静默失败）。用例断言的是提交标记、restore 队列和面板关闭，删掉抬窗调用也能通过。在抬窗边界捕获并断言精确 pid/wid 需要给生产抬窗路径加注入钩子——这正是评审预算警告的"为测试仪器泛化协议"的尾部工作。
+  **为什么延后：** 提交决策本身（代次匹配、行存在、非关闭中）已由该用例断言；抬窗路径本身是 `overlay::activate_and_raise`，被切换器卡片共用且有其自有覆盖。用户级"点击后焦点真的落在所选窗口"属于获授权 M2 的真实窗口场景，不是合成 smoke 的职责。
+  **重新审视的触发条件：** 下一次改动 `overlay::activate_and_raise` 的调用契约或 dock-preview 点击提交路径时；或为 M2 e2e（scripts/e2e/dock-preview.sh）补真实"扫邻居图标再点卡片"场景时。
+
+- **Dock 预览点击提交：两次点击乱序结果的 drain 级断言矩阵**（dock-preview-click 轮，R1 MEDIUM，2026-12-08，**延后**：测试仪器）。评审建议交错投递两次点击的结果，验证"旧结果无法提交或取走恢复、最新失败只重排一次、最新成功后迟到结果无法重新排入"。转移语义本身已有 M1 单测（`a_newer_click_adopts_the_restores_an_older_click_parked`）直接覆盖 park/unpark 所有权；drain 级矩阵主要防的是分支顺序回归。
+  **为什么延后：** 矩阵的每个用例都要构造"两次点击都暂停了 peek"的面板状态并精确控制结果到达顺序，投入与其防的回归（分支顺序被人为改错）不成比例；分支顺序本身由代码注释固定。
+  **重新审视的触发条件：** 下一次改动 `drain_activate_results` 分支结构或 park/unpark 所有权规则时，补"新点击失败后迟到旧结果不得重排 restore"的 drain 级断言。

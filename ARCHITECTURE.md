@@ -225,9 +225,13 @@ front after each peek so it stays visible over the window it just raised.
   observer's events, runs one 50ms tick (open delay, close grace, pointer zone, collector results),
   and keeps two generations — the observer session and the per-hover request. Collection, capture
   fills and animation completions are validated against those generations before they may touch the
-  panel. Close results are the deliberate exception: they are validated against the generation
-  stored in the visible panel, because brushing a neighbour tile allocates a replacement hover
-  request while the current panel intentionally stays on screen. The peek adds a third: its raise
+  panel. Close and activation-click results are the deliberate exception: they are validated
+  against the generation stored in the visible panel, because brushing a neighbour tile allocates a
+  replacement hover request while the current panel intentionally stays on screen — and the click's
+  generation is resolved under the panel lock with the row itself, so it names exactly the content
+  the user saw. At commit the click re-checks under one panel read that the row is still there and
+  not mid-close, since the worker's identity/presence validation can only cover the time before it
+  answered. The peek adds a third: its raise
   runs on a worker and a fourth
   (`PEEK_GENERATION`) invalidates a raise whose peek was restored, replaced or forgotten meanwhile.
   The origin the peek took the front from is sampled on the main thread BEFORE that worker starts,

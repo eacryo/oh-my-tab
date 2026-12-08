@@ -720,9 +720,20 @@ fn drain_activate_results() {
         std::mem::take(&mut *queue)
     };
     for (request, intent, pid, wid, ok, minimized, other_desktop) in results {
-        if !decisions::event_is_current(request, REQUEST.load(Ordering::Acquire))
-            || panel::current_request() != Some(request)
-        {
+        // A click belongs to the PANEL's content generation alone: `hit_target` resolved the row
+        // under the panel lock, so the generation names exactly the content the user saw. The
+        // global hover epoch is deliberately NOT part of this check -- brushing a neighbour tile
+        // allocates one while this panel intentionally stays on screen (and the cancelled open
+        // never produces anything, yet the bump is irreversible), so counting it invalidated every
+        // click that crossed another icon on its way up to the cards. A hide zeroes the panel's
+        // generation and a replacement shows under a fresh one, so the panel generation alone
+        // retires every click whose panel is really gone. Close results already commit by this
+        // same rule (`smoke_close_results_follow_panel_generation`).
+        let panel_request = panel::current_request();
+        if panel_request != Some(request) {
+            log_debug!(
+                "[dock-preview] click intent {intent} pid={pid} wid={wid} rejected: the panel generation moved on (click request {request}, panel {panel_request:?})"
+            );
             // The hover or panel this click belonged to is gone: the parked restore comes back
             // (unless a later click already decided the front), so a window the peek raised cannot
             // be left in front with nobody to answer for it.
@@ -745,6 +756,16 @@ fn drain_activate_results() {
             log_debug!("[dock-preview] activation target not confirmed; not raising");
             // The user's click did not land, so nothing supersedes the peek's own restore: put the
             // parked request back and let it apply under the usual ownership rules.
+            requeue_paused_restores(unpark_restores(intent));
+            continue;
+        }
+        if !panel::item_activatable(request, pid, wid) {
+            // The generation still matches, but the row itself is gone or mid-close: the window is
+            // already leaving, so activating it cannot be what the user wants. The click did not
+            // land, and the parked restore goes back under the usual rules.
+            log_debug!(
+                "[dock-preview] activation target pid={pid} wid={wid} is gone or mid-close at commit; not raising"
+            );
             requeue_paused_restores(unpark_restores(intent));
             continue;
         }
@@ -2291,10 +2312,12 @@ fn park_restores(intent: u64, restores: Vec<PeekRestore>) {
     // request would be orphaned the moment its result is skipped for being superseded, and a window
     // the peek raised could stay in front with nobody to answer for it.
     parked.retain_mut(|(parked_intent, _)| {
+        // The transfer is the point: an older click's restore is re-tagged to this intent, not
+        // dropped. Dropping it here orphaned the restore the moment the older result was skipped
+        // as superseded, and a failed newer validation then had nothing left to put back.
         if *parked_intent < intent {
-            return false;
+            *parked_intent = intent;
         }
-        *parked_intent = intent;
         true
     });
     parked.extend(restores.into_iter().map(|restore| (intent, restore)));
@@ -4496,6 +4519,7 @@ fn smoke_list_mode() -> Result<u32, SmokeFailure> {
     checks += smoke_wrapped_rows()?;
     checks += smoke_tooltip_cases()?;
     checks += smoke_close_results_follow_panel_generation()?;
+    checks += smoke_click_commit_follows_panel_generation()?;
     checks += smoke_close_empty_preserves_next_hover()?;
     SMOKE_ROOM_H.store(false, Ordering::Release);
     hide_panel();
@@ -4782,6 +4806,167 @@ fn deliver_close_outcome_for_smoke(request: u64, pid: i32, wid: u32, accepted: b
         accepted,
     });
     drain_close_results();
+}
+
+/// Publish a controlled activation result through the same queue and drain entry the worker uses.
+/// The validation itself is not what is under test here -- the commit decision after it is.
+fn deliver_activation_result_for_smoke(request: u64, intent: u64, pid: i32, wid: u32, ok: bool) {
+    ACTIVATE_RESULTS
+        .lock()
+        .unwrap()
+        .push((request, intent, pid, wid, ok, false, false));
+    drain_activate_results();
+}
+
+/// A parked restore the smoke controls end to end: the peek machinery is not what the click cases
+/// assert, only what a click outcome does to the restore it suspended.
+fn smoke_parked_restore(origin: i32) -> PeekRestore {
+    PeekRestore {
+        tried_in_this_callback: false,
+        peeked: PeekTarget { pid: 10, wid: 11 },
+        origin,
+        focused_window: None,
+        underlay: None,
+        underlay_started_at: None,
+        underlay_settled_at: None,
+        target_was_front: false,
+        requested_at: Instant::now(),
+    }
+}
+
+/// Activation results commit by the same rule as close results: the PANEL's generation, never the
+/// global hover epoch. Brushing a neighbour tile allocates an epoch while the panel intentionally
+/// stays on screen; a click that then commits must activate its window rather than requeue the
+/// parked restore and drag the front back to the peek's origin -- the exact failure this case
+/// reproduces. The counterfactual half proves a click whose panel really is gone still requeues.
+fn smoke_click_commit_follows_panel_generation() -> Result<u32, SmokeFailure> {
+    let mut checks = 0;
+    let titles = ["click generation one", "click generation two"];
+    if !dev_show_windows(&titles, DockEdge::Bottom) {
+        return Err(SmokeFailure::Failed(
+            "the panel did not open for the click-generation case".into(),
+        ));
+    }
+    pump(Duration::from_millis(120));
+    let pid = std::process::id() as i32;
+    let request = close_smoke_request()?;
+
+    // The neighbour brush: an epoch is allocated and then cancelled, exactly the sequence that
+    // used to invalidate every click on the kept panel.
+    let screen = primary_screen_bounds_cg();
+    let epoch_before = REQUEST.load(Ordering::Acquire);
+    deliver_dock_selection_for_smoke(smoke_neighbour_selection(
+        pid,
+        Rect::new(screen.x + 20.0, screen.max_y() - 56.0, 44.0, 56.0),
+    ))?;
+    if PENDING_OPEN.lock().unwrap().is_none() {
+        return Err(SmokeFailure::Failed(
+            "the neighbour hover did not allocate a pending open".into(),
+        ));
+    }
+    deliver_dock_selection_for_smoke(Selection::None)?;
+    if PENDING_OPEN.lock().unwrap().is_some() {
+        return Err(SmokeFailure::Failed(
+            "the cancelled neighbour hover kept its pending open".into(),
+        ));
+    }
+    if REQUEST.load(Ordering::Acquire) <= epoch_before {
+        return Err(SmokeFailure::Failed(
+            "the neighbour brush did not advance the global epoch the case depends on".into(),
+        ));
+    }
+    if panel::current_request() != Some(request) {
+        return Err(SmokeFailure::Failed(
+            "the neighbour brush replaced the panel it is supposed to keep".into(),
+        ));
+    }
+    checks += 1;
+
+    // The click commits even though the global epoch moved on: the restore is retired, not
+    // requeued, and the panel closes the way a real choice closes it.
+    let intent = next_click_intent();
+    park_restores(intent, vec![smoke_parked_restore(pid)]);
+    deliver_activation_result_for_smoke(request, intent, pid, 900_001, true);
+    if CLICK_COMMITTED.load(Ordering::Acquire) != intent {
+        return Err(SmokeFailure::Failed(
+            "a click on the kept panel did not commit after a neighbour hover".into(),
+        ));
+    }
+    if !PARKED_RESTORES.lock().unwrap().is_empty()
+        || !PEEK_RESTORES_READY.lock().unwrap().is_empty()
+    {
+        return Err(SmokeFailure::Failed(
+            "the committed click left its restore parked or requeued".into(),
+        ));
+    }
+    if panel::is_visible() {
+        return Err(SmokeFailure::Failed(
+            "the committed click did not close the panel".into(),
+        ));
+    }
+    checks += 1;
+
+    // The counterfactual: a click whose panel really is gone still owes the peek its restore.
+    if !dev_show_windows(&titles, DockEdge::Bottom) {
+        return Err(SmokeFailure::Failed(
+            "the panel did not reopen for the stale-click case".into(),
+        ));
+    }
+    pump(Duration::from_millis(120));
+    let stale_request = request;
+    if panel::current_request() == Some(stale_request) {
+        return Err(SmokeFailure::Failed(
+            "the reopened panel kept the generation the stale case needs retired".into(),
+        ));
+    }
+    let stale_intent = next_click_intent();
+    park_restores(stale_intent, vec![smoke_parked_restore(pid)]);
+    deliver_activation_result_for_smoke(stale_request, stale_intent, pid, 900_001, true);
+    if CLICK_COMMITTED.load(Ordering::Acquire) == stale_intent {
+        return Err(SmokeFailure::Failed(
+            "a click on a retired panel generation committed".into(),
+        ));
+    }
+    if PEEK_RESTORES_READY.lock().unwrap().len() != 1 {
+        return Err(SmokeFailure::Failed(format!(
+            "the stale click did not requeue its restore ({} queued)",
+            PEEK_RESTORES_READY.lock().unwrap().len()
+        )));
+    }
+    checks += 1;
+    // The stale case's requeued restore has proven its point: the mid-close case counts the queue
+    // from empty, and nothing drains it between the two deliveries.
+    PEEK_RESTORES_READY.lock().unwrap().clear();
+
+    // Same generation, but the row itself is mid-close: the commit must refuse it, because the
+    // window is already leaving. The click did not land, so the restore is requeued here as well.
+    let current = close_smoke_request()?;
+    if !panel::begin_close_pending(pid, 900_001) {
+        return Err(SmokeFailure::Failed(
+            "the mid-close row would not arm for the click case".into(),
+        ));
+    }
+    let closing_intent = next_click_intent();
+    park_restores(closing_intent, vec![smoke_parked_restore(pid)]);
+    deliver_activation_result_for_smoke(current, closing_intent, pid, 900_001, true);
+    if CLICK_COMMITTED.load(Ordering::Acquire) == closing_intent {
+        return Err(SmokeFailure::Failed(
+            "a click on a mid-close row committed".into(),
+        ));
+    }
+    if PEEK_RESTORES_READY.lock().unwrap().len() != 1 {
+        return Err(SmokeFailure::Failed(format!(
+            "the mid-close click did not requeue its restore ({} queued)",
+            PEEK_RESTORES_READY.lock().unwrap().len()
+        )));
+    }
+    checks += 1;
+    panel::cancel_close_if_pending(current, pid, 900_001);
+    panel::flush_records();
+    PEEK_RESTORES_READY.lock().unwrap().clear();
+    PARKED_RESTORES.lock().unwrap().clear();
+    hide_panel();
+    Ok(checks)
 }
 
 /// Close results belong to the panel generation that started them, not to the global hover epoch:
@@ -5761,6 +5946,52 @@ mod tests {
         let unknown_zero = scan(Vec::new(), true);
         assert!(!ax_window_scan_complete(Some(&unknown_zero)));
         assert!(!ax_window_scan_complete(None));
+    }
+
+    #[test]
+    fn a_newer_click_adopts_the_restores_an_older_click_parked() {
+        use super::{
+            park_restores, unpark_restores, PeekRestore, CLICK_COMMITTED, PARKED_RESTORES,
+        };
+        use std::time::Instant;
+
+        fn restore(origin: i32) -> PeekRestore {
+            PeekRestore {
+                tried_in_this_callback: false,
+                peeked: super::PeekTarget { pid: 10, wid: 11 },
+                origin,
+                focused_window: None,
+                underlay: None,
+                underlay_started_at: None,
+                underlay_settled_at: None,
+                target_was_front: false,
+                requested_at: Instant::now(),
+            }
+        }
+
+        // The regression: the first click parks the only restore its paused peek owes, and the
+        // second click pauses nothing of its own because the peek is already apart. The newer
+        // click must take the older one's restores over, so its own failed validation still has
+        // them to put back. Dropping them instead (the bug) orphaned the restore the moment the
+        // older result was skipped as superseded, and the peeked window stayed in front.
+        park_restores(1, vec![restore(100)]);
+        park_restores(2, Vec::new());
+        assert!(
+            unpark_restores(1).is_empty(),
+            "the older intent no longer owns the restore"
+        );
+        let adopted = unpark_restores(2);
+        assert_eq!(adopted.len(), 1, "the newer click adopted the restore");
+        assert_eq!(adopted[0].origin, 100);
+
+        // A click older than a committed one still drops on the way in: its restore would undo a
+        // switch the user already made.
+        CLICK_COMMITTED.store(5, std::sync::atomic::Ordering::Release);
+        park_restores(3, vec![restore(200)]);
+        assert!(PARKED_RESTORES.lock().unwrap().is_empty());
+        assert!(unpark_restores(3).is_empty());
+        CLICK_COMMITTED.store(0, std::sync::atomic::Ordering::Release);
+        PARKED_RESTORES.lock().unwrap().clear();
     }
 }
 
