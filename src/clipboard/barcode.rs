@@ -194,6 +194,52 @@ fn barcode_scan_already_completed(hash: u64) -> bool {
     })
 }
 
+/// The recognized payloads the feature switch currently allows the UI to use. Stored scans stay
+/// in the entry, but a disabled feature neither derives new affordances nor exposes their text.
+pub(super) fn enabled_barcode_payloads(image: &ImageEntry, enabled: bool) -> Option<&[String]> {
+    if !enabled {
+        return None;
+    }
+    image
+        .barcode_payloads
+        .as_deref()
+        .filter(|payloads| !payloads.is_empty())
+}
+
+pub(super) fn visible_barcode_payloads(image: &ImageEntry) -> Option<&[String]> {
+    enabled_barcode_payloads(image, recognize_qr_codes())
+}
+
+/// Join payloads for the row's single-line text column. Payloads themselves may be multi-line
+/// (vCard, Wi-Fi, calendar), and a line break inside one must not become a second row paragraph.
+fn barcode_row_text_for_payloads(payloads: &[String]) -> String {
+    payloads
+        .iter()
+        .map(|payload| {
+            payload
+                .chars()
+                .map(|ch| if ch == '\r' || ch == '\n' { ' ' } else { ch })
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+/// The single-line form of the recognized payloads shown beside an image row's thumbnail.
+pub(super) fn barcode_row_text(entry: &ClipEntry) -> Option<String> {
+    let payloads = entry.image.as_ref().and_then(visible_barcode_payloads)?;
+    Some(barcode_row_text_for_payloads(payloads))
+}
+
+/// The row badge's compact count label.
+pub(super) fn barcode_count_title(count: usize) -> String {
+    if count == 1 {
+        "QR".to_string()
+    } else {
+        format!("QR×{count}")
+    }
+}
+
 fn barcode_scan_inflight_key(
     hash: u64,
     generation: u64,
@@ -408,7 +454,12 @@ pub(super) extern "C" fn barcode_scan_ready(
         if changed {
             bump_history_revision();
             save_history();
-            schedule_picker_refresh();
+            // A payload can make the row newly match the active search and insert it above the
+            // selection. Rebuild by entry identity here; a numeric clamp would make Enter or
+            // Backspace address the inserted row while detail still shows the old one.
+            if PICKER_VISIBLE.load(Ordering::SeqCst) && PICKER_WINDOW.lock().unwrap().is_some() {
+                unsafe { detail::rebuild_rows_preserving_selection() };
+            }
             let rendered_entry = super::picker::detail_rendered_entry();
             let entry_to_refresh = {
                 let history = CLIP_HISTORY.lock().unwrap();
@@ -802,6 +853,41 @@ mod tests {
         assert_eq!(network.security, "WPA");
         assert_eq!(network.password.as_deref(), Some("pa:ss;word"));
         assert_eq!(wifi.payload, "WIFI:S:Home\\;Net;T:WPA;P:pa\\:ss\\;word;;");
+    }
+
+    #[test]
+    fn enabled_barcode_payloads_follow_the_switch_and_ignore_empty_scans() {
+        let image = |payloads: Option<Vec<String>>| ImageEntry {
+            uti: "public.png".to_string(),
+            hash: 7,
+            data_path: std::path::PathBuf::new(),
+            preview_png: Arc::new(vec![1]),
+            source_path: None,
+            barcode_payloads: payloads,
+        };
+        let scanned = image(Some(vec!["https://example.com".to_string()]));
+        assert_eq!(
+            enabled_barcode_payloads(&scanned, true),
+            Some(&["https://example.com".to_string()][..])
+        );
+        assert_eq!(enabled_barcode_payloads(&scanned, false), None);
+        assert_eq!(
+            enabled_barcode_payloads(&image(Some(Vec::new())), true),
+            None
+        );
+        assert_eq!(enabled_barcode_payloads(&image(None), true), None);
+    }
+
+    #[test]
+    fn barcode_row_text_flattens_multiline_payloads_before_joining() {
+        let payloads = vec![
+            "BEGIN:VCARD\nFN:Ada\r\nEND:VCARD".to_string(),
+            "https://example.com".to_string(),
+        ];
+        assert_eq!(
+            barcode_row_text_for_payloads(&payloads),
+            "BEGIN:VCARD FN:Ada  END:VCARD · https://example.com"
+        );
     }
 
     #[test]

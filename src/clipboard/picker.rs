@@ -1101,6 +1101,11 @@ pub(super) fn detail_rendered_entry() -> Option<ClipEntry> {
     DETAIL_RENDERED_ENTRY.lock().unwrap().clone()
 }
 
+#[cfg(test)]
+pub(super) fn set_detail_rendered_entry_for_test(entry: Option<ClipEntry>) {
+    set_detail_rendered_entry(entry);
+}
+
 /// panel never becomes key so orderOut fires no resign-key notification, but the
 /// pointer-outside-the-lock discipline is kept anyway).
 pub(super) fn hide_detail() {
@@ -1791,6 +1796,31 @@ unsafe fn add_save_as_action(content: *mut AnyObject, is_image: bool) -> DetailA
     }
 }
 
+/// Resolve a logical filtered row in live history. Prefer the identity captured with the
+/// filtered list: after an insertion, the numeric history indices in `filtered` can point at a
+/// newer row until the picker rebuilds. The numeric path remains only as a compatibility fallback
+/// for tests or transitional state that never populated the snapshots.
+pub(super) fn filtered_entry_at(display_index: usize) -> Option<(usize, ClipEntry)> {
+    let (identity, mapped) = with_clipboard_ui(|ui| {
+        (
+            ui.filtered_row_entries.get(display_index).cloned(),
+            ui.filtered.get(display_index).copied(),
+        )
+    });
+    let history = CLIP_HISTORY.lock().unwrap();
+    if let Some(identity) = identity {
+        return history
+            .iter()
+            .position(|entry| same_clip_entry_identity(entry, &identity))
+            .map(|history_index| (history_index, history[history_index].clone()));
+    }
+    let history_index = mapped?;
+    history
+        .get(history_index)
+        .cloned()
+        .map(|entry| (history_index, entry))
+}
+
 /// Select the entry the detail follows, or `None` when nothing is selected (search-field focus)
 /// or the list is empty.
 pub(super) fn selected_detail_entry() -> Option<ClipEntry> {
@@ -1798,9 +1828,28 @@ pub(super) fn selected_detail_entry() -> Option<ClipEntry> {
     if sel == NO_SELECTION {
         return None;
     }
-    let h_idx = mapped_index(sel)?;
+    filtered_entry_at(sel).map(|(_, entry)| entry)
+}
+
+/// Resolve the selected filtered-row identity in a history slice the caller already holds.
+pub(super) fn selected_filtered_entry_in_history(history: &[ClipEntry]) -> Option<ClipEntry> {
+    let sel = picker_selection();
+    if sel == NO_SELECTION {
+        return None;
+    }
+    let selected = with_clipboard_ui(|ui| ui.filtered_row_entries.get(sel).cloned())?;
+    history
+        .iter()
+        .find(|entry| same_clip_entry_identity(entry, &selected))
+        .cloned()
+}
+
+/// Select the row identity captured with the logical filtered list, then resolve it in live
+/// history. A copy can mutate history before a deferred scan refresh runs; in that window the
+/// numeric filtered indices would otherwise name a different entry.
+pub(super) fn selected_filtered_entry() -> Option<ClipEntry> {
     let history = CLIP_HISTORY.lock().unwrap();
-    history.get(h_idx).cloned()
+    selected_filtered_entry_in_history(&history)
 }
 
 /// Phase clock for one detail open or close.
@@ -1983,7 +2032,11 @@ pub(super) unsafe fn show_detail_for_entry(entry: ClipEntry) {
         animate_detail_content(content, true);
     }
     clock.lap("animate");
-    let rows_summary = if width_changed { rebuild_rows() } else { None };
+    let rows_summary = if width_changed {
+        detail::rebuild_rows_preserving_selection()
+    } else {
+        None
+    };
     clock.lap("rows");
     install_detail_divider(parent, body, layout.list_w, layout.split);
     super::drag::raise_drag_surface(parent);

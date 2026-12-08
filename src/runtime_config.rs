@@ -65,6 +65,8 @@ struct ChangeFlags {
     // The "separate clear all" switch: the picker header shows or hides its second button live.
     clipboard_clear_actions: bool,
     clipboard_image_rows: bool,
+    // QR visibility changed: stored payloads are reinterpreted live, so an open picker/detail must repaint.
+    clipboard_recognize_qr_codes: bool,
     // Where the picker opens on its screen ("cursor" / "center"). A standing panel keeps where it was
     // summoned -- the rule the pointer-relative placement has always followed -- so this only has to
     // reach an open Settings page; the next summon reads it.
@@ -142,6 +144,7 @@ fn needs_in_place_control_sync(flags: &ChangeFlags) -> bool {
         || flags.show_footer_title
         || flags.status_bar_size
         || flags.clipboard_image_rows
+        || flags.clipboard_recognize_qr_codes
         || flags.clipboard_paused
         || flags.clipboard_picker_placement
         || flags.keystroke_display
@@ -260,6 +263,8 @@ fn change_flags(old: &Config, new: &Config, source: ConfigChangeSource) -> Chang
         clipboard_clear_actions: startup
             || old.clipboard.separate_clear_all != new.clipboard.separate_clear_all,
         clipboard_image_rows: startup || old.clipboard.image_rows != new.clipboard.image_rows,
+        clipboard_recognize_qr_codes: old.clipboard.recognize_qr_codes
+            != new.clipboard.recognize_qr_codes,
         clipboard_picker_placement: startup
             || old.clipboard.picker_placement != new.clipboard.picker_placement,
         clipboard_max_entries: old.clipboard.max_entries != new.clipboard.max_entries,
@@ -449,6 +454,13 @@ pub(crate) fn apply_config_change(old: &Config, new: &Config, source: ConfigChan
         unsafe {
             crate::keystroke_display::drop_cached_panel();
         }
+    }
+
+    if flags.clipboard_recognize_qr_codes {
+        // QR visibility can change which entries match the active search. It must be the first
+        // clipboard rebuild in a combined reload: a later row-height/theme rebuild may re-layout,
+        // but it no longer changes the match set that the identity-preserving pass corrected.
+        crate::clipboard::refresh_barcode_visibility_after_config_change();
     }
 
     if flags.visual || flags.locale {
@@ -1534,6 +1546,20 @@ mod tests {
         let flags = change_flags(&old, &new, ConfigChangeSource::Settings);
         assert!(flags.clipboard_image_rows);
         assert!(needs_in_place_control_sync(&flags));
+    }
+
+    #[test]
+    fn the_qr_recognition_switch_flags_the_clipboard_repaint() {
+        let old = crate::config::Config::default();
+        let mut new = old.clone();
+        new.clipboard.recognize_qr_codes = !old.clipboard.recognize_qr_codes;
+        let flags = change_flags(&old, &new, ConfigChangeSource::Settings);
+        assert!(flags.clipboard_recognize_qr_codes);
+        assert!(needs_in_place_control_sync(&flags));
+        assert!(!flags.clipboard_image_rows && !flags.clipboard_enabled);
+        let reverse = change_flags(&new, &old, ConfigChangeSource::Settings);
+        assert!(reverse.clipboard_recognize_qr_codes);
+        assert!(needs_in_place_control_sync(&reverse));
     }
 
     #[test]

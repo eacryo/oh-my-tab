@@ -843,7 +843,7 @@ fn classified_image_barcodes(entry: &ClipEntry) -> Vec<ClassifiedBarcode> {
     entry
         .image
         .as_ref()
-        .and_then(|image| image.barcode_payloads.as_ref())
+        .and_then(visible_barcode_payloads)
         .map(|payloads| {
             payloads
                 .iter()
@@ -963,26 +963,7 @@ fn register_barcode_action_target(entry: &ClipEntry, payload_index: usize) -> is
     // The token map needs only the identity fields `same_clip_entry_identity` compares. Holding a
     // whole entry would retain its preview and payload after the detail is rebuilt or the entry is
     // deleted; the payload itself is re-read from live history at click time.
-    let identity_image = entry.image.as_ref().map(|image| ImageEntry {
-        uti: String::new(),
-        hash: image.hash,
-        data_path: std::path::PathBuf::new(),
-        preview_png: Arc::new(Vec::new()),
-        source_path: image.source_path.clone(),
-        barcode_payloads: None,
-    });
-    let identity = ClipEntry {
-        text: if identity_image.is_some() {
-            String::new()
-        } else {
-            entry.text.clone()
-        },
-        image: identity_image,
-        pinned: false,
-        source_app: String::new(),
-        source_key: String::new(),
-        copied_at: None,
-    };
+    let identity = clip_entry_identity_snapshot(entry);
     BARCODE_ACTION_TARGETS.lock().unwrap().insert(
         token,
         BarcodeActionTarget {
@@ -1176,8 +1157,8 @@ fn barcode_selection(sender: *mut AnyObject) -> Option<(ClipEntry, usize)> {
     let count = entry
         .image
         .as_ref()
-        .and_then(|image| image.barcode_payloads.as_ref())
-        .map_or(0, Vec::len);
+        .and_then(visible_barcode_payloads)
+        .map_or(0, <[String]>::len);
     target
         .payload_index
         .lt(&count)
@@ -1187,9 +1168,8 @@ fn barcode_selection(sender: *mut AnyObject) -> Option<(ClipEntry, usize)> {
 fn barcode_at(entry: &ClipEntry, index: usize) -> Option<ClassifiedBarcode> {
     let payload = entry
         .image
-        .as_ref()?
-        .barcode_payloads
-        .as_ref()?
+        .as_ref()
+        .and_then(visible_barcode_payloads)?
         .get(index)?;
     Some(classify_barcode_payload(payload))
 }
@@ -2859,6 +2839,7 @@ unsafe fn create_row_views(
     if msg_send![cell, respondsToSelector: sel!(setMaximumNumberOfLines:)] {
         let _: () = msg_send![cell, setMaximumNumberOfLines: 1isize];
     }
+    let row_barcode_text = barcode_row_text(entry);
     let image_started = Instant::now();
     let row_img = make_row_image(entry, content_w);
     stats.image_ms += image_started.elapsed().as_millis();
@@ -2871,7 +2852,7 @@ unsafe fn create_row_views(
         let _: () = msg_send![content_btn, setImagePosition: 1isize]; // NSImageOnly
         release_obj(row_img);
     }
-    if !has_preview {
+    if !has_preview && row_barcode_text.is_none() {
         // Keep the full string and let the native cell wrap/truncate using actual font metrics.
         // Character-count heuristics break on emoji, combining marks, and long unbroken words.
         let content = entry.text.as_str();
@@ -2892,6 +2873,76 @@ unsafe fn create_row_views(
     let _: () = msg_send![content_btn, setTag: i as isize];
     let _: () = msg_send![content_btn, setTarget: row_target()];
     let _: () = msg_send![content_btn, setAction: sel!(handleClipboardRowClick:)];
+    let mut row_barcode_text_view = None;
+    if let Some(text) = row_barcode_text.as_ref() {
+        // A QR row never uses AppKit's default visible title (`Button`); when the preview is
+        // missing, the native payload label below is the row's visible text.
+        let empty_title = make_nsstring("");
+        let _: () = msg_send![content_btn, setTitle: empty_title];
+        CFRelease(empty_title as *const c_void);
+        // The payload is a real text control underneath the transparent trailing part of the
+        // row button's image. Keeping it out of the bitmap lets the material apply its normal
+        // ink treatment and keeps the text visible to accessibility, while the button above it
+        // still owns the row click.
+        let accessible = make_nsstring(text);
+        let _: () = msg_send![content_btn, setAccessibilityLabel: accessible];
+        let _: () = msg_send![content_btn, setToolTip: accessible];
+        CFRelease(accessible as *const c_void);
+
+        let button_h = content_h - ROW_PAD_TOP - ROW_PAD_BOT;
+        let media_w = if has_preview {
+            row_image_media_width(content_w, button_h, true)
+        } else {
+            0.0
+        };
+        let barcode_count = entry
+            .image
+            .as_ref()
+            .and_then(visible_barcode_payloads)
+            .map_or(1, <[String]>::len);
+        let badge_w = localized_string_width(
+            &barcode_count_title(barcode_count),
+            crate::theme::FONT_CAPTION,
+        ) + ROW_BARCODE_BADGE_PAD_X;
+        let label_x = content_x
+            + media_w
+            + if has_preview {
+                ROW_BARCODE_TEXT_GAP
+            } else {
+                0.0
+            };
+        let label_right =
+            content_x + content_w - ROW_BARCODE_BADGE_EDGE_INSET - badge_w - ROW_BARCODE_TEXT_GAP;
+        let label_w = label_right - label_x;
+        if label_w > 1.0 {
+            let kind = classify_text(text);
+            let attr = make_content_attributed(text, kind);
+            let size: NSSize = msg_send![attr, size];
+            let label_h = size.height.min(button_h).max(1.0);
+            let label_y = content_y + ROW_PAD_TOP + (button_h - label_h) / 2.0;
+            let label: *mut AnyObject = msg_send![class!(NSTextField), alloc];
+            let label: *mut AnyObject = msg_send![
+                label,
+                initWithFrame: NSRect::new(
+                    NSPoint::new(label_x, label_y),
+                    NSSize::new(label_w, label_h)
+                )
+            ];
+            let _: () = msg_send![label, setBezeled: false];
+            let _: () = msg_send![label, setEditable: false];
+            let _: () = msg_send![label, setSelectable: false];
+            let _: () = msg_send![label, setDrawsBackground: false];
+            let _: () = msg_send![label, setRefusesFirstResponder: true];
+            let _: () = msg_send![label, setAttributedStringValue: attr];
+            let cell: *mut AnyObject = msg_send![label, cell];
+            let _: () = msg_send![cell, setUsesSingleLineMode: true];
+            let _: () = msg_send![cell, setLineBreakMode: 4isize]; // NSLineBreakByTruncatingTail
+            let _: () = msg_send![container, addSubview: label];
+            row_barcode_text_view = Some(ObjPtr::new(label));
+            release_obj(label);
+            release_obj(attr);
+        }
+    }
     add_hover_tracking(content_btn);
     let _: () = msg_send![container, addSubview: content_btn];
     release_obj(content_btn);
@@ -2904,18 +2955,14 @@ unsafe fn create_row_views(
     if let Some(count) = entry
         .image
         .as_ref()
-        .and_then(|image| image.barcode_payloads.as_ref())
-        .filter(|payloads| !payloads.is_empty())
-        .map(Vec::len)
+        .and_then(visible_barcode_payloads)
+        .map(<[String]>::len)
     {
-        let title = if count == 1 {
-            "QR".to_string()
-        } else {
-            format!("QR×{count}")
-        };
+        let title = barcode_count_title(count);
         let badge_h = 18.0;
-        let badge_w = localized_string_width(&title, crate::theme::FONT_CAPTION) + 12.0;
-        let badge_x = content_x + content_w - badge_w - 4.0;
+        let badge_w =
+            localized_string_width(&title, crate::theme::FONT_CAPTION) + ROW_BARCODE_BADGE_PAD_X;
+        let badge_x = content_x + content_w - badge_w - ROW_BARCODE_BADGE_EDGE_INSET;
         let badge_y = row_barcode_badge_y(content_y, row_h, badge_h);
         let badge = make_action_button(
             &title,
@@ -3019,6 +3066,7 @@ unsafe fn create_row_views(
         tile: ObjPtr::new(tile),
         content: ObjPtr::new(content_btn),
         barcode_badge: row_barcode_badge,
+        barcode_text: row_barcode_text_view,
         detail: ObjPtr::new(detail_btn),
         pin: ObjPtr::new(pin_btn),
         del: ObjPtr::new(del_btn),
@@ -3045,15 +3093,17 @@ unsafe fn remove_row_views(view: &RowHoverViews) {
 
 /// Insert a materialized row by index (ROW_VIEW_INDICES and ROW_HOVER_VIEWS stay parallel
 /// and ascending). Lock order matches `row_view_for_display_index`: indices before views.
-fn insert_materialized_row(index: usize, view: RowHoverViews) {
+fn insert_materialized_row(index: usize, view: RowHoverViews, entry_identity: ClipEntry) {
     let mut indices = ROW_VIEW_INDICES.lock().unwrap();
     let pos = indices.partition_point(|&i| i < index);
     if pos < indices.len() && indices[pos] == index {
         return;
     }
     let mut views = ROW_HOVER_VIEWS.lock().unwrap();
+    let mut identities = ROW_VIEW_ENTRY_IDENTITIES.lock().unwrap();
     indices.insert(pos, index);
     views.insert(pos, view);
+    identities.insert(pos, entry_identity);
 }
 
 /// Remove a materialized row and release its views; no-op when absent.
@@ -3065,6 +3115,8 @@ unsafe fn remove_materialized_row(index: usize) {
         };
         indices.remove(pos);
         let mut views = ROW_HOVER_VIEWS.lock().unwrap();
+        let mut identities = ROW_VIEW_ENTRY_IDENTITIES.lock().unwrap();
+        identities.remove(pos);
         views.remove(pos)
     };
     remove_row_views(&view);
@@ -3346,6 +3398,54 @@ pub(super) unsafe fn empty_state_layout_is_sane() -> bool {
 }
 
 pub(super) unsafe fn rebuild_rows() -> Option<PickerTimingSummary> {
+    rebuild_rows_with_selection_target(None)
+}
+
+/// The selection a row rebuild should carry forward. Prefer the identity captured with the rows
+/// themselves: after a copy mutates history but before the queued refresh, the numeric filtered
+/// list still belongs to the old render and can name a different entry in the new history.
+fn selection_target_for_row_rebuild() -> Option<ClipEntry> {
+    // Search focus uses NO_SELECTION deliberately. An open detail is presentation state, not a
+    // list selection, so it must neither resurrect a highlight nor override an explicit row move.
+    if picker_selection() == NO_SELECTION {
+        return None;
+    }
+    super::picker::selected_filtered_entry().or_else(super::picker::selected_detail_entry)
+}
+
+/// Close an open detail when the entry it renders is no longer in the current logical result set.
+/// This check is independent from selection preservation: search focus may legitimately have no
+/// selected row while an old detail is still on screen.
+pub(super) fn hide_detail_if_rendered_entry_left_results() {
+    if !detail_visible() {
+        return;
+    }
+    let Some(target) = super::picker::detail_rendered_entry() else {
+        return;
+    };
+    let still_visible = {
+        let history = CLIP_HISTORY.lock().unwrap();
+        let filtered = with_clipboard_ui(|ui| ui.filtered.clone());
+        display_index_of_entry(&history, &filtered, &target).is_some()
+    };
+    if !still_visible {
+        hide_detail();
+    }
+}
+
+/// Rebuild after a change that can alter which rows match the current search. The selection is
+/// carried by entry identity when possible; independently, an open detail closes when the entry
+/// it presents leaves the result set rather than keep presenting a record the list no longer offers.
+pub(super) unsafe fn rebuild_rows_preserving_selection() -> Option<PickerTimingSummary> {
+    let target = selection_target_for_row_rebuild();
+    let summary = rebuild_rows_with_selection_target(target);
+    hide_detail_if_rendered_entry_left_results();
+    summary
+}
+
+unsafe fn rebuild_rows_with_selection_target(
+    selection_target: Option<ClipEntry>,
+) -> Option<PickerTimingSummary> {
     let rebuild_started = Instant::now();
     let hist = CLIP_HISTORY.lock().unwrap();
     let container = picker_container_ptr()?;
@@ -3380,6 +3480,7 @@ pub(super) unsafe fn rebuild_rows() -> Option<PickerTimingSummary> {
         }
     }
     ROW_HOVER_VIEWS.lock().unwrap().clear();
+    ROW_VIEW_ENTRY_IDENTITIES.lock().unwrap().clear();
     ROW_VIEW_INDICES.lock().unwrap().clear();
     let empty_icon = EMPTY_STATE_ICON.lock().unwrap().take();
     if let Some(icon) = empty_icon {
@@ -3403,7 +3504,14 @@ pub(super) unsafe fn rebuild_rows() -> Option<PickerTimingSummary> {
     let query = with_clipboard_ui(|ui| ui.search_query.clone());
     let filter = *CLIP_FILTER.lock().unwrap();
     let filtered_indices = filtered_indices(&hist, &query, filter);
-    with_clipboard_ui(|ui| ui.filtered = filtered_indices);
+    let filtered_row_entries = filtered_indices
+        .iter()
+        .map(|&index| clip_entry_identity_snapshot(&hist[index]))
+        .collect::<Vec<_>>();
+    with_clipboard_ui(|ui| {
+        ui.filtered = filtered_indices;
+        ui.filtered_row_entries = filtered_row_entries;
+    });
     let filtered = with_clipboard_ui(|ui| ui.filtered.clone());
     // Each row's button height / pitch derives from its wrapped line count. The sequence has
     // to be the FILTERED one: image rows are taller than text rows, so a pitch index that
@@ -3415,10 +3523,15 @@ pub(super) unsafe fn rebuild_rows() -> Option<PickerTimingSummary> {
     // Clamp the selection into the fresh display list (out of range -> the tail;
     // NO_SELECTION untouched) so every rebuild path self-heals -- fixes the lost highlight
     // after deleting the last row (the delete paths used to clamp against the stale
-    // pre-delete FILTERED / history lengths, leaving the selection past the new list).
+    // pre-delete FILTERED / history lengths, leaving the selection past the new list). A
+    // caller that knows the match set may have shifted can instead carry the old entry by
+    // identity, so a newly matching row inserted above it never steals Enter/Backspace.
     {
         let sel = picker_selection();
-        set_picker_selection(clamp_selection(sel, filtered.len()));
+        let preserved = selection_target
+            .as_ref()
+            .and_then(|entry| display_index_of_entry(&hist, &filtered, entry));
+        set_picker_selection(preserved.unwrap_or_else(|| clamp_selection(sel, filtered.len())));
     }
 
     // Empty state: empty history -> "no history"; a query with no matches -> "no match".
@@ -3543,6 +3656,10 @@ pub(super) unsafe fn rebuild_rows() -> Option<PickerTimingSummary> {
             &mut stats,
         );
         ROW_HOVER_VIEWS.lock().unwrap().push(view);
+        ROW_VIEW_ENTRY_IDENTITIES
+            .lock()
+            .unwrap()
+            .push(clip_entry_identity_snapshot(entry));
         ROW_VIEW_INDICES.lock().unwrap().push(i);
         let row_ms = row_started.elapsed().as_millis();
         if row_ms > slowest_row_ms {
@@ -3609,12 +3726,29 @@ pub(super) unsafe fn rebuild_rows() -> Option<PickerTimingSummary> {
     Some(summary)
 }
 
+fn rendered_rows_match_key(rendered: Option<&PickerRowsKey>, expected: &PickerRowsKey) -> bool {
+    rendered.is_some_and(|current| current == expected)
+}
+
 /// Scroll-time incremental materialization: create only the rows newly entering the viewport
 /// and remove the ones leaving it, instead of tearing down and rebuilding the whole visible
 /// set. Rows are absolutely positioned by display index (subviews scroll natively with the
 /// NSScrollView), so surviving rows need no reposition; content/selection/hover are unchanged,
 /// so they need no rebuild. Returns whether anything changed.
 pub(super) unsafe fn sync_visible_rows() -> bool {
+    // Scroll materialization uses the positional filtered list. If history or the query inputs
+    // changed after those rows were rendered, that list can now name different entries (or even
+    // hang past the shortened history); rebuild by identity first instead of materializing the
+    // wrong row.
+    let query = with_clipboard_ui(|ui| ui.search_query.clone());
+    let filter = *CLIP_FILTER.lock().unwrap();
+    let show_source = show_source_app();
+    let expected_key = picker_rows_key(history_revision(), &query, filter, show_source);
+    let rows_are_current =
+        with_clipboard_ui(|ui| rendered_rows_match_key(ui.rendered_rows.as_ref(), &expected_key));
+    if !rows_are_current {
+        return rebuild_rows_preserving_selection().is_some();
+    }
     let Some(container) = picker_container_ptr() else {
         return false;
     };
@@ -3694,7 +3828,7 @@ pub(super) unsafe fn sync_visible_rows() -> bool {
             },
             &mut stats,
         );
-        insert_materialized_row(i, view);
+        insert_materialized_row(i, view, clip_entry_identity_snapshot(entry));
     }
     REBUILDING.store(false, Ordering::SeqCst);
     true
@@ -3715,6 +3849,36 @@ pub(super) fn incremental_row_delete_applies(
         && remaining_after_delete + 1 == materialized_before
 }
 
+/// Whether the rows still on screen are exactly the post-delete logical list plus the removed
+/// row at `deleted_index`. A copy or capacity change can make the logical list newer than the
+/// buttons; in that state the positional incremental relayout would move the wrong views even
+/// though the deletion itself was resolved by identity.
+fn visible_rows_match_post_delete(
+    visible_entries: &[ClipEntry],
+    deleted_index: usize,
+    filtered: &[usize],
+    history: &[ClipEntry],
+) -> bool {
+    if visible_entries.len() != filtered.len() + 1 || deleted_index >= visible_entries.len() {
+        return false;
+    }
+    visible_entries
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| *index != deleted_index)
+        .all(|(visible_index, visible_entry)| {
+            let logical_index = if visible_index < deleted_index {
+                visible_index
+            } else {
+                visible_index - 1
+            };
+            filtered
+                .get(logical_index)
+                .and_then(|&history_index| history.get(history_index))
+                .is_some_and(|entry| same_clip_entry_identity(entry, visible_entry))
+        })
+}
+
 /// Remove and relayout existing views for a single deletion; fall back to a full rebuild when
 /// the date-group structure changes.
 unsafe fn try_delete_picker_row_incremental(idx: usize) -> bool {
@@ -3733,7 +3897,10 @@ unsafe fn try_delete_picker_row_incremental(idx: usize) -> bool {
     let materialized_indices = ROW_VIEW_INDICES.lock().unwrap().clone();
     let all_materialized_in_order =
         materialized_indices == (0..old_views.len()).collect::<Vec<_>>();
-    if !incremental_row_delete_applies(all_materialized_in_order, filtered.len(), old_views.len()) {
+    let visible_entries = ROW_VIEW_ENTRY_IDENTITIES.lock().unwrap().clone();
+    if !incremental_row_delete_applies(all_materialized_in_order, filtered.len(), old_views.len())
+        || !visible_rows_match_post_delete(&visible_entries, idx, &filtered, &hist)
+    {
         return false;
     }
 
@@ -3750,7 +3917,16 @@ unsafe fn try_delete_picker_row_incremental(idx: usize) -> bool {
 
     REBUILDING.store(true, Ordering::SeqCst);
     let removed = ROW_HOVER_VIEWS.lock().unwrap().remove(idx);
-    ROW_VIEW_INDICES.lock().unwrap().remove(idx);
+    ROW_VIEW_ENTRY_IDENTITIES.lock().unwrap().remove(idx);
+    {
+        let mut indices = ROW_VIEW_INDICES.lock().unwrap();
+        indices.remove(idx);
+        // Every row was materialized in display order, so the rows after the deletion move down
+        // one display slot together with their retagged buttons.
+        for (display_index, slot) in indices.iter_mut().enumerate() {
+            *slot = display_index;
+        }
+    }
     // The bar is a tile subview and is released with the tile; never remove the tile and
     // then the bar (use-after-free).
     remove_row_views(&removed);
@@ -3764,9 +3940,20 @@ unsafe fn try_delete_picker_row_incremental(idx: usize) -> bool {
         old_hover
     };
     *HOVER_ROW.lock().unwrap() = new_hover;
+    let entries_before = with_clipboard_ui(|ui| ui.filtered_row_entries.clone());
+    let filtered_row_entries = filtered
+        .iter()
+        .map(|&index| clip_entry_identity_snapshot(&hist[index]))
+        .collect::<Vec<_>>();
+    let selection = selection_after_incremental_delete(
+        &entries_before,
+        &filtered_row_entries,
+        picker_selection(),
+    );
     with_clipboard_ui(|ui| {
         ui.filtered = filtered.clone();
-        ui.picker_selection = clamp_selection(ui.picker_selection, filtered.len());
+        ui.filtered_row_entries = filtered_row_entries;
+        ui.picker_selection = selection;
     });
 
     let mut pitches = Vec::with_capacity(filtered.len());
@@ -3817,6 +4004,7 @@ unsafe fn try_delete_picker_row_incremental(idx: usize) -> bool {
             NSPoint::new(content_x, content_y + ROW_PAD_TOP),
             NSSize::new(content_w, row_h - ROW_PAD_TOP - ROW_PAD_BOT)
         )];
+        let _: () = msg_send![view.content.0, setTag: i as isize];
         let act_y = content_y + (row_h - ACTION_H) / 2.0;
         let x_del = picker_list_width() - PAD_X - ROW_PAD_R - ACTION_BTN;
         let x_pin = x_del - ACTION_GAP - ACTION_BTN;
@@ -3843,6 +4031,15 @@ unsafe fn try_delete_picker_row_incremental(idx: usize) -> bool {
                 frame.size
             )];
             let _: () = msg_send![badge.0, setTag: i as isize];
+        }
+        if let Some(text) = view.barcode_text {
+            let frame: NSRect = msg_send![text.0, frame];
+            let button_h = row_h - ROW_PAD_TOP - ROW_PAD_BOT;
+            let text_y = content_y + ROW_PAD_TOP + (button_h - frame.size.height) / 2.0;
+            let _: () = msg_send![text.0, setFrame: NSRect::new(
+                NSPoint::new(frame.origin.x, text_y),
+                frame.size
+            )];
         }
 
         let selected = i == selection;
@@ -4221,6 +4418,34 @@ extern "C" fn row_button_mouse_exited(_self: *mut AnyObject, _cmd: Sel, event: *
     });
 }
 
+/// Resolve the entry a visible row button represents in live history. The button's numeric tag
+/// is only a positional hint: a copy, capacity trim or scan-triggered refresh can change the
+/// logical list before AppKit tears the old button down. The identity captured when that row was
+/// materialized is the thing the user actually saw and clicked.
+fn resolve_row_target_in_history(
+    row_identity: &ClipEntry,
+    history: &[ClipEntry],
+) -> Option<(usize, ClipEntry)> {
+    let history_index = history
+        .iter()
+        .position(|entry| same_clip_entry_identity(entry, row_identity))?;
+    Some((history_index, history[history_index].clone()))
+}
+
+fn visible_row_identity(display_index: usize) -> Option<ClipEntry> {
+    let slot = {
+        let indices = ROW_VIEW_INDICES.lock().unwrap();
+        indices.iter().position(|&index| index == display_index)?
+    };
+    ROW_VIEW_ENTRY_IDENTITIES.lock().unwrap().get(slot).cloned()
+}
+
+fn visible_row_target(display_index: usize) -> Option<(usize, ClipEntry)> {
+    let identity = visible_row_identity(display_index)?;
+    let history = CLIP_HISTORY.lock().unwrap();
+    resolve_row_target_in_history(&identity, &history)
+}
+
 /// Row click (button tag = row index) -> paste that row; Option+click (when the setting
 /// is on) = paste and delete. The modifiers come from currentEvent: the action fires on
 /// mouseUp, so currentEvent IS this click (equivalent to Option+Enter on the keyboard
@@ -4252,9 +4477,9 @@ pub(super) extern "C" fn handle_clipboard_row_click(
                 }
             };
             if option_held {
-                paste_at_ex(idx as usize, true);
+                paste_visible_row_at_ex(idx as usize, true);
             } else {
-                paste_at(idx as usize);
+                paste_visible_row_at_ex(idx as usize, false);
             }
         }
     });
@@ -4267,7 +4492,7 @@ pub(super) extern "C" fn toggle_pin(_self: *mut c_void, _cmd: Sel, sender: *mut 
         if idx < 0 {
             return;
         }
-        let Some(h_idx) = mapped_index(idx as usize) else {
+        let Some((h_idx, _displayed_entry)) = visible_row_target(idx as usize) else {
             return;
         };
         let mut hist = CLIP_HISTORY.lock().unwrap();
@@ -4330,6 +4555,45 @@ fn selection_after_pin(new_h_idx: usize) -> bool {
     }
 }
 
+/// Select the clicked entry in the logical list when it is still present there. During the
+/// deferred-repaint gap its logical position may differ from the visible button's tag; in that
+/// case the positional highlight repaint is skipped rather than applied to an unrelated old row.
+fn position_in_filtered_entries(
+    filtered_entries: &[ClipEntry],
+    entry: &ClipEntry,
+) -> Option<usize> {
+    filtered_entries
+        .iter()
+        .position(|candidate| same_clip_entry_identity(candidate, entry))
+}
+
+/// Selection after a one-row incremental delete. A surviving entry keeps its identity rather
+/// than its old number; a deleted selection keeps the positional next-row behavior by clamping
+/// the old position into the shorter list.
+fn selection_after_incremental_delete(
+    entries_before: &[ClipEntry],
+    entries_after: &[ClipEntry],
+    selection_before: usize,
+) -> usize {
+    let surviving_position = entries_before
+        .get(selection_before)
+        .and_then(|entry| position_in_filtered_entries(entries_after, entry));
+    surviving_position.unwrap_or_else(|| clamp_selection(selection_before, entries_after.len()))
+}
+
+fn select_logical_position_for_entry(entry: &ClipEntry) -> Option<usize> {
+    let position =
+        with_clipboard_ui(|ui| position_in_filtered_entries(&ui.filtered_row_entries, entry))?;
+    let visible_entry_matches = visible_row_identity(position)
+        .is_some_and(|visible| same_clip_entry_identity(&visible, entry));
+    let previous = picker_selection();
+    set_picker_selection(position);
+    if visible_entry_matches {
+        refresh_selection(previous, position);
+    }
+    Some(position)
+}
+
 /// QR badge callback: like the row's detail button it selects that row, but it is explicitly a
 /// discovery entry rather than a toggle, so it never closes an already-open detail panel.
 pub(super) extern "C" fn show_barcode_details_cb(
@@ -4342,12 +4606,19 @@ pub(super) extern "C" fn show_barcode_details_cb(
         if idx < 0 {
             return;
         }
-        let previous = picker_selection();
-        set_picker_selection(idx as usize);
-        unsafe {
-            refresh_selection(previous, idx as usize);
-            show_detail_for_sel();
+        let Some((_, entry)) = visible_row_target(idx as usize) else {
+            return;
+        };
+        if select_logical_position_for_entry(&entry).is_none() {
+            // The stale button is still visible, but the entry has already left the logical
+            // result set (for example through a trim or a scan-dependent search). Opening its
+            // detail here would detach the pane from the keyboard selection; rebuild instead and
+            // let the user act on the current row set. The preserving rebuild also closes an
+            // already-open detail whose entry the current query no longer offers.
+            unsafe { rebuild_rows_preserving_selection() };
+            return;
         }
+        unsafe { show_detail_for_entry(entry) };
     });
 }
 
@@ -4363,18 +4634,24 @@ pub(super) extern "C" fn show_item_details_cb(_self: *mut c_void, _cmd: Sel, sen
         if idx < 0 {
             return;
         }
-        let previous = picker_selection();
-        // Detail already open AND the click is on the selected row -> this click cancels it.
-        let close = detail_visible() && previous == idx as usize;
-        set_picker_selection(idx as usize);
+        let Some((_, entry)) = visible_row_target(idx as usize) else {
+            return;
+        };
+        // Detail already open AND the click is on the entry it presents -> this click cancels it.
+        // Comparing entry identity rather than a row number keeps the toggle correct while the
+        // logical list is waiting for its repaint.
+        let close = detail_visible()
+            && super::picker::detail_rendered_entry()
+                .is_some_and(|detail| same_clip_entry_identity(&detail, &entry));
+        if select_logical_position_for_entry(&entry).is_none() {
+            unsafe { rebuild_rows_preserving_selection() };
+            return;
+        }
         unsafe {
-            // A detail-button click only needs the incremental visual update for the old and new
-            // selection; rebuilding the entire clipboard list here made mouse opening feel slow.
-            refresh_selection(previous, idx as usize);
             if close {
                 hide_detail();
             } else {
-                show_detail_for_sel();
+                show_detail_for_entry(entry);
             }
         }
     });
@@ -4410,35 +4687,34 @@ pub(super) extern "C" fn delete_entry_cb(_self: *mut c_void, _cmd: Sel, sender: 
         if idx < 0 {
             return;
         }
-        let Some(h_idx) = mapped_index(idx as usize) else {
+        let Some((h_idx, displayed_entry)) = visible_row_target(idx as usize) else {
             return;
         };
+        let selected_entry_before = super::picker::selected_filtered_entry();
+        let deleted_selected = selected_entry_before
+            .is_some_and(|entry| same_clip_entry_identity(&entry, &displayed_entry));
+        let detail_shows_deleted = detail_visible()
+            && super::picker::detail_rendered_entry()
+                .is_some_and(|entry| same_clip_entry_identity(&entry, &displayed_entry));
         let mut hist = CLIP_HISTORY.lock().unwrap();
         let Some(removed_entry) = remove_entry_for_undo(&mut hist, h_idx) else {
             return;
         };
-        // A deleted row ABOVE the selection shifts it down one (the same entry stays selected);
-        // deleting the selected row or a row below leaves it alone (the former points at the
-        // next entry). The no-selection sentinel (search-field focus) is untouched. The
-        // out-of-range clamp happens in rebuild_rows after FILTERED is recomputed -- this used
-        // to clamp the display index against hist.len(): correct only by coincidence without a
-        // search query, dimensionally wrong under a filter, and still past the list after
-        // deleting the tail (the lost highlight).
-        let previous = picker_selection();
-        let deleted_selected = previous != NO_SELECTION && previous == idx as usize;
-        if previous != NO_SELECTION && (idx as usize) < previous {
-            set_picker_selection(previous - 1);
-        }
         drop(hist);
         remember_deleted_clipboard_entry(removed_entry, h_idx);
         let incremental = unsafe { try_delete_picker_row_incremental(idx as usize) };
+        // The incremental path has already restored a surviving selection by identity before
+        // painting it. On the deferred path the pre-delete snapshots still describe the old rows,
+        // so keeping the number is what keeps the selected identity resolvable until the
+        // selection-preserving rebuild compacts the list.
         save_history();
         if !incremental {
             schedule_picker_refresh();
         }
-        // The detail panel follows the selected entry; when the deleted row WAS the selection,
-        // retarget it onto the entry that took the slot rather than collapsing it.
-        if deleted_selected {
+        // Compare identities rather than the button's old row number: during the repaint gap the
+        // current selection may already use a different logical position. A deleted detail entry
+        // must never remain on screen as if it still existed.
+        if deleted_selected || detail_shows_deleted {
             unsafe { retarget_detail_after_delete(incremental) };
         }
     });
@@ -4458,17 +4734,7 @@ fn paste_at(idx: usize) -> bool {
 fn paste_at_ex(idx: usize, delete_after: bool) -> bool {
     // These guards are unreachable in practice; they still follow the pinned rule rather than
     // hiding a panel the user is holding open (design decision R3).
-    let Some(h_idx) = mapped_index(idx) else {
-        log_debug!("[clip] paste index {} out of range", idx);
-        if !is_pinned() {
-            hide_picker();
-        }
-        return false;
-    };
-    let entry = {
-        let hist = CLIP_HISTORY.lock().unwrap();
-        hist.get(h_idx).cloned()
-    };
+    let entry = super::picker::filtered_entry_at(idx).map(|(_, entry)| entry);
     let Some(entry) = entry else {
         log_debug!("[clip] paste index {} out of range", idx);
         if !is_pinned() {
@@ -4476,6 +4742,27 @@ fn paste_at_ex(idx: usize, delete_after: bool) -> bool {
         }
         return false;
     };
+    paste_entry_ex(entry, delete_after)
+}
+
+/// Paste through the identity of the row button that received the click. This intentionally
+/// bypasses the logical filtered list: during the deferred-repaint gap the same row number can
+/// already name a different logical entry while the old button is still visible.
+fn paste_visible_row_at_ex(idx: usize, delete_after: bool) -> bool {
+    let Some((_, entry)) = visible_row_target(idx) else {
+        log_debug!(
+            "[clip] paste row {} no longer resolves to its displayed entry",
+            idx
+        );
+        if !is_pinned() {
+            hide_picker();
+        }
+        return false;
+    };
+    paste_entry_ex(entry, delete_after)
+}
+
+fn paste_entry_ex(entry: ClipEntry, delete_after: bool) -> bool {
     // An image whose bytes cannot be produced pastes nothing at all: say so while the picker is
     // still on screen (the toast lives inside it), then leave it visible so the user reads why.
     // This runs BEFORE the burn-after-paste token is armed: a refusal that never writes back must
@@ -4940,7 +5227,7 @@ unsafe fn container_key_down_inner(_self: *mut c_void, _cmd: Sel, event: *mut c_
                 // Left: toggle the selected entry's pinned state whether or not the detail
                 // panel is open.
                 let idx = sel;
-                let Some(h_idx) = mapped_index(idx) else {
+                let Some((h_idx, _entry)) = super::picker::filtered_entry_at(idx) else {
                     return;
                 };
                 let mut hist = CLIP_HISTORY.lock().unwrap();
@@ -4987,7 +5274,7 @@ unsafe fn container_key_down_inner(_self: *mut c_void, _cmd: Sel, event: *mut c_
             51 => {
                 // Backspace (delete): remove the selected entry and refresh.
                 let idx = sel;
-                let Some(h_idx) = mapped_index(idx) else {
+                let Some((h_idx, _entry)) = super::picker::filtered_entry_at(idx) else {
                     return;
                 };
                 let mut hist = CLIP_HISTORY.lock().unwrap();
@@ -5936,6 +6223,317 @@ mod tests {
             source_key: String::new(),
             copied_at: None,
         }
+    }
+
+    /// Regression for the scan-completion interleaving: B is inserted after the rows were
+    /// rendered, then C's payload makes C newly searchable before the refresh. The stale numeric
+    /// filtered list now points at C, but the selection target must still be row A's identity.
+    #[test]
+    fn scan_refresh_selection_target_uses_the_filtered_row_identity() {
+        let _lock = storage::test_lock();
+        let saved_history = CLIP_HISTORY.lock().unwrap().clone();
+        let saved_selection = picker_selection();
+        let saved_filtered = with_clipboard_ui(|ui| ui.filtered.clone());
+        let saved_rendered = with_clipboard_ui(|ui| ui.filtered_row_entries.clone());
+        let saved_detail_visible = detail_visible();
+        let _restore = Restore(move || {
+            *CLIP_HISTORY.lock().unwrap() = saved_history.clone();
+            set_picker_selection(saved_selection);
+            with_clipboard_ui(|ui| {
+                ui.filtered = saved_filtered.clone();
+                ui.filtered_row_entries = saved_rendered.clone();
+            });
+            set_detail_visible(saved_detail_visible);
+        });
+
+        let selected_a = text_entry("alpha");
+        let image_c_before_scan = qr_entry(7, &[]);
+        let inserted_b = text_entry("beta");
+        let image_c_after_scan = qr_entry(7, &["alpha payload"]);
+        *CLIP_HISTORY.lock().unwrap() = vec![image_c_before_scan, selected_a.clone()];
+        with_clipboard_ui(|ui| {
+            // Before the insertion the query matched only A: C is history row 0, A row 1.
+            ui.filtered = vec![1];
+            ui.filtered_row_entries = vec![clip_entry_identity_snapshot(&selected_a)];
+        });
+        set_detail_visible(false);
+        set_picker_selection(0);
+
+        // B enters at the head and C's scan payload is applied before the picker refresh runs.
+        *CLIP_HISTORY.lock().unwrap() =
+            vec![inserted_b, image_c_after_scan.clone(), selected_a.clone()];
+        let numeric_entry = mapped_index(picker_selection())
+            .and_then(|index| CLIP_HISTORY.lock().unwrap().get(index).cloned());
+        assert_eq!(
+            numeric_entry.and_then(|entry| entry.image.map(|image| image.hash)),
+            Some(7),
+            "the setup must expose the old numeric-index hazard"
+        );
+        assert!(
+            super::picker::selected_detail_entry()
+                .is_some_and(|entry| same_clip_entry_identity(&entry, &selected_a)),
+            "the production selection path must already prefer A's identity over the stale index"
+        );
+
+        let target = selection_target_for_row_rebuild().expect("the filtered row still exists");
+        assert!(
+            same_clip_entry_identity(&target, &selected_a),
+            "the scan refresh must carry row A, not the row the stale index now names"
+        );
+    }
+
+    /// Search-field focus deliberately means no row selection. Even while a detail remains open,
+    /// its entry is presentation state and must not resurrect the highlight during a search rebuild.
+    #[test]
+    fn search_focus_no_selection_is_not_resurrected_by_an_open_detail() {
+        let _lock = storage::test_lock();
+        let saved_history = CLIP_HISTORY.lock().unwrap().clone();
+        let saved_selection = picker_selection();
+        let saved_filtered = with_clipboard_ui(|ui| ui.filtered.clone());
+        let saved_filtered_entries = with_clipboard_ui(|ui| ui.filtered_row_entries.clone());
+        let saved_detail_visible = detail_visible();
+        let saved_detail_entry = super::picker::detail_rendered_entry();
+        let _restore = Restore(move || {
+            *CLIP_HISTORY.lock().unwrap() = saved_history.clone();
+            set_picker_selection(saved_selection);
+            with_clipboard_ui(|ui| {
+                ui.filtered = saved_filtered.clone();
+                ui.filtered_row_entries = saved_filtered_entries.clone();
+            });
+            set_detail_visible(saved_detail_visible);
+            super::picker::set_detail_rendered_entry_for_test(saved_detail_entry.clone());
+        });
+
+        let detail_entry = text_entry("detail");
+        let selected_entry = text_entry("selected");
+        *CLIP_HISTORY.lock().unwrap() = vec![detail_entry.clone(), selected_entry.clone()];
+        with_clipboard_ui(|ui| {
+            ui.filtered = vec![0, 1];
+            ui.filtered_row_entries = vec![
+                clip_entry_identity_snapshot(&detail_entry),
+                clip_entry_identity_snapshot(&selected_entry),
+            ];
+        });
+        set_detail_visible(true);
+        super::picker::set_detail_rendered_entry_for_test(Some(detail_entry.clone()));
+
+        set_picker_selection(NO_SELECTION);
+        assert!(
+            selection_target_for_row_rebuild().is_none(),
+            "the detail entry must not become a selection while the search field owns focus"
+        );
+
+        set_picker_selection(1);
+        let target =
+            selection_target_for_row_rebuild().expect("a real row selection is still preserved");
+        assert!(
+            same_clip_entry_identity(&target, &selected_entry),
+            "even an open detail must not override an explicit move back into the list"
+        );
+    }
+
+    /// A missing logical-row identity means the entry is gone. Falling back to the numeric index
+    /// in that case would resurrect the original wrong-row paste/delete race.
+    #[test]
+    fn filtered_row_resolution_refuses_a_missing_entry_instead_of_falling_back_to_the_index() {
+        let _lock = storage::test_lock();
+        let saved_history = CLIP_HISTORY.lock().unwrap().clone();
+        let saved_filtered = with_clipboard_ui(|ui| ui.filtered.clone());
+        let saved_filtered_entries = with_clipboard_ui(|ui| ui.filtered_row_entries.clone());
+        let _restore = Restore(move || {
+            *CLIP_HISTORY.lock().unwrap() = saved_history.clone();
+            with_clipboard_ui(|ui| {
+                ui.filtered = saved_filtered.clone();
+                ui.filtered_row_entries = saved_filtered_entries.clone();
+            });
+        });
+
+        let removed = text_entry("removed");
+        let replacement = text_entry("replacement");
+        *CLIP_HISTORY.lock().unwrap() = vec![replacement];
+        with_clipboard_ui(|ui| {
+            ui.filtered = vec![0];
+            ui.filtered_row_entries = vec![clip_entry_identity_snapshot(&removed)];
+        });
+        assert!(super::picker::filtered_entry_at(0).is_none());
+    }
+
+    /// After a detail click chooses the logical row by identity, the following keyboard operation
+    /// must resolve that same row in live history even when a new copy has shifted every numeric
+    /// history index. This is the chain the repaint-gap regression broke: click A, then Enter/B.
+    #[test]
+    fn detail_click_logical_position_and_keyboard_resolution_follow_the_same_identity() {
+        let _lock = storage::test_lock();
+        let saved_history = CLIP_HISTORY.lock().unwrap().clone();
+        let saved_filtered = with_clipboard_ui(|ui| ui.filtered.clone());
+        let saved_filtered_entries = with_clipboard_ui(|ui| ui.filtered_row_entries.clone());
+        let _restore = Restore(move || {
+            *CLIP_HISTORY.lock().unwrap() = saved_history.clone();
+            with_clipboard_ui(|ui| {
+                ui.filtered = saved_filtered.clone();
+                ui.filtered_row_entries = saved_filtered_entries.clone();
+            });
+        });
+
+        let a = text_entry("a");
+        let b = text_entry("b");
+        let c = text_entry("c");
+        let inserted_d = text_entry("inserted d");
+        let filtered_entries = vec![
+            clip_entry_identity_snapshot(&a),
+            clip_entry_identity_snapshot(&b),
+            clip_entry_identity_snapshot(&c),
+        ];
+        // The logical rows were computed before D entered. Their numeric history indices are now
+        // stale, but their identity snapshots are not.
+        with_clipboard_ui(|ui| {
+            ui.filtered = vec![0, 1, 2];
+            ui.filtered_row_entries = filtered_entries.clone();
+        });
+        *CLIP_HISTORY.lock().unwrap() = vec![inserted_d, a.clone(), b.clone(), c.clone()];
+
+        let logical_position = position_in_filtered_entries(&filtered_entries, &a)
+            .expect("A is still in the logical result set");
+        assert_eq!(logical_position, 0);
+        let (live_index, keyboard_target) = super::picker::filtered_entry_at(logical_position)
+            .expect("the keyboard target must resolve A by identity");
+        assert_eq!(live_index, 1);
+        assert!(same_clip_entry_identity(&keyboard_target, &a));
+        assert!(!same_clip_entry_identity(&keyboard_target, &b));
+    }
+
+    /// In the capacity-trim repaint gap the visible delete button can carry row 2 while the
+    /// logical selection for the same entry is row 1. Identity positions still compare equal.
+    #[test]
+    fn delete_selection_comparison_uses_logical_identity_positions_not_button_tags() {
+        let y = text_entry("y");
+        let a = text_entry("a");
+        let d = text_entry("d");
+        let logical_entries = vec![
+            clip_entry_identity_snapshot(&y),
+            clip_entry_identity_snapshot(&a),
+            clip_entry_identity_snapshot(&d),
+        ];
+        assert_eq!(
+            position_in_filtered_entries(&logical_entries, &a),
+            Some(1),
+            "the visible button tag may be 2 while A's logical position is already 1"
+        );
+    }
+
+    /// Regression for a click in the deferred-repaint gap: row 1 is still the visible Y button,
+    /// even though the logical list has already removed X and row 1 would numerically mean A.
+    #[test]
+    fn visible_row_resolution_uses_the_displayed_entry_identity() {
+        let expired_x = text_entry("expired x");
+        let visible_y = text_entry("visible y");
+        let other_a = text_entry("other a");
+        let visible_rows = vec![
+            clip_entry_identity_snapshot(&expired_x),
+            clip_entry_identity_snapshot(&visible_y),
+            clip_entry_identity_snapshot(&other_a),
+        ];
+        let live_history = vec![visible_y.clone(), other_a.clone()];
+
+        let (history_index, target) =
+            resolve_row_target_in_history(&visible_rows[1], &live_history)
+                .expect("the displayed entry is still live");
+        assert_eq!(history_index, 0);
+        assert!(same_clip_entry_identity(&target, &visible_y));
+        assert!(!same_clip_entry_identity(&target, &other_a));
+    }
+
+    /// The positional incremental delete fast path is valid only when the visible rows are the
+    /// post-delete logical list plus the removed row. Any newer copy/trim state forces a rebuild.
+    #[test]
+    fn incremental_delete_requires_the_visible_rows_to_match_the_logical_list() {
+        let x = text_entry("x");
+        let y = text_entry("y");
+        let a = text_entry("a");
+        let visible = vec![
+            clip_entry_identity_snapshot(&x),
+            clip_entry_identity_snapshot(&y),
+            clip_entry_identity_snapshot(&a),
+        ];
+
+        // Normal delete: the rows were current before removing Y, so [X,Y,A] minus row 1 is
+        // exactly the post-delete logical [X,A].
+        let current_history = vec![x.clone(), a.clone()];
+        assert!(visible_rows_match_post_delete(
+            &visible,
+            1,
+            &[0, 1],
+            &current_history
+        ));
+
+        // Stale repaint gap: X was already trimmed from the logical list before the click. The
+        // remaining positional rows do not describe the same list, so the incremental path must
+        // not move them by index.
+        let stale_history = vec![a.clone()];
+        assert!(!visible_rows_match_post_delete(
+            &visible,
+            1,
+            &[0],
+            &stale_history
+        ));
+    }
+
+    #[test]
+    fn scroll_materialization_rejects_a_stale_render_key() {
+        let key = PickerRowsKey {
+            history_signature: 7,
+            filter: ClipFilter::All,
+            query: String::new(),
+            show_source: false,
+            minute_bucket: 42,
+            storage_unavailable: false,
+        };
+        assert!(!rendered_rows_match_key(None, &key));
+        assert!(rendered_rows_match_key(Some(&key), &key));
+
+        let mut newer_history = key.clone();
+        newer_history.history_signature = 8;
+        assert!(!rendered_rows_match_key(Some(&key), &newer_history));
+
+        let mut different_query = key.clone();
+        different_query.query = "qr".to_string();
+        assert!(!rendered_rows_match_key(Some(&key), &different_query));
+    }
+
+    #[test]
+    fn incremental_delete_restores_a_surviving_selection_by_identity() {
+        let x = text_entry("x");
+        let y = text_entry("y");
+        let a = text_entry("a");
+
+        // Deleting X before the selected A moves A from display row 1 to row 0.
+        let before = vec![
+            clip_entry_identity_snapshot(&x),
+            clip_entry_identity_snapshot(&a),
+        ];
+        let after = vec![clip_entry_identity_snapshot(&a)];
+        assert_eq!(selection_after_incremental_delete(&before, &after, 1), 0);
+
+        // A selection that survives later in the list also keeps its identity.
+        let before = vec![
+            clip_entry_identity_snapshot(&y),
+            clip_entry_identity_snapshot(&x),
+            clip_entry_identity_snapshot(&a),
+        ];
+        let after = vec![
+            clip_entry_identity_snapshot(&y),
+            clip_entry_identity_snapshot(&a),
+        ];
+        assert_eq!(selection_after_incremental_delete(&before, &after, 2), 1);
+
+        // Deleting the selected row keeps the established positional behavior: the same row
+        // number, clamped into the shorter list, is the next entry.
+        let before = vec![
+            clip_entry_identity_snapshot(&y),
+            clip_entry_identity_snapshot(&x),
+        ];
+        let after = vec![clip_entry_identity_snapshot(&y)];
+        assert_eq!(selection_after_incremental_delete(&before, &after, 1), 0);
     }
 
     #[test]

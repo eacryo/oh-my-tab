@@ -345,6 +345,11 @@ pub(crate) fn thumb_h() -> f64 {
     ROW_H * model::image_row_multiplier() - (ROW_H - THUMB_H)
 }
 const THUMB_R: f64 = crate::theme::RADIUS_CONTROL;
+/// Horizontal text padding inside the row QR badge, and the badge's inset from the content edge.
+const ROW_BARCODE_BADGE_PAD_X: f64 = 12.0;
+const ROW_BARCODE_BADGE_EDGE_INSET: f64 = 4.0;
+/// Gap between an image row's thumbnail well and recognized QR text in the same row.
+const ROW_BARCODE_TEXT_GAP: f64 = 8.0;
 /// gap between the app icon and the thumb in the canvas.
 /// keycode used when synthesizing Cmd+V.
 const VK_V: u16 = keyboard::VK_V;
@@ -1286,6 +1291,11 @@ struct ClipboardUiState {
     picker_selection: usize,
     search_query: String,
     filtered: Vec<usize>,
+    /// Identity snapshots for the logical filtered rows, in display order. History may already
+    /// have been mutated by the time a deferred scan or refresh runs; the numeric `filtered`
+    /// indices then no longer name the same entries, but these snapshots still do. Materialized
+    /// AppKit rows have their own visible-row snapshots in ROW_VIEW_ENTRY_IDENTITIES.
+    filtered_row_entries: Vec<ClipEntry>,
     detail_visible: bool,
     rendered_rows: Option<PickerRowsKey>,
     last_rebuild_timing: Option<PickerTimingSummary>,
@@ -1364,6 +1374,7 @@ thread_local! {
         picker_selection: 0,
         search_query: String::new(),
         filtered: Vec::new(),
+        filtered_row_entries: Vec::new(),
         detail_visible: false,
         rendered_rows: None,
         last_rebuild_timing: None,
@@ -1410,6 +1421,9 @@ struct RowHoverViews {
     /// The QR discovery badge. Optional because most rows have no recognized payload, but when
     /// present it is owned by exactly this row and must follow the row's teardown/re-layout.
     barcode_badge: Option<ObjPtr>,
+    /// The native payload label under a QR row's transparent image area; owned by the row for
+    /// exactly the same teardown reason as the badge.
+    barcode_text: Option<ObjPtr>,
     detail: ObjPtr,
     pin: ObjPtr,
     del: ObjPtr,
@@ -1418,13 +1432,14 @@ struct RowHoverViews {
 impl RowHoverViews {
     /// Every view this row owns. Destructured exhaustively on purpose: a new field stops compiling
     /// here until it is added to the list, so a view cannot be created without also being torn down.
-    fn owned(self) -> [Option<ObjPtr>; 8] {
+    fn owned(self) -> [Option<ObjPtr>; 9] {
         let RowHoverViews {
             group_label,
             group_clear,
             tile,
             content,
             barcode_badge,
+            barcode_text,
             detail,
             pin,
             del,
@@ -1435,6 +1450,7 @@ impl RowHoverViews {
             Some(tile),
             Some(content),
             barcode_badge,
+            barcode_text,
             Some(detail),
             Some(pin),
             Some(del),
@@ -1442,6 +1458,11 @@ impl RowHoverViews {
     }
 }
 static ROW_HOVER_VIEWS: MainThreadSlot<Vec<RowHoverViews>> =
+    unsafe { MainThreadSlot::new(Vec::new()) };
+/// Identity snapshots for the materialized row views, parallel to ROW_HOVER_VIEWS. Unlike the
+/// logical filtered list, these keep describing the buttons actually on screen until those buttons
+/// are rebuilt, so a click in the repaint gap cannot be reinterpreted as another entry.
+static ROW_VIEW_ENTRY_IDENTITIES: MainThreadSlot<Vec<ClipEntry>> =
     unsafe { MainThreadSlot::new(Vec::new()) };
 /// Display indices for materialized row views; rows outside the viewport have no AppKit views.
 static ROW_VIEW_INDICES: MainThreadSlot<Vec<usize>> = unsafe { MainThreadSlot::new(Vec::new()) };
@@ -1490,8 +1511,13 @@ static EMPTY_STATE_ACTION: MainThreadSlot<Option<ObjPtr>> = unsafe { MainThreadS
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 struct RowImageKey {
     image_hash: u64,
+    /// Whether the recognized-payload label reserves the row's text column. The bitmap itself
+    /// contains no payload text, but its thumbnail shape depends on that reservation.
+    has_barcode_text: bool,
     field_bg: u32,
     card_border: u32,
+    /// QR payload ink is material-dependent; the bitmap may not cross a material switch.
+    material: u8,
     /// The configured image-row height the cached bitmap was drawn at (the well's height changes
     /// with `clipboard.image_rows`, so a cached 30pt bitmap must not serve a 110pt row).
     thumb_h_bits: u64,
@@ -1878,11 +1904,95 @@ pub(crate) fn rebuild_rows_for_layout_change() {
     }
 }
 
+/// Repaint QR-dependent clipboard surfaces after the recognition switch moves. The row bitmap
+/// cache keys include the payload state, and re-rendering an open detail re-evaluates the same
+/// switch without changing the entry identity.
+pub(crate) fn refresh_barcode_visibility_after_config_change() {
+    if PICKER_WINDOW.lock().unwrap().is_none() {
+        return;
+    }
+    unsafe {
+        detail::rebuild_rows_preserving_selection();
+        if detail_visible() {
+            if let Some(entry) = picker::detail_rendered_entry() {
+                // The rendered copy is only an identity token here: history loading or scan
+                // completion may have merged newer payloads into the live record after that copy
+                // was taken.
+                let live_entry = {
+                    let history = CLIP_HISTORY.lock().unwrap();
+                    history
+                        .iter()
+                        .find(|candidate| same_clip_entry_identity(candidate, &entry))
+                        .cloned()
+                };
+                if let Some(live_entry) = live_entry {
+                    let qr_cards_change_visibility = live_entry
+                        .image
+                        .as_ref()
+                        .and_then(|image| image.barcode_payloads.as_ref())
+                        .is_some_and(|payloads| !payloads.is_empty());
+                    if qr_cards_change_visibility {
+                        picker::show_detail_for_entry(live_entry);
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub(crate) fn refresh_clear_actions_after_config_change() {
     if filter_popover_open() {
         detail::dismiss_filter_popover();
     }
     text_style::update_clear_action_labels();
+}
+
+/// Commit a recomputed filtered list, its row-identity snapshots and the preserved selection as
+/// one UI-state transaction. The row views may be repainted only on a later queued refresh; a scan
+/// completion in that window must still resolve the selection against the same logical row list.
+fn commit_selection_state_for_history(
+    history: &[ClipEntry],
+    selected_entry: Option<&ClipEntry>,
+) -> Option<usize> {
+    let query = with_clipboard_ui(|ui| ui.search_query.clone());
+    let filter = *CLIP_FILTER.lock().unwrap();
+    let filtered = filtered_indices(history, &query, filter);
+    let filtered_row_entries = filtered
+        .iter()
+        .map(|&index| clip_entry_identity_snapshot(&history[index]))
+        .collect::<Vec<_>>();
+    let selected_display_index =
+        selected_entry.and_then(|entry| display_index_of_entry(history, &filtered, entry));
+    with_clipboard_ui(|ui| {
+        ui.filtered = filtered;
+        ui.filtered_row_entries = filtered_row_entries;
+        if let Some(index) = selected_display_index {
+            ui.picker_selection = index;
+        }
+    });
+    selected_display_index
+}
+
+/// Commit search text and the logical filtered rows together. The AppKit rows are still repainted
+/// after the typing debounce, but click and keyboard resolution must already describe the same
+/// logical list; otherwise a stale visible row can open one detail while Enter addresses another.
+fn commit_search_query_filter(query: String) {
+    let selected_entry = picker::selected_filtered_entry();
+    with_clipboard_ui(|ui| ui.search_query = query);
+    let history = CLIP_HISTORY.lock().unwrap();
+    let selected_display_index =
+        commit_selection_state_for_history(&history, selected_entry.as_ref());
+    if selected_entry.is_some() && selected_display_index.is_none() {
+        // A filter that excludes the selected entry must not leave its old number behind: after
+        // the logical list compacts, that number would name an unselected row and a query revert
+        // would then preserve the wrong identity. Invalidate the row views as well: when the query
+        // is reverted inside the debounce the render key can equal the last painted key again, yet
+        // the old highlight no longer describes the logical NO_SELECTION state.
+        with_clipboard_ui(|ui| {
+            ui.picker_selection = NO_SELECTION;
+            ui.rendered_rows = None;
+        });
+    }
 }
 
 /// Apply a changed entry limit NOW instead of leaving it to the next copy.
@@ -1901,9 +2011,11 @@ pub(crate) fn enforce_entry_limit() {
     let selected_entry = if selection == NO_SELECTION {
         None
     } else {
-        mapped_index(selection)
-            .and_then(|index| history.get(index))
-            .cloned()
+        picker::selected_filtered_entry_in_history(&history).or_else(|| {
+            mapped_index(selection)
+                .and_then(|index| history.get(index))
+                .cloned()
+        })
     };
     let (expired, dropped) = trim_history_to_limit(&mut history, max, now_secs(), ttl_secs());
     let changed = expired > 0 || dropped > 0;
@@ -1911,13 +2023,7 @@ pub(crate) fn enforce_entry_limit() {
     // a clamped old index would land on a different record while the detail pane still showed the
     // one the user had opened (its save button reads the selection, so it would save the wrong one).
     let selected_display_index = if changed {
-        let query = with_clipboard_ui(|ui| ui.search_query.clone());
-        let filter = *CLIP_FILTER.lock().unwrap();
-        let filtered = filtered_indices(&history, &query, filter);
-        with_clipboard_ui(|ui| ui.filtered = filtered.clone());
-        selected_entry
-            .as_ref()
-            .and_then(|entry| display_index_of_entry(&history, &filtered, entry))
+        commit_selection_state_for_history(&history, selected_entry.as_ref())
     } else {
         None
     };
@@ -1932,9 +2038,7 @@ pub(crate) fn enforce_entry_limit() {
     if let Some(snapshot) = snapshot {
         save_history_snapshot(snapshot);
     }
-    if let Some(index) = selected_display_index {
-        set_picker_selection(index);
-    } else if selected_entry.is_some() {
+    if selected_display_index.is_none() && selected_entry.is_some() {
         // The entry that was selected is gone (trimmed, expired, or no longer matching the search):
         // keeping the pane open would present a record the list no longer offers.
         hide_detail();
@@ -2721,6 +2825,16 @@ mod tests {
         let guard = super::storage::test_lock();
         super::storage::set_ready(super::keyring::test_key());
         guard
+    }
+
+    /// Restores process-global state on drop so a failing assertion cannot leak into the parallel
+    /// suite while its serialization guard is still held.
+    struct Restore<F: FnMut()>(F);
+
+    impl<F: FnMut()> Drop for Restore<F> {
+        fn drop(&mut self) {
+            (self.0)();
+        }
     }
 
     use super::{
@@ -3569,6 +3683,152 @@ mod tests {
         // An entry that is gone has no position (the detail pane closes for it).
         assert_eq!(display_index_of_entry(&shorter, &filtered, &a), None);
     }
+
+    /// Search text is the logical filter input even while the AppKit row repaint is debounced.
+    /// The filtered indices and identity snapshots must therefore move in the same commit as the
+    /// query; otherwise a stale visible row excluded by the new query can still be clicked while
+    /// the keyboard already addresses the new result set.
+    #[test]
+    fn search_input_commits_the_logical_rows_before_the_deferred_repaint() {
+        use super::model::{ClipFilter, CLIP_FILTER};
+        use super::{
+            clip_entry_identity_snapshot, commit_search_query_filter, picker_selection,
+            same_clip_entry_identity, set_picker_selection, with_clipboard_ui, NO_SELECTION,
+        };
+
+        let _guard = super::storage::test_lock();
+        let saved_history = CLIP_HISTORY.lock().unwrap().clone();
+        let saved_selection = picker_selection();
+        let saved_query = with_clipboard_ui(|ui| ui.search_query.clone());
+        let saved_filtered = with_clipboard_ui(|ui| ui.filtered.clone());
+        let saved_filtered_entries = with_clipboard_ui(|ui| ui.filtered_row_entries.clone());
+        let saved_rendered_rows = with_clipboard_ui(|ui| ui.rendered_rows.clone());
+        let saved_filter = *CLIP_FILTER.lock().unwrap();
+        let _restore = Restore(move || {
+            *CLIP_HISTORY.lock().unwrap() = saved_history.clone();
+            set_picker_selection(saved_selection);
+            with_clipboard_ui(|ui| {
+                ui.search_query = saved_query.clone();
+                ui.filtered = saved_filtered.clone();
+                ui.filtered_row_entries = saved_filtered_entries.clone();
+                ui.rendered_rows = saved_rendered_rows.clone();
+            });
+            *CLIP_FILTER.lock().unwrap() = saved_filter;
+        });
+
+        let alpha = entry("alpha");
+        let beta = entry("beta");
+        *CLIP_HISTORY.lock().unwrap() = vec![alpha.clone(), beta.clone()];
+        with_clipboard_ui(|ui| {
+            ui.search_query.clear();
+            ui.filtered = vec![0, 1];
+            ui.filtered_row_entries = vec![
+                clip_entry_identity_snapshot(&alpha),
+                clip_entry_identity_snapshot(&beta),
+            ];
+        });
+        *CLIP_FILTER.lock().unwrap() = ClipFilter::All;
+        set_picker_selection(1);
+
+        commit_search_query_filter("beta".to_string());
+        assert_eq!(with_clipboard_ui(|ui| ui.search_query.clone()), "beta");
+        assert_eq!(with_clipboard_ui(|ui| ui.filtered.clone()), vec![1]);
+        assert_eq!(picker_selection(), 0);
+        let selected = super::picker::selected_filtered_entry()
+            .expect("the selected beta survives the narrower query");
+        assert!(same_clip_entry_identity(&selected, &beta));
+        assert!(
+            !with_clipboard_ui(|ui| ui.filtered_row_entries.clone())
+                .iter()
+                .any(|entry| same_clip_entry_identity(entry, &alpha)),
+            "a row excluded by the new query must leave the logical click target set immediately"
+        );
+
+        set_picker_selection(NO_SELECTION);
+        commit_search_query_filter(String::new());
+        assert_eq!(picker_selection(), NO_SELECTION);
+        assert_eq!(with_clipboard_ui(|ui| ui.filtered.len()), 2);
+
+        // A selected row filtered out by the edit is cleared explicitly. Leaving its old number in
+        // place would transfer the selection to whichever row compacted into that slot, and a quick
+        // query revert would then preserve the wrong identity without repainting the highlight.
+        set_picker_selection(0);
+        with_clipboard_ui(|ui| {
+            ui.rendered_rows = Some(super::picker_rows_key(1, "", ClipFilter::All, false));
+        });
+        commit_search_query_filter("beta".to_string());
+        assert_eq!(picker_selection(), NO_SELECTION);
+        assert!(
+            with_clipboard_ui(|ui| ui.rendered_rows.is_none()),
+            "clearing the selection must force a repaint even if the query is reverted in the debounce"
+        );
+    }
+
+    /// Regression for the scan-before-queued-refresh interleaving after a limit change: expiry
+    /// moves A from display row 2 to row 1 while the row views are still waiting for their queued
+    /// rebuild. The identity snapshots must move in the same state commit as the filtered mapping,
+    /// or a scan refresh would resolve row 1 in the OLD snapshot and carry Y instead of A.
+    #[test]
+    fn the_limit_change_commits_the_filtered_rows_and_identity_snapshots_together() {
+        use super::model::{ClipFilter, CLIP_FILTER};
+        use super::{
+            clip_entry_identity_snapshot, commit_selection_state_for_history, picker_selection,
+            same_clip_entry_identity, set_picker_selection, with_clipboard_ui,
+        };
+
+        let _guard = super::storage::test_lock();
+        let saved_history = CLIP_HISTORY.lock().unwrap().clone();
+        let saved_selection = picker_selection();
+        let saved_filtered = with_clipboard_ui(|ui| ui.filtered.clone());
+        let saved_rendered = with_clipboard_ui(|ui| ui.filtered_row_entries.clone());
+        let saved_filter = *CLIP_FILTER.lock().unwrap();
+        let _restore = Restore(move || {
+            *CLIP_HISTORY.lock().unwrap() = saved_history.clone();
+            set_picker_selection(saved_selection);
+            with_clipboard_ui(|ui| {
+                ui.filtered = saved_filtered.clone();
+                ui.filtered_row_entries = saved_rendered.clone();
+            });
+            *CLIP_FILTER.lock().unwrap() = saved_filter;
+        });
+
+        let expired_x = entry("expired x");
+        let live_y = entry("live y");
+        let selected_a = entry("selected a");
+        let old_history = vec![expired_x, live_y.clone(), selected_a.clone()];
+        let old_rendered = old_history
+            .iter()
+            .map(clip_entry_identity_snapshot)
+            .collect::<Vec<_>>();
+        *CLIP_HISTORY.lock().unwrap() = old_history;
+        with_clipboard_ui(|ui| {
+            ui.filtered = vec![0, 1, 2];
+            ui.filtered_row_entries = old_rendered;
+        });
+        *CLIP_FILTER.lock().unwrap() = ClipFilter::All;
+        set_picker_selection(2);
+
+        // The trim half of the limit change has already removed X; commit the shorter list exactly
+        // as `enforce_entry_limit` does before it queues the visible row rebuild.
+        let post_expiry = vec![live_y, selected_a.clone()];
+        *CLIP_HISTORY.lock().unwrap() = post_expiry.clone();
+        let preserved = commit_selection_state_for_history(&post_expiry, Some(&selected_a));
+        assert_eq!(preserved, Some(1));
+        assert_eq!(picker_selection(), 1);
+
+        assert_eq!(
+            with_clipboard_ui(|ui| ui.filtered_row_entries.len()),
+            2,
+            "the identity snapshot list must move with the post-expiry filtered list"
+        );
+        let scan_target =
+            super::picker::selected_filtered_entry().expect("the selected entry survives expiry");
+        assert!(
+            same_clip_entry_identity(&scan_target, &selected_a),
+            "a scan refresh before the queued row rebuild must still carry A, not Y"
+        );
+    }
+
     #[test]
     fn an_expired_entry_does_not_hold_a_slot_against_the_cap() {
         // Unpinning moves an entry to the front of the unpinned block and keeps its timestamp, so
@@ -5433,6 +5693,64 @@ mod tests {
         assert_eq!(filtered_indices(&h, "", ClipFilter::Code), vec![3]);
     }
     #[test]
+    fn filtered_indices_matches_qr_payloads_only_while_recognition_is_enabled() {
+        use super::{filtered_indices_uncached, ClipFilter};
+        let mut qr = entry_image(b"qr-search-image");
+        qr.image.as_mut().unwrap().barcode_payloads = Some(vec![
+            "https://qr.example/Alpha".to_string(),
+            "WIFI:S:Home;T:WPA;P:secret;;".to_string(),
+        ]);
+        let h = vec![qr, entry("plain text")];
+
+        assert_eq!(
+            filtered_indices_uncached(&h, "QR.EXAMPLE", ClipFilter::All, true),
+            vec![0]
+        );
+        assert_eq!(
+            filtered_indices_uncached(&h, "secret", ClipFilter::All, true),
+            vec![0]
+        );
+        assert_eq!(
+            filtered_indices_uncached(&h, "qr.example", ClipFilter::Image, true),
+            vec![0]
+        );
+        assert!(filtered_indices_uncached(&h, "qr.example", ClipFilter::All, false).is_empty());
+        assert!(filtered_indices_uncached(&h, "secret", ClipFilter::All, false).is_empty());
+    }
+
+    #[test]
+    fn qr_filter_changes_move_positions_but_not_entry_identity() {
+        use super::{display_index_of_entry, filtered_indices_uncached, ClipFilter};
+        let selected = entry("qr notes");
+        let mut scanned = entry_image(b"qr-moving-image");
+        let before = vec![scanned.clone(), selected.clone()];
+        let before_filtered = filtered_indices_uncached(&before, "qr", ClipFilter::All, true);
+        assert_eq!(
+            display_index_of_entry(&before, &before_filtered, &selected),
+            Some(0)
+        );
+
+        scanned.image.as_mut().unwrap().barcode_payloads =
+            Some(vec!["https://qr.example/late".to_string()]);
+        let after = vec![scanned, selected.clone()];
+        let after_filtered = filtered_indices_uncached(&after, "qr", ClipFilter::All, true);
+        assert_eq!(after_filtered, vec![0, 1]);
+        assert_eq!(
+            display_index_of_entry(&after, &after_filtered, &selected),
+            Some(1),
+            "the pre-existing row must follow its identity when the scan inserts ahead of it"
+        );
+
+        let disabled_filtered = filtered_indices_uncached(&after, "qr", ClipFilter::All, false);
+        assert_eq!(disabled_filtered, vec![1]);
+        assert_eq!(
+            display_index_of_entry(&after, &disabled_filtered, &selected),
+            Some(0)
+        );
+        assert!(display_index_of_entry(&after, &disabled_filtered, &after[0]).is_none());
+    }
+
+    #[test]
     fn detail_action_is_active_only_for_the_open_selected_row() {
         use super::{detail_action_is_active, NO_SELECTION};
         assert!(detail_action_is_active(true, 2, 2));
@@ -5701,9 +6019,10 @@ mod tests {
             tile: sentinel(3),
             content: sentinel(4),
             barcode_badge: Some(sentinel(5)),
-            detail: sentinel(6),
-            pin: sentinel(7),
-            del: sentinel(8),
+            barcode_text: Some(sentinel(6)),
+            detail: sentinel(7),
+            pin: sentinel(8),
+            del: sentinel(9),
         };
         let owned: Vec<usize> = view
             .owned()
@@ -5711,7 +6030,7 @@ mod tests {
             .flatten()
             .map(|ptr| ptr.0 as usize)
             .collect();
-        assert_eq!(owned, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(owned, vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
     }
     #[test]
     fn the_options_popover_rows_match_the_filter_order() {

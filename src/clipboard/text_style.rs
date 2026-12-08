@@ -147,8 +147,20 @@ pub(super) fn row_image_draw_size(px_w: f64, px_h: f64, avail_w: f64, thumb_h: f
     (px_w * scale, px_h * scale)
 }
 
+/// Width available to the thumbnail well. A row with recognized QR text uses a square-ish media
+/// column and gives the rest to the payload; every other image row keeps the wide-preview rule.
+pub(super) fn row_image_media_width(avail_w: f64, thumb_h: f64, has_barcode_text: bool) -> f64 {
+    let avail_w = avail_w.max(1.0);
+    if has_barcode_text {
+        thumb_h.max(THUMB_W).min(avail_w)
+    } else {
+        avail_w
+    }
+}
+
 /// Compose an image row's preview; text rows return null. The preview fills the row's content
-/// column (like text does), fit-contained into `avail_w` x `thumb_h()` and left-aligned.
+/// column (like text does), fit-contained into `avail_w` x `thumb_h()` and left-aligned. QR rows
+/// use only the square media column here; their payload text stays a native row label.
 pub(super) unsafe fn make_row_image(entry: &ClipEntry, avail_w: f64) -> *mut AnyObject {
     let Some(img) = &entry.image else {
         return std::ptr::null_mut();
@@ -157,10 +169,13 @@ pub(super) unsafe fn make_row_image(entry: &ClipEntry, avail_w: f64) -> *mut Any
         return std::ptr::null_mut();
     }
     let palette = clipboard_palette();
+    let has_barcode_text = visible_barcode_payloads(img).is_some();
     let key = RowImageKey {
         image_hash: img.hash,
+        has_barcode_text,
         field_bg: palette.field_bg,
         card_border: palette.card_border,
+        material: material_cache_key(),
         thumb_h_bits: thumb_h().to_bits(),
         thumb_w_bits: avail_w.to_bits(),
     };
@@ -184,10 +199,13 @@ pub(super) unsafe fn make_row_image(entry: &ClipEntry, avail_w: f64) -> *mut Any
         release_obj(im);
         return std::ptr::null_mut();
     }
-    // Fit-contain into the row's whole content column, left-aligned like the text it replaces.
+    // Fit-contain into the media column, left-aligned like the text it replaces. A recognized
+    // QR payload turns the rest of the row over to a native single-line text label.
     let thumb_h = thumb_h();
     let avail_w = avail_w.max(1.0);
-    let (w, h) = row_image_draw_size(s.width, s.height, avail_w, thumb_h);
+    let media_w = row_image_media_width(avail_w, thumb_h, has_barcode_text);
+    let (w, h) = row_image_draw_size(s.width, s.height, media_w, thumb_h);
+    let well_w = w.max(THUMB_W).min(media_w);
     let target: *mut AnyObject = msg_send![class!(NSImage), alloc];
     let target: *mut AnyObject = msg_send![target, initWithSize: NSSize::new(avail_w, thumb_h)];
     let _: () = msg_send![target, lockFocus];
@@ -197,11 +215,12 @@ pub(super) unsafe fn make_row_image(entry: &ClipEntry, avail_w: f64) -> *mut Any
     let _: () = msg_send![fill, set];
     let box_path: *mut AnyObject = msg_send![
         class!(NSBezierPath),
-        bezierPathWithRoundedRect: NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(w.max(THUMB_W).min(avail_w), thumb_h)),
+        bezierPathWithRoundedRect: NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(well_w, thumb_h)),
         xRadius: THUMB_R,
         yRadius: THUMB_R
     ];
     let _: () = msg_send![box_path, fill];
+    let _: () = msg_send![class!(NSGraphicsContext), saveGraphicsState];
     // clip to the rounded rect, then draw the image.
     let _: () = msg_send![box_path, addClip];
     let dst = NSRect::new(NSPoint::new(0.0, (thumb_h - h) / 2.0), NSSize::new(w, h));
@@ -213,6 +232,7 @@ pub(super) unsafe fn make_row_image(entry: &ClipEntry, avail_w: f64) -> *mut Any
     let _: () = msg_send![ring, set];
     let _: () = msg_send![box_path, setLineWidth: 1.0f64];
     let _: () = msg_send![box_path, stroke];
+    let _: () = msg_send![class!(NSGraphicsContext), restoreGraphicsState];
     let _: () = msg_send![target, unlockFocus];
     release_obj(im);
     CFRetain(target as *const c_void);
@@ -1987,6 +2007,15 @@ mod tests {
         // Degenerate source still yields a usable rect instead of a zero-size image.
         let (w, h) = row_image_draw_size(0.0, 0.0, 240.0, 110.0);
         assert!(w >= 1.0 && h >= 1.0);
+    }
+
+    #[test]
+    fn qr_rows_reserve_the_text_column_instead_of_letting_the_preview_span_it() {
+        for thumb_h in [30.0, 70.0, 110.0] {
+            assert_eq!(row_image_media_width(480.0, thumb_h, false), 480.0);
+            assert_eq!(row_image_media_width(480.0, thumb_h, true), thumb_h);
+        }
+        assert_eq!(row_image_media_width(20.0, 30.0, true), 20.0);
     }
 
     #[test]

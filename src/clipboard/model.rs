@@ -800,6 +800,32 @@ pub(super) fn same_clip_entry_identity(a: &ClipEntry, b: &ClipEntry) -> bool {
     }
 }
 
+/// The identity-only form of an entry rendered in the picker. Image snapshots drop the preview
+/// allocation; text snapshots must keep the exact text because exact text equality is the entry's
+/// identity. The metadata fields are intentionally empty: `same_clip_entry_identity` ignores them.
+pub(super) fn clip_entry_identity_snapshot(entry: &ClipEntry) -> ClipEntry {
+    let image = entry.image.as_ref().map(|image| ImageEntry {
+        uti: String::new(),
+        hash: image.hash,
+        data_path: std::path::PathBuf::new(),
+        preview_png: Arc::new(Vec::new()),
+        source_path: image.source_path.clone(),
+        barcode_payloads: None,
+    });
+    ClipEntry {
+        text: if image.is_some() {
+            String::new()
+        } else {
+            entry.text.clone()
+        },
+        image,
+        pinned: false,
+        source_app: String::new(),
+        source_key: String::new(),
+        copied_at: None,
+    }
+}
+
 /// Where `entry` sits in a display list over `history`, by IDENTITY; `None` when it is not in it.
 ///
 /// A selection is an index into the filtered list, and expiry or a lowered entry limit removes
@@ -1205,11 +1231,9 @@ pub(super) enum ClipFilter {
 /// the active filter.
 pub(super) static CLIP_FILTER: Mutex<ClipFilter> = Mutex::new(ClipFilter::All);
 
-#[cfg(not(test))]
-/// Cached lowercase text and classification: reused across every keystroke/rebuild and
-/// rebuilt only when the history revision changes.
-#[cfg(not(test))]
-type FilterTextLowerCache = Option<(u64, Vec<String>, Vec<TextKind>)>;
+/// Cached lowercase row/search text and classification: reused across every keystroke/rebuild and
+/// rebuilt when the history revision or the QR-feature switch changes.
+type FilterTextLowerCache = Option<(u64, bool, Vec<String>, Vec<String>, Vec<TextKind>)>;
 
 #[cfg(not(test))]
 static FILTER_TEXT_LOWER_CACHE: LazyLock<Mutex<FilterTextLowerCache>> =
@@ -1273,6 +1297,88 @@ pub(super) fn matches_filter(e: &ClipEntry, f: ClipFilter) -> bool {
     matches_filter_kind(e, classify_text(&e.text), f)
 }
 
+/// Lowercase QR payload text contributing to search. The payloads are separate from
+/// `ClipEntry::text`: they describe the image, and the feature switch decides whether they may
+/// participate in search at all.
+fn barcode_search_text_lower(entry: &ClipEntry, recognition_enabled: bool) -> String {
+    entry
+        .image
+        .as_ref()
+        .and_then(|image| enabled_barcode_payloads(image, recognition_enabled))
+        .map(|payloads| payloads.join("\n").to_lowercase())
+        .unwrap_or_default()
+}
+
+/// The uncached filtered-display list for one explicit recognition state. Tests use this form so
+/// they never have to mutate the process-wide configuration; production wraps the same matching
+/// inputs in its revision cache.
+#[cfg(test)]
+pub(super) fn filtered_indices_uncached(
+    history: &[ClipEntry],
+    query: &str,
+    filter: ClipFilter,
+    recognition_enabled: bool,
+) -> Vec<usize> {
+    let q = query.to_lowercase();
+    history
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| {
+            matches_filter(e, filter)
+                && (q.is_empty()
+                    || e.text.to_lowercase().contains(&q)
+                    || barcode_search_text_lower(e, recognition_enabled).contains(&q))
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// Cached filtering for one caller-supplied cache instance. `revision` is the caller's history
+/// version: scan completion, deletion and reordering all bump it, so equal revisions mean the
+/// entry sequence may be reused. The recognition state is both part of the cache key and the only
+/// state passed to payload extraction, preventing a mixed on/off cache.
+fn filtered_indices_with_cache(
+    history: &[ClipEntry],
+    query: &str,
+    filter: ClipFilter,
+    revision: u64,
+    recognition_enabled: bool,
+    cache: &mut FilterTextLowerCache,
+) -> Vec<usize> {
+    let q = query.to_lowercase();
+    let rebuild = cache.as_ref().is_none_or(
+        |(cached_revision, cached_recognition, texts, barcodes, kinds)| {
+            *cached_revision != revision
+                || *cached_recognition != recognition_enabled
+                || texts.len() != history.len()
+                || barcodes.len() != history.len()
+                || kinds.len() != history.len()
+        },
+    );
+    if rebuild {
+        *cache = Some((
+            revision,
+            recognition_enabled,
+            history.iter().map(|e| e.text.to_lowercase()).collect(),
+            history
+                .iter()
+                .map(|entry| barcode_search_text_lower(entry, recognition_enabled))
+                .collect(),
+            history.iter().map(|e| classify_text(&e.text)).collect(),
+        ));
+    }
+    let (_, _, texts, barcodes, kinds) = cache.as_ref().unwrap();
+    history
+        .iter()
+        .enumerate()
+        .filter(|(i, e)| {
+            matches_filter_kind(e, kinds[*i], filter)
+                && (q.is_empty() || texts[*i].contains(&q) || barcodes[*i].contains(&q))
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
 /// + All = every entry; case-insensitive substring match).
 pub(super) fn filtered_indices(
     history: &[ClipEntry],
@@ -1291,42 +1397,20 @@ pub(super) fn filtered_indices(
         // Reuse the lowercase text and classification built for the current history revision so
         // each keystroke avoids a fresh lowercase copy and classify_text for every entry.
         let revision = super::history_revision();
+        let recognition_enabled = recognize_qr_codes();
         let mut cache = FILTER_TEXT_LOWER_CACHE.lock().unwrap();
-        let rebuild = cache
-            .as_ref()
-            .is_none_or(|(cached_revision, texts, kinds)| {
-                *cached_revision != revision
-                    || texts.len() != history.len()
-                    || kinds.len() != history.len()
-            });
-        if rebuild {
-            *cache = Some((
-                revision,
-                history.iter().map(|e| e.text.to_lowercase()).collect(),
-                history.iter().map(|e| classify_text(&e.text)).collect(),
-            ));
-        }
-        let (_, texts, kinds) = cache.as_ref().unwrap();
-        history
-            .iter()
-            .enumerate()
-            .filter(|(i, e)| {
-                matches_filter_kind(e, kinds[*i], filter)
-                    && (q.is_empty() || texts[*i].contains(&q))
-            })
-            .map(|(i, _)| i)
-            .collect()
+        filtered_indices_with_cache(
+            history,
+            query,
+            filter,
+            revision,
+            recognition_enabled,
+            &mut cache,
+        )
     }
 
     #[cfg(test)]
-    history
-        .iter()
-        .enumerate()
-        .filter(|(_, e)| {
-            matches_filter(e, filter) && (q.is_empty() || e.text.to_lowercase().contains(&q))
-        })
-        .map(|(i, _)| i)
-        .collect()
+    filtered_indices_uncached(history, query, filter, recognize_qr_codes())
 }
 
 /// Display index -> history index (via the current filtered list; None when out of range).
@@ -1380,4 +1464,102 @@ pub(super) fn trim_history_to_limit(
     let expired = expire_entries(history, now_secs, ttl_secs);
     let dropped = trim_to_max(history, max);
     (expired, dropped)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn entry(text: &str) -> ClipEntry {
+        ClipEntry {
+            text: text.to_string(),
+            image: None,
+            pinned: false,
+            source_app: String::new(),
+            source_key: String::new(),
+            copied_at: None,
+        }
+    }
+
+    fn qr_image(payloads: Option<Vec<String>>) -> ClipEntry {
+        ClipEntry {
+            text: String::new(),
+            image: Some(ImageEntry {
+                uti: "public.png".to_string(),
+                hash: 42,
+                data_path: std::path::PathBuf::new(),
+                preview_png: Arc::new(vec![1]),
+                source_path: None,
+                barcode_payloads: payloads,
+            }),
+            pinned: false,
+            source_app: String::new(),
+            source_key: String::new(),
+            copied_at: None,
+        }
+    }
+
+    #[test]
+    fn the_filter_cache_rebuilds_for_the_switch_and_history_revision() {
+        let mut history = vec![
+            qr_image(Some(vec!["https://qr.example/late".to_string()])),
+            entry("qr notes"),
+        ];
+        let mut cache = None;
+        let enabled = filtered_indices_with_cache(
+            &history,
+            "qr.example",
+            ClipFilter::All,
+            10,
+            true,
+            &mut cache,
+        );
+        assert_eq!(enabled, vec![0]);
+        let disabled = filtered_indices_with_cache(
+            &history,
+            "qr.example",
+            ClipFilter::All,
+            10,
+            false,
+            &mut cache,
+        );
+        assert!(
+            disabled.is_empty(),
+            "the same revision must not reuse the enabled cache"
+        );
+        let reenabled = filtered_indices_with_cache(
+            &history,
+            "qr.example",
+            ClipFilter::All,
+            10,
+            true,
+            &mut cache,
+        );
+        assert_eq!(reenabled, vec![0]);
+
+        history[0].image.as_mut().unwrap().barcode_payloads =
+            Some(vec!["https://new.example/scan".to_string()]);
+        let stale_revision = filtered_indices_with_cache(
+            &history,
+            "new.example",
+            ClipFilter::All,
+            10,
+            true,
+            &mut cache,
+        );
+        assert!(
+            stale_revision.is_empty(),
+            "content changes require a revision bump"
+        );
+        let new_revision = filtered_indices_with_cache(
+            &history,
+            "new.example",
+            ClipFilter::All,
+            11,
+            true,
+            &mut cache,
+        );
+        assert_eq!(new_revision, vec![0]);
+    }
 }

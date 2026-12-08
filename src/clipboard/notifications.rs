@@ -318,7 +318,7 @@ extern "C" fn picker_refresh_rows(_self: *mut c_void, _cmd: Sel, _arg: *mut c_vo
         }
 
         unsafe {
-            rebuild_rows();
+            rebuild_rows_preserving_selection();
         }
     });
 }
@@ -345,7 +345,7 @@ extern "C" fn picker_refresh_search_rows(_self: *mut c_void, _cmd: Sel, _arg: *m
         });
         if !rows_current {
             unsafe {
-                rebuild_rows();
+                rebuild_rows_preserving_selection();
             }
         }
     });
@@ -2025,7 +2025,7 @@ unsafe fn set_search_clear_button_visible(visible: bool) {
 }
 
 pub(super) fn clear_search() {
-    with_clipboard_ui(|ui| ui.search_query.clear());
+    commit_search_query_filter(String::new());
     SEARCH_CLEAR_HOVERED.store(false, Ordering::SeqCst);
     unsafe { set_search_clear_button_visible(false) };
     // The clear actions name the scope they clear, which is no longer "current view".
@@ -2050,7 +2050,7 @@ extern "C" fn search_field_changed(_self: *mut c_void, _cmd: Sel, note: *mut c_v
         let s: *mut AnyObject = unsafe { msg_send![field, stringValue] };
         let q = unsafe { nsstring_to_rust(s) };
         let has_query = !q.is_empty();
-        with_clipboard_ui(|ui| ui.search_query = q);
+        commit_search_query_filter(q);
         if !has_query {
             SEARCH_CLEAR_HOVERED.store(false, Ordering::SeqCst);
         }
@@ -2288,11 +2288,20 @@ pub(super) unsafe fn navigate_from_search_field(up: bool) {
         // still required, otherwise the new list index is applied to stale rows.
         if picker_rows_are_current() {
             refresh_selection(previous, sel);
+            // A query edited while the repaint was pending can leave the rendered detail outside
+            // the logical result set even when the render key has become current again.
+            super::detail::hide_detail_if_rendered_entry_left_results();
         } else {
-            rebuild_rows();
+            // Preserve the explicit first/last-row selection by identity and close a detail whose
+            // entry the new query filtered out; a plain positional rebuild could otherwise leave
+            // the old detail presenting one entry while Enter addressed another.
+            super::detail::rebuild_rows_preserving_selection();
         }
-        // With the detail open, its filled action icon must follow the new selection.
+        // List navigation while the detail is open follows the selection live, exactly like the
+        // container arrow keys. If the detail entry was filtered out the check/rebuild above has
+        // already closed it, so this only retargets a still-valid detail.
         if detail_visible() {
+            show_detail_for_sel();
             refresh_detail_action_visuals();
         }
         // With ↑ the tail is selected while the viewport is still at the top: use the
