@@ -1,8 +1,11 @@
 use flume::{Receiver, Sender};
+use std::borrow::Cow;
+use std::ffi::{c_char, CString};
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::os::raw::c_int;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
@@ -124,17 +127,13 @@ fn writer_loop(rx: Receiver<String>, is_dev: bool, file_path: Option<LogDestinat
     if is_dev {
         print!("{}", startup);
     }
-    if let Some(ref mut f) = file {
-        f.write_line(&startup);
-    }
+    write_to_file(&mut file, &startup);
 
     while let Ok(msg) = rx.recv() {
         if is_dev {
             print!("{}", msg); // msg already contains \n
         }
-        if let Some(ref mut f) = file {
-            f.write_line(&msg);
-        }
+        write_to_file(&mut file, &msg);
     }
 }
 
@@ -147,23 +146,54 @@ struct RollingLogFile {
     writer: BufWriter<std::fs::File>,
     path: PathBuf,
     rolling: bool,
-    bytes_written: u64,
+    identity: FileIdentity,
+    disabled: bool,
+}
+
+/// The inode the writer owns. Comparing it with the path is what distinguishes "the file is
+/// still there" from "a new file now has the same name"; bytes written to the old inode after a
+/// replacement are invisible and, once rotation can no longer happen by path, unbounded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileIdentity {
+    dev: u64,
+    ino: u64,
+}
+
+impl FileIdentity {
+    fn of(metadata: &fs::Metadata) -> Self {
+        Self {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+        }
+    }
+}
+
+/// Write one line while the destination is still usable. A destination whose rotation can no
+/// longer be trusted is dropped instead of growing without its size bound.
+fn write_to_file(file: &mut Option<RollingLogFile>, msg: &str) {
+    let keep_writing = file.as_mut().is_some_and(|log| log.write_line(msg));
+    if !keep_writing {
+        *file = None;
+    }
+}
+
+/// Records larger than the file's whole budget cannot be rotated into compliance, so they are
+/// dropped and replaced by this bounded notice. The notice is deliberately small enough to fit in
+/// an empty active file; losing one pathological record is better than letting it defeat rotation.
+fn bounded_record(msg: &str) -> Cow<'_, str> {
+    if msg.len() as u64 <= LOG_MAX_BYTES {
+        Cow::Borrowed(msg)
+    } else {
+        Cow::Owned(format!(
+            "{} INFO  [logger] dropped oversized log record ({} bytes)\n",
+            now_timestamp(),
+            msg.len()
+        ))
+    }
 }
 
 impl RollingLogFile {
     fn open(destination: LogDestination) -> Option<Self> {
-        let bytes_written = match fs::metadata(&destination.path) {
-            Ok(metadata) => metadata.len(),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
-            Err(error) => {
-                eprintln!(
-                    "[logger] cannot inspect log file {}: {}",
-                    destination.path.display(),
-                    error
-                );
-                0
-            }
-        };
         let file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -177,33 +207,160 @@ impl RollingLogFile {
                 );
             })
             .ok()?;
+        let metadata = file
+            .metadata()
+            .map_err(|error| {
+                eprintln!(
+                    "[logger] cannot inspect log file {}: {}",
+                    destination.path.display(),
+                    error
+                );
+            })
+            .ok()?;
         Some(Self {
             writer: BufWriter::new(file),
             path: destination.path,
             rolling: destination.rolling,
-            bytes_written,
+            identity: FileIdentity::of(&metadata),
+            disabled: false,
         })
     }
 
-    fn write_line(&mut self, msg: &str) {
-        let msg_len = msg.len() as u64;
-        if self.rolling
-            && self.bytes_written > 0
-            && self.bytes_written.saturating_add(msg_len) > LOG_MAX_BYTES
-        {
-            if let Err(error) = self.rotate() {
-                eprintln!(
-                    "[logger] cannot rotate log file {}: {}",
+    /// Write one line. `false` means the file is no longer a safe destination: its identity,
+    /// size or rotation state cannot be verified, so continuing to append could remove the size
+    /// bound. The caller drops the destination when this returns `false`.
+    fn write_line(&mut self, msg: &str) -> bool {
+        if self.disabled {
+            return false;
+        }
+        if self.rolling {
+            if let Err(error) = self.sync_current_file() {
+                self.disable(&format!(
+                    "cannot synchronize log file {}: {}",
                     self.path.display(),
                     error
-                );
+                ));
+                return false;
             }
         }
-        if self.writer.write_all(msg.as_bytes()).is_ok() {
-            self.bytes_written = self.bytes_written.saturating_add(msg_len);
+        let record = if self.rolling {
+            bounded_record(msg)
+        } else {
+            Cow::Borrowed(msg)
+        };
+        let record_len = record.len() as u64;
+        if self.rolling {
+            let current_len = match self.current_len() {
+                Ok(len) => len,
+                Err(error) => {
+                    self.disable(&format!(
+                        "cannot measure log file {}: {}",
+                        self.path.display(),
+                        error
+                    ));
+                    return false;
+                }
+            };
+            if current_len.saturating_add(record_len) > LOG_MAX_BYTES {
+                if let Err(error) = self.rotate() {
+                    self.disable(&format!(
+                        "cannot rotate log file {}: {}",
+                        self.path.display(),
+                        error
+                    ));
+                    return false;
+                }
+            }
         }
-        // flush each line: at most 1 msg lost on crash
-        let _ = self.writer.flush();
+        let written = self
+            .writer
+            .write_all(record.as_bytes())
+            .and_then(|()| self.writer.flush());
+        // A failed write/flush may already have put an unknown prefix on disk. Retrying the same
+        // record can duplicate that prefix, while retrying only the remainder cannot be derived
+        // from the error; failing closed is the only response that preserves both the size bound
+        // and the log stream's record boundaries.
+        if let Err(error) = written {
+            self.disable(&format!(
+                "cannot write log file {}: {}",
+                self.path.display(),
+                error
+            ));
+            return false;
+        }
+        true
+    }
+
+    /// Keep the descriptor attached to the file the path currently names. Both a missing path and
+    /// a same-name replacement are recoverable: reopen the path and continue there. Any error is
+    /// left to the caller, which disables file output rather than writing into an inode the user
+    /// can no longer open.
+    fn sync_current_file(&mut self) -> std::io::Result<()> {
+        match fs::metadata(&self.path) {
+            Ok(metadata) => {
+                if FileIdentity::of(&metadata) != self.identity {
+                    self.reopen_current_path()?;
+                    eprintln!(
+                        "[logger] log file {} was replaced; reopened the current file",
+                        self.path.display()
+                    );
+                }
+                Ok(())
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.reopen_current_path()?;
+                eprintln!(
+                    "[logger] log file {} was missing; reopened it",
+                    self.path.display()
+                );
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Reopen the active path after it was deleted or replaced underneath the process. The old
+    /// descriptor is closed when the writer is replaced; preserving future records in the file the
+    /// path names now is the only bounded recovery.
+    fn reopen_current_path(&mut self) -> std::io::Result<()> {
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)?;
+        self.install_file(file)
+    }
+
+    fn install_file(&mut self, file: std::fs::File) -> std::io::Result<()> {
+        let metadata = file.metadata()?;
+        let identity = FileIdentity::of(&metadata);
+        self.writer = BufWriter::new(file);
+        self.identity = identity;
+        Ok(())
+    }
+
+    /// The length of the descriptor this writer owns. The write path flushes every accepted line,
+    /// and a failed flush disables the file, so at this boundary there is no buffered payload that
+    /// the metadata would miss.
+    fn current_len(&self) -> std::io::Result<u64> {
+        Ok(self.writer.get_ref().metadata()?.len())
+    }
+
+    /// Stop file output and leave the reason outside the log pipeline. `eprintln` is recaptured
+    /// into that same pipeline after startup, so the independent copy goes to macOS unified
+    /// logging through `syslog`: it does not depend on the log directory staying writable.
+    fn disable(&mut self, reason: &str) {
+        let one_line_reason = reason.replace(['\n', '\r'], " ");
+        let notice = format!(
+            "file logging disabled for {}: {}",
+            self.path.display(),
+            one_line_reason
+        );
+        eprintln!("[logger] {notice}");
+        emit_independent_log(&notice);
+        self.disabled = true;
     }
 
     fn rotate(&mut self) -> std::io::Result<()> {
@@ -219,14 +376,17 @@ impl RollingLogFile {
             }
         }
         fs::rename(&self.path, backup_path(&self.path, 1))?;
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)?;
-        self.writer = BufWriter::new(file);
-        self.bytes_written = 0;
-        Ok(())
+        // The rotation must produce an empty file. `create` would silently adopt a file another
+        // writer managed to recreate in the rename/open gap; if that file was already full, this
+        // writer would append past the budget it had just measured on the old inode. A same-name
+        // winner makes the rotation fail closed instead.
+        let file = create_rotated_active_file(&self.path)?;
+        self.install_file(file)
     }
+}
+
+fn create_rotated_active_file(path: &Path) -> std::io::Result<std::fs::File> {
+    OpenOptions::new().create_new(true).append(true).open(path)
 }
 
 fn backup_path(path: &Path, index: usize) -> PathBuf {
@@ -237,9 +397,40 @@ fn backup_path(path: &Path, index: usize) -> PathBuf {
 
 extern "C" {
     fn pipe(fds: *mut c_int) -> c_int;
+    fn syslog(priority: c_int, fmt: *const c_char, ...);
     fn dup2(oldfd: c_int, newfd: c_int) -> c_int;
     fn read(fd: c_int, buf: *mut std::ffi::c_void, count: usize) -> isize;
     fn close(fd: c_int) -> c_int;
+}
+
+/// Unified-logging emergency exit for the one message the file pipeline cannot carry: why file
+/// logging stopped. The text is bounded because unified logging itself caps dynamic content, and
+/// NUL/control newlines are removed so one reason remains one record.
+fn emit_independent_log(message: &str) {
+    const LOG_USER: c_int = 1 << 3;
+    const LOG_ERR: c_int = 3;
+    const SYSLOG_FORMAT: &[u8] = b"%s\0";
+    const MAX_MESSAGE_BYTES: usize = 900;
+
+    let mut message = message.replace(['\n', '\r', '\0'], " ");
+    if message.len() > MAX_MESSAGE_BYTES {
+        let mut end = MAX_MESSAGE_BYTES;
+        while !message.is_char_boundary(end) {
+            end -= 1;
+        }
+        message.truncate(end);
+        message.push_str("...");
+    }
+    let Ok(message) = CString::new(message) else {
+        return;
+    };
+    unsafe {
+        syslog(
+            LOG_USER | LOG_ERR,
+            SYSLOG_FORMAT.as_ptr() as *const c_char,
+            message.as_ptr(),
+        );
+    }
 }
 
 /// Redirect the process's stderr (fd 2) to a pipe; a reader thread hands each line to
@@ -641,5 +832,142 @@ mod tests {
             LOG_MAX_BYTES
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "next message\n");
+    }
+
+    #[test]
+    fn rolling_log_reopens_after_its_directory_is_deleted() {
+        let root = tempfile::tempdir().unwrap();
+        let log_dir = root.path().join("logs");
+        std::fs::create_dir(&log_dir).unwrap();
+        let path = log_dir.join("oh-my-tab.log");
+        std::fs::write(&path, "active").unwrap();
+
+        let destination = LogDestination {
+            path: path.clone(),
+            rolling: true,
+        };
+        let mut log = RollingLogFile::open(destination).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(&log_dir).unwrap();
+
+        assert!(log.write_line("after delete\n"));
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "after delete\n");
+    }
+
+    #[test]
+    fn rolling_log_disables_instead_of_appending_when_rotation_cannot_complete() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oh-my-tab.log");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(LOG_MAX_BYTES).unwrap();
+        drop(file);
+        // A directory at the oldest backup's path cannot be removed as a file. The exact errno
+        // is platform-specific; what matters is that it is not "the active file was deleted",
+        // so reopening it would merely repeat the same failure forever.
+        std::fs::create_dir(backup_path(&path, LOG_BACKUP_COUNT)).unwrap();
+
+        let destination = LogDestination {
+            path: path.clone(),
+            rolling: true,
+        };
+        let mut log = RollingLogFile::open(destination).unwrap();
+
+        assert!(!log.write_line("next message\n"));
+        assert!(!log.write_line("must not append\n"));
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), LOG_MAX_BYTES);
+    }
+
+    #[test]
+    fn rolling_log_follows_a_same_name_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oh-my-tab.log");
+        std::fs::write(&path, "original\n").unwrap();
+
+        let destination = LogDestination {
+            path: path.clone(),
+            rolling: true,
+        };
+        let mut log = RollingLogFile::open(destination).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, "replacement\n").unwrap();
+
+        assert!(log.write_line("after replacement\n"));
+
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "replacement\nafter replacement\n"
+        );
+    }
+
+    #[test]
+    fn rolling_log_drops_an_oversized_record_on_an_empty_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oh-my-tab.log");
+        let destination = LogDestination {
+            path: path.clone(),
+            rolling: true,
+        };
+        let mut log = RollingLogFile::open(destination).unwrap();
+        let oversized = "x".repeat(LOG_MAX_BYTES as usize + 1);
+
+        assert!(log.write_line(&oversized));
+
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.len() < LOG_MAX_BYTES as usize);
+        assert!(written.contains("dropped oversized log record"));
+    }
+
+    #[test]
+    fn rolling_log_drops_an_oversized_record_after_rotation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oh-my-tab.log");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(LOG_MAX_BYTES).unwrap();
+        drop(file);
+        let destination = LogDestination {
+            path: path.clone(),
+            rolling: true,
+        };
+        let mut log = RollingLogFile::open(destination).unwrap();
+        let oversized = "x".repeat(LOG_MAX_BYTES as usize + 1);
+
+        assert!(log.write_line(&oversized));
+
+        assert_eq!(
+            std::fs::metadata(backup_path(&path, 1)).unwrap().len(),
+            LOG_MAX_BYTES
+        );
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.len() < LOG_MAX_BYTES as usize);
+        assert!(written.contains("dropped oversized log record"));
+    }
+
+    #[test]
+    fn rotated_active_file_creation_refuses_an_existing_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oh-my-tab.log");
+        std::fs::write(&path, "already here").unwrap();
+
+        let error = create_rotated_active_file(&path).unwrap_err();
+
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "already here");
+    }
+
+    #[test]
+    fn a_non_rolling_custom_file_keeps_an_oversized_record_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("custom.log");
+        let destination = LogDestination {
+            path: path.clone(),
+            rolling: false,
+        };
+        let mut log = RollingLogFile::open(destination).unwrap();
+        let oversized = "x".repeat(LOG_MAX_BYTES as usize + 1);
+
+        assert!(log.write_line(&oversized));
+
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), LOG_MAX_BYTES + 1);
     }
 }
