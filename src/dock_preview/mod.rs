@@ -102,12 +102,12 @@ static DOCK_CLICK: MainThreadSlot<Option<dock_click::Handle>> =
 /// yet. The value is the observer session the press belongs to (0 = nothing pending): a press
 /// reported while an older session was current must not act on the new one.
 static DOCK_CLICK_PENDING: AtomicU64 = AtomicU64::new(0);
-/// The Dock tile a press dismissed, with the app it belonged to. While the pointer stays on that
-/// tile no preview opens again: Windows does not re-show the flyout for the button it just closed,
-/// and the Dock keeps reporting the same selected tile after a click. A notification for another app
+/// The Dock tile hit lane a press dismissed, with the app it belonged to. While the pointer stays
+/// in that lane no preview opens again: Windows does not re-show the flyout for the button it
+/// just closed, and the Dock keeps reporting the same selected tile after a click. A notification for another app
 /// (or for a non-app tile) means the pointer moved on, and the tick also clears the latch as soon as
 /// the pointer leaves the tile.
-static DISMISSED_TILE: LazyLock<Mutex<Option<(i32, Rect)>>> = LazyLock::new(|| Mutex::new(None));
+static DISMISSED_TILE: LazyLock<Mutex<Option<(i32, TileHit)>>> = LazyLock::new(|| Mutex::new(None));
 /// The last press on the Dock. A press can reach the main thread in the same turn as the hover
 /// notification for the tile it pressed, when there is no panel, pending open or collection yet; the
 /// session, point and time are what let the open that follows recognize that press.
@@ -338,14 +338,38 @@ struct DockPress {
     point: (f64, f64),
 }
 
+#[derive(Clone, Copy)]
+struct TileHit {
+    tile: Rect,
+    edge: DockEdge,
+    lane: Rect,
+    screen: Option<Rect>,
+}
+
+impl TileHit {
+    fn contains(self, point: (f64, f64)) -> bool {
+        self.lane.contains(point)
+    }
+
+    fn consistent_with(self, dock: DockState) -> bool {
+        self.screen == dock.screen && dock.edge == Some(self.edge)
+    }
+
+    fn contains_current(self, point: (f64, f64), dock: DockState) -> bool {
+        self.consistent_with(dock) && self.contains(point)
+    }
+}
+
 #[derive(Clone)]
 struct PendingOpen {
     at: Instant,
     pid: i32,
     bundle: String,
-    icon: Rect,
-    edge: DockEdge,
+    hit: TileHit,
     request: u64,
+    /// Whether the first interruption was logged. The state itself must restart the hover timer
+    /// every time; this only keeps the diagnostic from repeating on every tick.
+    deferred: bool,
 }
 
 #[derive(Clone)]
@@ -353,8 +377,7 @@ struct CurrentApp {
     pid: i32,
     identity_key: String,
     process_start_time_us: Option<u64>,
-    anchor: Rect,
-    edge: DockEdge,
+    hit: TileHit,
     request: u64,
 }
 
@@ -362,8 +385,7 @@ struct CurrentApp {
 struct CollectContext {
     request: u64,
     bundle: String,
-    anchor: Rect,
-    edge: DockEdge,
+    hit: TileHit,
     visible: Rect,
     /// A development open (`--show-dock-preview`) has no real hover to revalidate against.
     dev: bool,
@@ -894,9 +916,8 @@ fn update_dock_reveal_keeper(anchor: Rect, edge: DockEdge) {
 /// Release the Dock so it can hide again once the panel is gone. A pointer that is back on the
 /// Dock keeps it visible by itself, so no farewell event is posted in that case.
 fn stop_dock_reveal_keeper() {
-    let pointer_on_dock = pointer_in_cg()
-        .zip(DOCK_STATE.lock().unwrap().list)
-        .is_some_and(|(pointer, list)| list.contains(pointer));
+    let dock = *DOCK_STATE.lock().unwrap();
+    let pointer_on_dock = pointer_in_cg().is_some_and(|pointer| dock_hit_contains(dock, pointer));
     if let Some(handle) = DOCK_REVEAL.lock().unwrap().as_ref() {
         handle.stop(!pointer_on_dock);
     }
@@ -1353,7 +1374,7 @@ fn dismiss_for_dock_click(session: u64) {
         .lock()
         .unwrap()
         .as_ref()
-        .map(|open| (open.pid, open.icon));
+        .map(|open| (open.pid, open.hit));
     // A hover between its open delay and its panel has neither a panel nor a pending entry: its
     // collector is already running. That press must dismiss the preview too, or the panel would
     // appear just after the click that was meant to close it. A context left behind by a request
@@ -1365,7 +1386,7 @@ fn dismiss_for_dock_click(session: u64) {
             .filter(|context| {
                 decisions::event_is_current(context.request, REQUEST.load(Ordering::Acquire))
             })
-            .map(|context| (context.pid, context.anchor))
+            .map(|context| (context.pid, context.hit))
     };
     let visible = panel::is_visible();
     if !visible && pending_target.is_none() && collecting_target.is_none() {
@@ -1378,7 +1399,7 @@ fn dismiss_for_dock_click(session: u64) {
             .lock()
             .unwrap()
             .as_ref()
-            .map(|app| (app.pid, app.anchor))
+            .map(|app| (app.pid, app.hit))
     });
     // The press stays for the pressed tile's own open. Pressing tile B while tile A's preview is
     // shown dismisses A here, and B's hover notification may arrive after this: the press point is
@@ -1391,10 +1412,40 @@ fn dismiss_for_dock_click(session: u64) {
         PRESS_DISMISSALS.fetch_add(1, Ordering::AcqRel);
     }
     hide_panel();
-    if let Some(target) = target {
-        *DISMISSED_TILE.lock().unwrap() = Some(target);
+    if let Some((pid, hit)) = target {
+        *DISMISSED_TILE.lock().unwrap() = Some((pid, hit));
     }
     log_debug!("[dock-preview] Dock press dismissed the preview");
+}
+
+fn dock_hit_contains(dock: DockState, pointer: (f64, f64)) -> bool {
+    match (dock.edge, dock.list, dock.screen) {
+        (Some(edge), Some(list), Some(screen)) => {
+            layout::open_dock_lane(edge, list, screen).contains(pointer)
+        }
+        (_, Some(list), _) => list.contains(pointer),
+        _ => false,
+    }
+}
+
+fn tile_hit(tile: Rect, edge: DockEdge) -> TileHit {
+    let dock = *DOCK_STATE.lock().unwrap();
+    let lane = match (dock.list, dock.screen) {
+        (Some(list), Some(screen)) => layout::open_tile_lane(edge, tile, list, screen),
+        _ => tile,
+    };
+    TileHit {
+        tile,
+        edge,
+        lane,
+        screen: dock.screen,
+    }
+}
+
+fn current_dismissed_tile() -> Option<(i32, Rect)> {
+    let dock = *DOCK_STATE.lock().unwrap();
+    (*DISMISSED_TILE.lock().unwrap())
+        .and_then(|(pid, hit)| hit.consistent_with(dock).then_some((pid, hit.lane)))
 }
 
 /// Apply one tick's pointer sample to the press/latch state. The tick is the only observer whose
@@ -1408,14 +1459,18 @@ fn release_dismiss_state(pointer: (f64, f64)) {
     // Dock, the reveal that follows a press has not updated the rectangle yet, and an absent or
     // older rectangle would otherwise read as "the pointer left the Dock" and drop a live press.
     let on_dock = match (dock.list, dock.list_at, *press) {
-        (Some(list), Some(at), Some(press)) if at > press.at => Some(list.contains(pointer)),
-        (Some(list), _, None) => Some(list.contains(pointer)),
+        (Some(_), Some(at), Some(press)) if at > press.at => Some(dock_hit_contains(dock, pointer)),
+        (Some(_), _, None) => Some(dock_hit_contains(dock, pointer)),
         _ => None,
     };
     let press_tuple = press.map(|press| (press.session, press.at, press.point));
+    let latched_rect =
+        (*latch).and_then(|(pid, hit)| hit.consistent_with(dock).then_some((pid, hit.lane)));
     let (latched_now, press_now) =
-        decisions::released_by_pointer(*latch, press_tuple, pointer, on_dock);
-    *latch = latched_now;
+        decisions::released_by_pointer(latched_rect, press_tuple, pointer, on_dock);
+    if latched_now.is_none() {
+        *latch = None;
+    }
     *press = press_now.map(|(session, at, point)| DockPress { session, at, point });
 }
 
@@ -2977,11 +3032,17 @@ fn hide_panel() {
     hide_panel_with_open_invalidation(true);
 }
 
+/// Hide the panel without retiring the hover that is meant to replace it. Departure and close-commit
+/// hides use this: the replacement's own selection/pointer validation decides whether it is still alive.
+fn hide_panel_preserving_open() {
+    hide_panel_with_open_invalidation(false);
+}
+
 /// Hide the empty panel left behind by a close commit. This is not a departure or a Dock press:
 /// the pointer may already rest on the next tile, whose pending open or in-flight collection stays
 /// valid and must not be cancelled merely because the previous panel became empty.
 fn hide_panel_after_close_commit() {
-    hide_panel_with_open_invalidation(false);
+    hide_panel_preserving_open();
 }
 
 /// Synthetic entries for the development entries: the window ids are distinct and non-zero so a
@@ -3092,8 +3153,7 @@ pub(crate) fn dev_show_windows(titles: &[&str], edge: DockEdge) -> bool {
             pid,
             identity_key: String::new(),
             process_start_time_us: None,
-            anchor,
-            edge,
+            hit: tile_hit(anchor, edge),
             request,
         });
         *CLOSE_PHASE.lock().unwrap() = None;
@@ -3125,8 +3185,7 @@ pub(crate) fn dev_show_synthetic(titles: &[&str]) -> bool {
         pid,
         identity_key: String::new(),
         process_start_time_us: None,
-        anchor,
-        edge: DockEdge::Bottom,
+        hit: tile_hit(anchor, DockEdge::Bottom),
         request,
     };
     let shown = panel::show(
@@ -3180,8 +3239,7 @@ pub(crate) fn dev_show(target: &str) {
     *COLLECT_CONTEXT.lock().unwrap() = Some(CollectContext {
         request,
         bundle: bundle.clone(),
-        anchor,
-        edge,
+        hit: tile_hit(anchor, edge),
         visible,
         dev: true,
         pid,
@@ -3360,9 +3418,10 @@ fn handle_event(event: DockEvent) {
         }
         state.screen = event.screen_frame;
         state.revealed = event.revealed;
-        if let Selection::App { edge, .. } = &event.selection {
-            state.edge = Some(*edge);
-        }
+        state.edge = match (event.list_frame, event.screen_frame) {
+            (Some(list), Some(screen)) => layout::dock_edge_from_frames(list, screen),
+            _ => state.edge,
+        };
     }
     if let Selection::App {
         pid, bundle, icon, ..
@@ -3406,6 +3465,8 @@ fn handle_event(event: DockEvent) {
             if pid == std::process::id() as i32 {
                 return;
             }
+            let hit = tile_hit(icon, edge);
+            let hit_tile = hit.lane;
             if other_panel_visible() {
                 hide_panel();
                 return;
@@ -3416,20 +3477,17 @@ fn handle_event(event: DockEvent) {
             // an older selection, so it must not clear it.
             {
                 let mut press = DOCK_PRESS.lock().unwrap();
-                if press
-                    .is_some_and(|press| event.sampled_at > press.at && !icon.contains(press.point))
-                {
+                if press.is_some_and(|press| {
+                    event.sampled_at > press.at && !hit_tile.contains(press.point)
+                }) {
                     *press = None;
                 }
             }
             // The press that dismissed this tile also keeps it dismissed: the pointer is still on
             // the icon, and the Dock keeps reporting it as selected, so a notification (or its own
             // forced re-read) must not re-open what the press just closed.
-            if decisions::dismissed_tile_suppresses(
-                *DISMISSED_TILE.lock().unwrap(),
-                pid,
-                pointer_in_cg(),
-            ) {
+            if decisions::dismissed_tile_suppresses(current_dismissed_tile(), pid, pointer_in_cg())
+            {
                 return;
             }
             // Same app: keep the panel and follow the tile's current rectangle.
@@ -3447,8 +3505,7 @@ fn handle_event(event: DockEvent) {
                     }
                     update_dock_reveal_keeper(icon, edge);
                     if let Some(app) = CURRENT_APP.lock().unwrap().as_mut() {
-                        app.anchor = icon;
-                        app.edge = edge;
+                        app.hit = hit;
                         app.request = REQUEST.load(Ordering::Acquire);
                     }
                 }
@@ -3461,8 +3518,7 @@ fn handle_event(event: DockEvent) {
             if same_pending {
                 let mut pending = PENDING_OPEN.lock().unwrap();
                 if let Some(pending) = pending.as_mut() {
-                    pending.icon = icon;
-                    pending.edge = edge;
+                    pending.hit = hit;
                 }
                 return;
             }
@@ -3476,7 +3532,7 @@ fn handle_event(event: DockEvent) {
                 if decisions::press_suppresses_open(
                     snapshot,
                     SESSION.load(Ordering::Acquire),
-                    icon,
+                    hit_tile,
                     Instant::now(),
                 ) {
                     *press = None;
@@ -3487,7 +3543,7 @@ fn handle_event(event: DockEvent) {
             };
             if suppressed {
                 log_debug!("[dock-preview] open suppressed: this tile was just pressed");
-                *DISMISSED_TILE.lock().unwrap() = Some((pid, icon));
+                *DISMISSED_TILE.lock().unwrap() = Some((pid, hit));
                 return;
             }
             // A panel already on screen is NOT cut away here: brushing a running neighbour tile
@@ -3506,9 +3562,9 @@ fn handle_event(event: DockEvent) {
                 at: Instant::now() + decisions::OPEN_DELAY,
                 pid,
                 bundle,
-                icon,
-                edge,
+                hit,
                 request,
+                deferred: false,
             });
         }
         // A non-application tile or no tile: the panel's close timer decides using the real
@@ -3552,6 +3608,15 @@ fn visible_frame_of(screen: Rect) -> Rect {
     }
 }
 
+fn take_pending_open(request: u64) -> Option<PendingOpen> {
+    let mut pending = PENDING_OPEN.lock().unwrap();
+    if pending.as_ref().is_some_and(|open| open.request == request) {
+        pending.take()
+    } else {
+        None
+    }
+}
+
 fn tick() {
     if other_panel_visible() {
         hide_panel();
@@ -3570,11 +3635,8 @@ fn tick() {
         // often diagonal and the whole upward move happens inside the Dock, because the panel's
         // bottom edge sits on the icon's top edge -- so it keeps the wide grace. Off the Dock
         // entirely it has really left: one sampling period of protection, then the close starts.
-        let on_dock = DOCK_STATE
-            .lock()
-            .unwrap()
-            .list
-            .is_some_and(|list| list.contains(pointer));
+        let dock = *DOCK_STATE.lock().unwrap();
+        let on_dock = dock_hit_contains(dock, pointer);
         panel::tick(now, pointer);
         panel::flush_records();
         let zone = panel::current_pointer_zone();
@@ -3585,17 +3647,21 @@ fn tick() {
         // grace allows -- and the panel faded an instant before its replacement arrived.
         // The two locks are taken in sequence, never nested: the rest of this module only ever
         // holds one of them at a time, and keeping it that way leaves no ordering to audit.
-        let pending_tile = PENDING_OPEN.lock().unwrap().as_ref().map(|open| open.icon);
-        let switch_tile = pending_tile.or_else(|| {
+        let pending_hit = PENDING_OPEN.lock().unwrap().as_ref().map(|open| open.hit);
+        let switch_hit = pending_hit.or_else(|| {
             let current_request = REQUEST.load(Ordering::Acquire);
             COLLECT_CONTEXT
                 .lock()
                 .unwrap()
                 .as_ref()
                 .filter(|context| decisions::event_is_current(context.request, current_request))
-                .map(|context| context.anchor)
+                .map(|context| context.hit)
         });
-        let settling = switch_tile.is_some_and(|tile| tile.contains(pointer));
+        let current_hit = CURRENT_APP.lock().unwrap().as_ref().map(|app| app.hit);
+        let settling = [switch_hit, current_hit]
+            .into_iter()
+            .flatten()
+            .any(|hit| hit.contains_current(pointer, dock));
         let close_zone = if settling && matches!(zone, PointerZone::Outside) {
             PointerZone::Anchor
         } else {
@@ -3628,13 +3694,13 @@ fn tick() {
                     // Reduce Motion keeps the old instant close: a dissolve is exactly the motion it
                     // asks to be spared.
                     if crate::theme::reduce_motion_enabled() {
-                        hide_panel();
+                        hide_panel_preserving_open();
                     } else {
                         panel::begin_fade();
                         *CLOSE_PHASE.lock().unwrap() = Some(decisions::ClosePhase::Fading(now));
                     }
                 }
-                CloseDecision::HideNow => hide_panel(),
+                CloseDecision::HideNow => hide_panel_preserving_open(),
             }
         }
         // Only while the panel is up: the peek acts on its cards, and a hidden panel has none.
@@ -3650,71 +3716,99 @@ fn tick() {
     // whose front was unreadable when the pointer left often ends exactly because the panel is
     // closing, and gating this on `panel::is_visible()` left that request queued until it expired.
     drain_peek_restores();
-    let due = {
-        let mut pending = PENDING_OPEN.lock().unwrap();
-        match pending.as_ref() {
-            Some(open) if now >= open.at => pending.take(),
-            _ => None,
-        }
+    let pending_snapshot = {
+        let pending = PENDING_OPEN.lock().unwrap();
+        pending
+            .as_ref()
+            .map(|open| (open.at, open.pid, open.hit, open.request))
     };
-    if let Some(open) = due {
+    if let Some((at, pid, hit, request)) = pending_snapshot {
         let state = *DOCK_STATE.lock().unwrap();
         let Some(screen) = state.screen else {
+            if take_pending_open(request).is_some() {
+                log_debug!("[dock-preview] open cancelled: the Dock screen is unknown");
+            }
             return;
         };
-        // A press that dismissed this tile holds it closed until the pointer leaves it. The pending
-        // entry is already consumed, so this only drops the open; the latch stays for the next
-        // notification.
-        if decisions::dismissed_tile_suppresses(
-            *DISMISSED_TILE.lock().unwrap(),
-            open.pid,
-            pointer_in_cg(),
-        ) {
-            log_debug!("[dock-preview] open suppressed: the tile was pressed");
-            return;
-        }
-        // An unreadable pointer is not a hover: only a pointer that is actually inside the tile may
-        // open a preview, or a notification that lagged behind a slide to the neighbouring tile
-        // would still open this one.
         let pointer = pointer_in_cg();
-        let pointer_near_tile = pointer.is_some_and(|point| open.icon.contains(point));
+        let pointer_on_tile = pointer.is_some_and(|point| hit.contains_current(point, state));
         let enabled_now = is_enabled();
         let other_panel = other_panel_visible();
-        if !decisions::should_open(
+        let (next_at, action) = decisions::pending_open_action(
+            now,
+            at,
             enabled_now,
             state.revealed,
-            pointer_near_tile,
-            true,
+            pointer_on_tile,
             other_panel,
-        ) {
+        );
+        let mut start_open = None;
+        let mut cancel_open = false;
+        let mut deferred = false;
+        {
+            let mut pending = PENDING_OPEN.lock().unwrap();
+            if pending
+                .as_ref()
+                .is_some_and(|current| current.request == request)
+            {
+                match action {
+                    decisions::PendingOpenAction::Wait => {
+                        if let Some(current) = pending.as_mut() {
+                            current.at = next_at;
+                            if !pointer_on_tile && !current.deferred {
+                                current.deferred = true;
+                                deferred = true;
+                            }
+                        }
+                    }
+                    decisions::PendingOpenAction::Cancel => {
+                        pending.take();
+                        cancel_open = true;
+                    }
+                    decisions::PendingOpenAction::Open => {
+                        start_open = pending.take();
+                    }
+                }
+            }
+        }
+        if deferred {
+            log_debug!(
+                "[dock-preview] open deferred: the pointer left the tile lane for pid={pid}"
+            );
+        }
+        if cancel_open {
             // The predicate values, not just a verdict: "the pointer is no longer on the tile" was the
             // only line, so a hover that opened nothing could not be told from a Dock that never
             // reported it.
             log_debug!(
-                "[dock-preview] open cancelled (enabled {enabled_now}, revealed {}, pointer {pointer:?} on tile {:?} ({pointer_near_tile}), other panel {other_panel})",
+                "[dock-preview] open cancelled (enabled {enabled_now}, revealed {}, pointer {pointer:?} on tile {:?} ({pointer_on_tile}), other panel {other_panel})",
                 state.revealed,
-                open.icon
+                hit.tile
             );
-            // A cancel whose only cause is the pointer having moved on must not cut a panel
-            // that is still on screen: the pointer is crossing, and the close grace owns that
-            // panel's fate. The other causes -- the feature toggled off, the Dock hiding, the
-            // switcher taking the screen -- end the preview immediately as they always did.
-            if !panel::is_visible() || !enabled_now || !state.revealed || other_panel {
-                hide_panel();
-            }
+            // Pointer-only misses return Wait before this branch, so a cancel here is one of the
+            // hard blockers and ends even a panel that is already on screen.
+            hide_panel();
             return;
         }
-        let visible = visible_frame_of(screen);
-        *COLLECT_CONTEXT.lock().unwrap() = Some(CollectContext {
-            request: open.request,
-            bundle: open.bundle.clone(),
-            anchor: open.icon,
-            edge: open.edge,
-            visible,
-            dev: false,
-            pid: open.pid,
-        });
-        spawn_collector(open.request, open.pid, open.bundle);
+        if let Some(open) = start_open {
+            // A press that dismissed this tile holds it closed until the pointer leaves it. The pending
+            // entry is already consumed, so this only drops the open; the latch stays for the next
+            // notification.
+            if decisions::dismissed_tile_suppresses(current_dismissed_tile(), open.pid, pointer) {
+                log_debug!("[dock-preview] open suppressed: the tile was pressed");
+                return;
+            }
+            let visible = visible_frame_of(screen);
+            *COLLECT_CONTEXT.lock().unwrap() = Some(CollectContext {
+                request: open.request,
+                bundle: open.bundle.clone(),
+                hit: open.hit,
+                visible,
+                dev: false,
+                pid: open.pid,
+            });
+            spawn_collector(open.request, open.pid, open.bundle);
+        }
     }
 }
 
@@ -3767,21 +3861,42 @@ fn drain_results() {
         if !context.dev {
             // A slow Accessibility pass can finish after the pointer left the tile or after another
             // floating surface took the screen; a request id alone is not evidence of hover.
-            let still_hovered = {
-                let selection = *DOCK_SELECTION.lock().unwrap();
-                let pointer_near_tile =
-                    pointer_in_cg().is_some_and(|point| context.anchor.contains(point));
-                matches!(selection, Some((pid, true)) if pid == collected.pid) && pointer_near_tile
-            };
-            if !still_hovered || other_panel_visible() {
-                log_debug!(
-                    "[dock-preview] collected windows are stale for pid={}",
-                    collected.pid
-                );
+            let selection = *DOCK_SELECTION.lock().unwrap();
+            let dock = *DOCK_STATE.lock().unwrap();
+            let same_selection = matches!(selection, Some((pid, _)) if pid == collected.pid);
+            let pointer_near_tile =
+                pointer_in_cg().is_some_and(|point| context.hit.contains_current(point, dock));
+            let still_hovered =
+                matches!(selection, Some((pid, true)) if pid == collected.pid) && pointer_near_tile;
+            let other_panel = other_panel_visible();
+            if !still_hovered || other_panel {
+                if decisions::stale_collection_action(same_selection, other_panel)
+                    == decisions::StaleCollectionAction::RetryOpen
+                {
+                    // The collection itself was valid; only its final pointer sample missed. Recreate
+                    // the open instead of depending on the observer to emit the same tile again.
+                    *PENDING_OPEN.lock().unwrap() = Some(PendingOpen {
+                        at: Instant::now() + decisions::OPEN_DELAY,
+                        pid: context.pid,
+                        bundle: context.bundle.clone(),
+                        hit: context.hit,
+                        request,
+                        deferred: true,
+                    });
+                    log_debug!(
+                        "[dock-preview] collection finished during a pointer miss; the open is re-armed for pid={}",
+                        collected.pid
+                    );
+                } else {
+                    log_debug!(
+                        "[dock-preview] collected windows are stale for pid={}",
+                        collected.pid
+                    );
+                }
                 continue;
             }
         }
-        let (anchor, edge, visible) = (context.anchor, context.edge, context.visible);
+        let (anchor, edge, visible) = (context.hit.tile, context.hit.edge, context.visible);
         let bundle = context.bundle.clone();
         PENDING_OPEN.lock().unwrap().take();
         let ticket = crate::thumbnail::begin_dock_capture_epoch();
@@ -3794,8 +3909,7 @@ fn drain_results() {
             pid: collected.pid,
             identity_key: collected.identity_key.clone(),
             process_start_time_us: collected.process_start_time_us,
-            anchor,
-            edge,
+            hit: context.hit,
             request,
         };
         let panel_request = panel::PanelRequest {
@@ -5702,6 +5816,44 @@ mod tests {
     use crate::window_collector::AxWindowStateScan;
 
     #[test]
+    fn a_tile_hit_lane_dies_when_the_dock_edge_or_screen_changes() {
+        let screen = Rect::new(0.0, 0.0, 1470.0, 956.0);
+        let tile = Rect::new(700.0, 895.0, 44.0, 45.0);
+        let list = Rect::new(35.0, 890.0, 1400.0, 56.0);
+        let hit = super::TileHit {
+            tile,
+            edge: DockEdge::Bottom,
+            lane: crate::dock_preview::layout::open_tile_lane(DockEdge::Bottom, tile, list, screen),
+            screen: Some(screen),
+        };
+        let dock = super::DockState {
+            list: Some(list),
+            list_at: None,
+            screen: Some(screen),
+            edge: Some(DockEdge::Bottom),
+            revealed: true,
+        };
+        // This point is outside the AX tile but inside the bottom lane, and it is valid only for
+        // the bottom-Dock sample the lane was built from.
+        let point = (722.0, 950.0);
+        assert!(hit.contains_current(point, dock));
+        assert!(!hit.contains_current(
+            point,
+            super::DockState {
+                edge: Some(DockEdge::Left),
+                ..dock
+            }
+        ));
+        assert!(!hit.contains_current(
+            point,
+            super::DockState {
+                screen: Some(Rect::new(1470.0, 0.0, 1470.0, 956.0)),
+                ..dock
+            }
+        ));
+    }
+
+    #[test]
     fn a_settings_origin_must_still_be_the_exact_key_window_before_a_first_peek() {
         // External origins and retargets do not depend on the settings key state.
         assert!(settings_origin_still_key(false, 20, 99, Some(200), None));
@@ -5853,14 +6005,21 @@ mod tests {
 
     #[test]
     fn a_finished_collection_consumes_only_its_own_context() {
-        let context = |request| super::CollectContext {
-            request,
-            bundle: "com.example.App".to_string(),
-            anchor: Rect::new(1.0, 2.0, 3.0, 4.0),
-            edge: DockEdge::Bottom,
-            visible: Rect::new(0.0, 0.0, 100.0, 100.0),
-            dev: false,
-            pid: 42,
+        let context = |request| {
+            let tile = Rect::new(1.0, 2.0, 3.0, 4.0);
+            super::CollectContext {
+                request,
+                bundle: "com.example.App".to_string(),
+                hit: super::TileHit {
+                    tile,
+                    edge: DockEdge::Bottom,
+                    lane: tile,
+                    screen: None,
+                },
+                visible: Rect::new(0.0, 0.0, 100.0, 100.0),
+                dev: false,
+                pid: 42,
+            }
         };
         *super::COLLECT_CONTEXT.lock().unwrap() = Some(context(7));
         assert!(take_collect_context(8).is_none());
@@ -5902,6 +6061,40 @@ mod tests {
         assert!(
             tick.contains("event_is_current(context.request, current_request)"),
             "the close exception must only follow the current collection"
+        );
+    }
+
+    #[test]
+    fn departure_hides_and_collection_misses_keep_the_same_hover_retryable() {
+        let source = include_str!("mod.rs");
+        let tick = source.split("fn tick()").nth(1).expect("tick exists");
+        assert!(
+            tick.contains("CloseDecision::HideNow => hide_panel_preserving_open()"),
+            "a departure close must not retire a replacement hover that is still retrying"
+        );
+        let fade = tick
+            .split("CloseDecision::Fade")
+            .nth(1)
+            .expect("fade arm exists");
+        let fade_arm = &fade[..fade.len().min(500)];
+        assert!(
+            fade_arm.contains("hide_panel_preserving_open();"),
+            "the Reduce Motion instant departure close must use the same preserving hide"
+        );
+
+        let drain = source
+            .split("fn drain_results()")
+            .nth(1)
+            .expect("drain_results exists");
+        let retry = drain
+            .find("StaleCollectionAction::RetryOpen")
+            .expect("a collection-finish miss has a retry branch");
+        let pending = drain
+            .find("PENDING_OPEN")
+            .expect("the retry branch recreates a pending open");
+        assert!(
+            retry < pending,
+            "the same-selection collection miss must re-arm the open instead of dropping it"
         );
     }
 

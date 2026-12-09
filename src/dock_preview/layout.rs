@@ -965,6 +965,51 @@ pub(crate) fn transition_band(edge: DockEdge, anchor: Rect, panel: Rect) -> Rect
     }
 }
 
+/// The strip of the Dock that still means "this tile" while an open is pending.
+///
+/// AX tile frames describe the visual icon, while the Dock's hover strip is wider across the Dock:
+/// it includes the list's padding and continues to the screen edge. The axis along the Dock stays
+/// exact so neighbouring tiles never overlap; only the cross axis uses the wider strip.
+pub(crate) fn open_tile_lane(edge: DockEdge, tile: Rect, list: Rect, screen: Rect) -> Rect {
+    match edge {
+        DockEdge::Bottom => {
+            let y = list.y.min(tile.y);
+            Rect::new(tile.x, y, tile.w, (screen.max_y() - y).max(0.0))
+        }
+        DockEdge::Top => {
+            let max_y = list.max_y().max(tile.max_y());
+            Rect::new(tile.x, screen.y, tile.w, (max_y - screen.y).max(0.0))
+        }
+        DockEdge::Left => {
+            let max_x = list.max_x().max(tile.max_x());
+            Rect::new(screen.x, tile.y, (max_x - screen.x).max(0.0), tile.h)
+        }
+        DockEdge::Right => {
+            let x = list.x.min(tile.x);
+            Rect::new(x, tile.y, (screen.max_x() - x).max(0.0), tile.h)
+        }
+    }
+}
+
+/// The whole Dock's hit strip, with the tile span widened to the list's span along the Dock.
+pub(crate) fn open_dock_lane(edge: DockEdge, list: Rect, screen: Rect) -> Rect {
+    open_tile_lane(edge, list, list, screen)
+}
+
+/// Whether the real pointer is in the hit strip that should keep this tile's open alive. Without
+/// the list frame the visual tile is the only safe answer.
+#[cfg(test)]
+fn open_tile_contains(
+    point: (f64, f64),
+    tile: Rect,
+    edge: DockEdge,
+    list: Option<Rect>,
+    screen: Rect,
+) -> bool {
+    list.map(|list| open_tile_lane(edge, tile, list, screen).contains(point))
+        .unwrap_or_else(|| tile.contains(point))
+}
+
 /// Which edge a Dock tile list hugs, from the list's frame and the screen's frame.
 ///
 /// The Dock's list is a thin band along one edge; the smallest gap to a screen edge names it. A
@@ -1815,6 +1860,118 @@ mod tests {
         assert!(band.max_y() <= anchor.y + 0.001);
         // A neighbouring tile sits at the anchor's y and is outside the band.
         assert!(!band.contains((660.0, 900.0)));
+    }
+
+    #[test]
+    fn open_tile_hit_follows_the_dock_lane_without_reaching_neighbours() {
+        let s = screen();
+
+        let bottom_tile = Rect::new(700.0, 895.0, 44.0, 45.0);
+        let bottom_list = Rect::new(35.0, 890.0, 1400.0, 56.0);
+        for point in [(722.0, 900.0), (722.0, 891.0), (722.0, 950.0)] {
+            assert!(
+                open_tile_contains(point, bottom_tile, DockEdge::Bottom, Some(bottom_list), s),
+                "bottom lane should contain {point:?}"
+            );
+        }
+        for point in [(722.0, 889.0), (699.0, 900.0), (744.0, 900.0)] {
+            assert!(
+                !open_tile_contains(point, bottom_tile, DockEdge::Bottom, Some(bottom_list), s),
+                "bottom lane should not reach {point:?}"
+            );
+        }
+        assert!(!open_tile_contains(
+            (722.0, 950.0),
+            bottom_tile,
+            DockEdge::Bottom,
+            None,
+            s
+        ));
+
+        let dock_lane = open_dock_lane(DockEdge::Bottom, bottom_list, s);
+        assert!(dock_lane.contains((40.0, 950.0)));
+        assert!(dock_lane.contains((1430.0, 950.0)));
+        assert!(!dock_lane.contains((34.0, 950.0)));
+        assert!(!dock_lane.contains((722.0, 889.0)));
+
+        let top_tile = Rect::new(700.0, 5.0, 44.0, 45.0);
+        let top_list = Rect::new(35.0, 0.0, 1400.0, 56.0);
+        assert!(open_tile_contains(
+            (722.0, 0.0),
+            top_tile,
+            DockEdge::Top,
+            Some(top_list),
+            s
+        ));
+        assert!(open_tile_contains(
+            (722.0, 55.0),
+            top_tile,
+            DockEdge::Top,
+            Some(top_list),
+            s
+        ));
+        assert!(!open_tile_contains(
+            (722.0, 56.0),
+            top_tile,
+            DockEdge::Top,
+            Some(top_list),
+            s
+        ));
+
+        let left_tile = Rect::new(5.0, 400.0, 45.0, 44.0);
+        let left_list = Rect::new(0.0, 300.0, 56.0, 400.0);
+        assert!(open_tile_contains(
+            (0.0, 420.0),
+            left_tile,
+            DockEdge::Left,
+            Some(left_list),
+            s
+        ));
+        assert!(open_tile_contains(
+            (55.0, 420.0),
+            left_tile,
+            DockEdge::Left,
+            Some(left_list),
+            s
+        ));
+        assert!(!open_tile_contains(
+            (56.0, 420.0),
+            left_tile,
+            DockEdge::Left,
+            Some(left_list),
+            s
+        ));
+        assert!(!open_tile_contains(
+            (20.0, 399.0),
+            left_tile,
+            DockEdge::Left,
+            Some(left_list),
+            s
+        ));
+
+        let right_tile = Rect::new(1420.0, 400.0, 45.0, 44.0);
+        let right_list = Rect::new(1414.0, 300.0, 56.0, 400.0);
+        assert!(open_tile_contains(
+            (1414.0, 420.0),
+            right_tile,
+            DockEdge::Right,
+            Some(right_list),
+            s
+        ));
+        assert!(open_tile_contains(
+            (1469.0, 420.0),
+            right_tile,
+            DockEdge::Right,
+            Some(right_list),
+            s
+        ));
+        assert!(!open_tile_contains(
+            (1413.0, 420.0),
+            right_tile,
+            DockEdge::Right,
+            Some(right_list),
+            s
+        ));
     }
 
     #[test]

@@ -43,6 +43,76 @@ pub(crate) fn should_open(
     enabled && dock_revealed && pointer_on_tile && app_has_windows && !other_panel_visible
 }
 
+/// What one tick does to a hover that is waiting to open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PendingOpenAction {
+    /// Keep the pending entry. A pointer miss also moves the deadline, so a return to the same
+    /// tile still has to satisfy the full rest delay.
+    Wait,
+    /// The delay elapsed with the pointer on the tile and no hard blocker present.
+    Open,
+    /// A hard blocker was present when the delay elapsed. Selection changes cancel the entry
+    /// separately, before this decision is asked.
+    Cancel,
+}
+
+/// Advance one pending open by one pointer sample.
+///
+/// A pointer miss is never terminal: the observer often reports no new selection when the pointer
+/// returns to the same tile, so consuming the entry here would make that hover unrecoverable. Hard
+/// blockers are judged only once the pointer is on the tile and the timer is due; before then an
+/// auto-hidden Dock may still be in the middle of revealing itself.
+pub(crate) fn pending_open_action(
+    now: Instant,
+    at: Instant,
+    enabled: bool,
+    dock_revealed: bool,
+    pointer_on_tile: bool,
+    other_panel_visible: bool,
+) -> (Instant, PendingOpenAction) {
+    if !pointer_on_tile {
+        return (now + OPEN_DELAY, PendingOpenAction::Wait);
+    }
+    if now < at {
+        return (at, PendingOpenAction::Wait);
+    }
+    if should_open(
+        enabled,
+        dock_revealed,
+        pointer_on_tile,
+        true,
+        other_panel_visible,
+    ) {
+        (at, PendingOpenAction::Open)
+    } else {
+        (at, PendingOpenAction::Cancel)
+    }
+}
+
+/// What a finished collection does when its result is not immediately applicable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StaleCollectionAction {
+    /// The hover is gone or a hard blocker owns the screen, so the result is dropped.
+    Drop,
+    /// The same tile is still the Dock's selection. A pointer-only miss is retryable exactly like
+    /// a miss before collection started, because the observer may never emit that same tile again.
+    RetryOpen,
+}
+
+/// Whether a stale collected result may become another pending open. The Dock's reveal state is
+/// deliberately not judged here: an auto-hidden Dock may still be revealing, and the pending-open
+/// decision owns that harder check when the pointer is back on the tile.
+pub(crate) fn stale_collection_action(
+    same_selection: bool,
+    other_panel_visible: bool,
+) -> StaleCollectionAction {
+    if same_selection && !other_panel_visible {
+        StaleCollectionAction::RetryOpen
+    } else {
+        StaleCollectionAction::Drop
+    }
+}
+
 /// Whether a hover on another tile replaces the panel's content or is ignored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SwitchDecision {
@@ -285,6 +355,58 @@ mod tests {
         assert!(
             !should_open(true, true, true, false, false),
             "app has no windows"
+        );
+    }
+
+    #[test]
+    fn a_pending_open_miss_restarts_the_timer_instead_of_cancelling() {
+        let now = at(0);
+        let due = now + OPEN_DELAY;
+
+        let (next, action) = pending_open_action(now, due, true, true, false, false);
+        assert_eq!(action, PendingOpenAction::Wait);
+        assert_eq!(next, now + OPEN_DELAY);
+
+        // The regression case: even a miss at the original deadline is retryable, because the
+        // observer may never publish another selection event for the same tile.
+        let (next, action) = pending_open_action(due, due, true, true, false, false);
+        assert_eq!(action, PendingOpenAction::Wait);
+        assert_eq!(next, due + OPEN_DELAY);
+
+        let (next, action) = pending_open_action(now, due, true, true, true, false);
+        assert_eq!(action, PendingOpenAction::Wait);
+        assert_eq!(next, due);
+
+        let (_, action) = pending_open_action(due, due, true, true, true, false);
+        assert_eq!(action, PendingOpenAction::Open);
+
+        for (enabled, revealed, other_panel) in [
+            (false, true, false),
+            (true, false, false),
+            (true, true, true),
+        ] {
+            let (_, action) = pending_open_action(due, due, enabled, revealed, true, other_panel);
+            assert_eq!(
+                action,
+                PendingOpenAction::Cancel,
+                "enabled={enabled} revealed={revealed} other_panel={other_panel}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_collection_finish_miss_retries_only_while_the_same_tile_is_selected() {
+        assert_eq!(
+            stale_collection_action(true, false),
+            StaleCollectionAction::RetryOpen
+        );
+        assert_eq!(
+            stale_collection_action(false, false),
+            StaleCollectionAction::Drop
+        );
+        assert_eq!(
+            stale_collection_action(true, true),
+            StaleCollectionAction::Drop
         );
     }
 

@@ -803,3 +803,15 @@ Gate: `scripts/gate.sh --offline` -> 75 (INCOMPLETE), six headless tiers PASSED.
 - **Dock 预览点击提交：两次点击乱序结果的 drain 级断言矩阵**（dock-preview-click 轮，R1 MEDIUM，2026-12-08，**延后**：测试仪器）。评审建议交错投递两次点击的结果，验证"旧结果无法提交或取走恢复、最新失败只重排一次、最新成功后迟到结果无法重新排入"。转移语义本身已有 M1 单测（`a_newer_click_adopts_the_restores_an_older_click_parked`）直接覆盖 park/unpark 所有权；drain 级矩阵主要防的是分支顺序回归。
   **为什么延后：** 矩阵的每个用例都要构造"两次点击都暂停了 peek"的面板状态并精确控制结果到达顺序，投入与其防的回归（分支顺序被人为改错）不成比例；分支顺序本身由代码注释固定。
   **重新审视的触发条件：** 下一次改动 `drain_activate_results` 分支结构或 park/unpark 所有权规则时，补"新点击失败后迟到旧结果不得重排 restore"的 drain 级断言。
+
+- **Dock 点击 `bounded_probe` 时序断言对调度噪声敏感**（dock-hover-retry 轮，pi 复审 LOW-5，2026-12-09，**延后**：测试仪器/diff 外既有问题）。该测试要求 bounded probe 接近 3ms 预算返回；一次并行编译负载下实测 16.97ms 而失败，单独重跑 0.01s 通过。失败是调度噪声导致的假失败，不表明本次 Dock hover 改动破坏了点击逻辑。
+  **为什么延后：** 这是既有测试仪器的时序边界问题，和本次 hover 修复无关；直接放宽边界需要重新判断该断言还在防什么回归，不能为了让本轮变绿而随手改。
+  **重新审视的触发条件：** 下一次改动 `dock_preview/dock_click.rs` 或 bounded probe 时，重新校准预算断言（例如区分工作线程完成时间与主线程调度噪声），并保留「迟到答案必须被丢弃」的行为断言。
+
+- **Dock hover retry：缺 frames 时保留 edge 的接线缺回归断言**（dock-hover-retry 轮，pi 复审 LOW-A，2026-12-09，**延后**：测试仪器）。`handle_event` 现在在事件缺 list/screen frames 时保留旧 `DOCK_STATE.edge`；把 `_ => state.edge` 回退成 `_ => None` 目前不会使任何测试失败。该断言属于「再多钉一个 X」的测试严谨性，不影响本轮已修复的产品语义。
+  **为什么延后：** 三轮代码审查预算已经用完；复审明确该 LOW 不阻塞 PASS。按预算规则，最廉价断言（源码结构断言或事件接线单测）留给下一次触碰该状态更新时补，而不是为测试仪器再开一轮审查。
+  **重新审视的触发条件：** 下一次改动 `handle_event` 的 DockState 更新、`dock_edge_from_frames` 的使用或 TileHit 一致性规则时，补一条会在 `_ => None` 回退上失败的断言。
+
+- **Dock hover retry：`screen_frame=None` 事件可能清掉点击抑制 latch 的已知边界**（dock-hover-retry 轮，pi 复审 LOW-B，2026-12-09，**延后**：罕见瞬态边界）。若某次签名变化事件恰好因 `display_containing` 瞬时失败携带 `screen_frame=None`，`TileHit::consistent_with` 会认为 latch 的几何前提失效并清除它；500ms press 窗口过后，同一 tile 的悬停可能重新打开刚被点击关闭的预览。复审核对后认为静息按压期间没有签名变化事件，因此该路径在正常使用中不可达。
+  **为什么延后：** 这是 AX/display 瞬时失败与签名变化同时发生的边界；没有可控注入缝能稳定复现，且三轮代码审查预算已经用完。现在为它为 `DockState.screen` 设计保留/失效语义会扩大本轮改动面。
+  **重新审视的触发条件：** 收到「点击 Dock 图标关闭预览后，未离开图标却又自动打开」的报告时；或下一次改动 `display_containing` 失败处理、`DockState.screen` 更新或点击抑制 latch 时。
