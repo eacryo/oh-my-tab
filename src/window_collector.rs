@@ -38,9 +38,9 @@ mod window_state;
 use collect::*;
 use raise::*;
 pub(crate) use raise_diagnostics::{
-    classify_terminal, delivery_from_record, exact_delivery_observed, focus_action_allowed,
-    focus_notification_delivery, position_reached, retry_click_allowed, ActivationApi,
-    ActivationApiRequest, PendingDelivery, Terminal, TerminalEvidence,
+    classify_terminal, exact_delivery_observed, focus_action_allowed, focus_notification_delivery,
+    position_reached, retry_click_allowed, ActivationApi, ActivationApiRequest, DeliveryOwnership,
+    PendingDelivery, Terminal, TerminalEvidence,
 };
 use raiser::*;
 pub(crate) use space_state_probe::{run as run_space_state_probe, ProbeMode};
@@ -58,7 +58,13 @@ pub(crate) use raise::{
     hide_application_verified, raise_window_fast, set_ax_minimized, set_ax_minimized_with_identity,
     terminate_application, terminate_application_verified,
 };
-pub(crate) use raiser::{begin_raise, note_focused_window};
+pub(crate) use raiser::{
+    begin_raise, focused_window_event, note_focused_window, raise_delivery_event_is_user_move,
+    raise_delivery_moved_except_after, raise_delivery_moved_to_includes_after,
+    raise_delivery_moved_to_window, raise_delivery_observed,
+    raise_delivery_target_focused_after_window_since, raise_delivery_user_moved,
+    raise_intent_current, supersede_raise_intent,
+};
 pub(crate) use raiser::{
     cf_to_rust_string, get_ax_windows_for_pid, get_ax_windows_for_pid_fresh, handle_ax_raise_main,
     prepare_window_ax_element, raise_cached_window_ax_now, raise_window_ax_async,
@@ -148,6 +154,7 @@ pub fn app_activation_is_current(pid: i32, activated_at: Instant) -> bool {
 /// Clear the activation seed on termination so PID reuse cannot inherit old process state.
 pub fn note_app_terminated(pid: i32) {
     LAST_ACTIVATED.lock().unwrap().remove(&pid);
+    raiser::clear_focused_window_event(pid);
 }
 
 /// Normalize one configured exclusion entry (a bundle identifier) for storage and comparison.

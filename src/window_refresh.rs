@@ -1204,8 +1204,10 @@ fn on_window_server_event_inner() {
     if evidence_discontinuity {
         crate::space_groups::with_tracker_mut(|tracker| tracker.mark_discontinuous());
     }
-    // Process every destruction before the short-circuiting refresh check: a Created
-    // event earlier in this batch must not prevent a later window's cache cleanup.
+    // Process destruction-related cleanup for every event, but keep the destroyed owner's
+    // short-lived history until the ordered focus pass below has run: a focus event for the
+    // closing window in this same batch is still ownership evidence.
+    let mut destroyed_windows = Vec::new();
     for event in &events {
         match event {
             window_server::WindowServerEvent::SpaceMembership {
@@ -1260,6 +1262,7 @@ fn on_window_server_event_inner() {
             _ => {}
         }
         if let window_server::WindowServerEvent::Destroyed(window_id) = event {
+            destroyed_windows.push(*window_id);
             // Read the owner from the current subscription index first; CG lookup usually fails
             // after destruction, so never guess a PID for cleanup.
             if let Some(pid) = window_server::owner_for_destroyed_window(*window_id) {
@@ -1274,18 +1277,20 @@ fn on_window_server_event_inner() {
                     window_id
                 );
             }
-            window_server::forget_destroyed_window_owner(*window_id);
             forget_non_normal_window(*window_id);
             forget_ax_identified_window(*window_id);
         }
     }
-    let should_refresh = evidence_discontinuity
-        || events.iter().any(|event| match event {
+    let mut should_refresh = evidence_discontinuity;
+    for event in &events {
+        match event {
             window_server::WindowServerEvent::Created
             | window_server::WindowServerEvent::Destroyed(_)
             | window_server::WindowServerEvent::GeometryChanged(_)
             | window_server::WindowServerEvent::SpaceMembership { .. }
-            | window_server::WindowServerEvent::SpaceTopologyChanged => true,
+            | window_server::WindowServerEvent::SpaceTopologyChanged => {
+                should_refresh = true;
+            }
             window_server::WindowServerEvent::Focused(window_id, captured_at) => {
                 let displayed_pid = with_tab_state(|state_opt| {
                     state_opt
@@ -1299,7 +1304,7 @@ fn on_window_server_event_inner() {
                         .map(|window| window.pid)
                 });
                 let pid = displayed_pid
-                    .or_else(|| window_server::owner_for_window(*window_id))
+                    .or_else(|| window_server::owner_for_window_with_history(*window_id))
                     .or_else(|| owner_pid_for_cgwid(*window_id));
                 if let Some(pid) = pid {
                     let frontmost_pid = frontmost_app_info().1;
@@ -1313,6 +1318,11 @@ fn on_window_server_event_inner() {
                         displayed_pid.is_some(),
                         frontmost_pid == pid
                     );
+                    if destroyed_windows.contains(window_id) {
+                        // Ownership evidence above must survive, but a destroyed window must not be
+                        // written back into MRU, thumbnails or directed refresh work.
+                        continue;
+                    }
                     if frontmost_pid == pid {
                         let activation_token = window_server::activation_token(pid);
                         if window_server::focus_should_bump(pid, *window_id) {
@@ -1349,9 +1359,12 @@ fn on_window_server_event_inner() {
                         window_id
                     );
                 }
-                false
             }
-        });
+        }
+    }
+    for window_id in destroyed_windows {
+        window_server::forget_destroyed_window_owner(window_id);
+    }
     if should_refresh {
         request_lifecycle_window_refresh();
     }

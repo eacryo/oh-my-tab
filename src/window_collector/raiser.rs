@@ -9,7 +9,7 @@ use super::*;
 pub(super) static RAISE_GENERATION: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
-pub(super) fn raise_intent_current(generation: u64) -> bool {
+pub(crate) fn raise_intent_current(generation: u64) -> bool {
     RAISE_GENERATION.load(std::sync::atomic::Ordering::Acquire) == generation
 }
 
@@ -77,12 +77,104 @@ pub(crate) fn delivery_evidence_now(pid: i32, cgwid: u32) -> bool {
 /// click, which is what takes the key focus. The main-thread drain refuses its AX action in that
 /// state, but a click sent afterwards would already have stolen it back, so those paths must ask the
 /// same record before they act. Plain data, so it is safe off the main thread.
-fn already_delivered(generation: u64) -> bool {
-    delivery_from_record(*EXACT_DELIVERY.lock().unwrap(), generation)
+pub(crate) fn raise_delivery_observed(generation: u64) -> bool {
+    DELIVERY_OWNERSHIP.lock().unwrap().contains_key(&generation)
+}
+
+/// Whether focus left this delivered target for another window of the same application.
+///
+/// Unlike the latest-focus snapshot, this fact is sticky: a user moving target -> sibling -> target
+/// remains a user move even when the final window happens to be the target again.
+pub(crate) fn raise_delivery_user_moved(generation: u64) -> bool {
+    raise_delivery_moved_to_window(generation).is_some()
+}
+
+/// The latest same-application window focus moved to after this delivery, when known.
+pub(crate) fn raise_delivery_moved_to_window(generation: u64) -> Option<u32> {
+    DELIVERY_OWNERSHIP
+        .lock()
+        .unwrap()
+        .get(&generation)
+        .and_then(|ownership| ownership.moved_to_window)
+}
+
+/// Whether this destination appears in the ordered post-delivery movement evidence.
+pub(crate) fn raise_delivery_moved_to_includes_after(
+    generation: u64,
+    window: u32,
+    since: Instant,
+) -> bool {
+    DELIVERY_OWNERSHIP
+        .lock()
+        .unwrap()
+        .get(&generation)
+        .is_some_and(|ownership| ownership.moved_to_includes_after(window, since))
+}
+
+/// Whether the target took focus again after this destination arrived following `since`.
+pub(crate) fn raise_delivery_target_focused_after_window_since(
+    generation: u64,
+    window: u32,
+    since: Instant,
+) -> bool {
+    DELIVERY_OWNERSHIP
+        .lock()
+        .unwrap()
+        .get(&generation)
+        .is_some_and(|ownership| ownership.target_focused_after_window_since(window, since))
+}
+
+/// Whether focus moved anywhere except one authorized internal destination.
+pub(crate) fn raise_delivery_moved_except_after(
+    generation: u64,
+    allowed_window: u32,
+    since: Instant,
+) -> bool {
+    DELIVERY_OWNERSHIP
+        .lock()
+        .unwrap()
+        .get(&generation)
+        .is_some_and(|ownership| ownership.moved_anywhere_except_after(allowed_window, since))
 }
 
 /// The raise whose focus arrival the WindowServer has not reported yet.
 static PENDING_DELIVERY: Mutex<Option<PendingDelivery>> = Mutex::new(None);
+
+/// Exact delivery facts by raise generation. A newer raise must not overwrite the evidence for an
+/// older one: Dock peek restores are queued across exactly those later raises.
+static DELIVERY_OWNERSHIP: LazyLock<Mutex<HashMap<u64, DeliveryOwnership>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Deliveries older than this many raises are irrelevant to any live interaction, and the raises
+/// themselves have long since been superseded. The bound keeps the record finite.
+const DELIVERY_OWNERSHIP_KEEP: usize = 64;
+
+fn record_exact_delivery(generation: u64, pid: i32, window: u32, delivered_at: Instant) {
+    if generation == 0 {
+        return;
+    }
+    let mut deliveries = DELIVERY_OWNERSHIP.lock().unwrap();
+    deliveries
+        .entry(generation)
+        .or_insert_with(|| DeliveryOwnership::delivered(pid, window, delivered_at))
+        .correct_delivery_time(pid, window, delivered_at);
+    if deliveries.len() > DELIVERY_OWNERSHIP_KEEP {
+        if let Some(oldest) = deliveries.keys().min().copied() {
+            deliveries.remove(&oldest);
+        }
+    }
+}
+
+fn note_delivery_focus_event(window: u32, owner_pid: i32, captured_at: Instant) {
+    for ownership in DELIVERY_OWNERSHIP.lock().unwrap().values_mut() {
+        ownership.note_focus_event(window, owner_pid, captured_at);
+    }
+}
+
+/// The newest WindowServer focus event seen for each application. Unlike the delivery latch above,
+/// this keeps focus moving AWAY from a delivered target visible to same-application preview code.
+static LAST_FOCUS_EVENTS: LazyLock<Mutex<HashMap<i32, (u32, Instant)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Record that a WindowServer focus notification named this window, on the main thread.
 ///
@@ -90,13 +182,44 @@ static PENDING_DELIVERY: Mutex<Option<PendingDelivery>> = Mutex::new(None);
 /// focused, so a task queued later for the same generation stands down if the focus has moved on.
 /// No AX round trip and no extra main-thread work at commit time.
 pub(crate) fn note_focused_window(window_id: u32, owner_pid: i32, captured_at: Instant) {
+    LAST_FOCUS_EVENTS
+        .lock()
+        .unwrap()
+        .insert(owner_pid, (window_id, captured_at));
+    note_delivery_focus_event(window_id, owner_pid, captured_at);
     let pending = *PENDING_DELIVERY.lock().unwrap();
     if let Some(generation) =
         focus_notification_delivery(pending, window_id, owner_pid, captured_at)
     {
-        *EXACT_DELIVERY.lock().unwrap() = Some(generation);
+        record_exact_delivery(generation, owner_pid, window_id, captured_at);
         *PENDING_DELIVERY.lock().unwrap() = None;
     }
+}
+
+/// Whether a focus event is a move away after this generation's exact delivery time.
+pub(crate) fn raise_delivery_event_is_user_move(
+    generation: u64,
+    event: Option<(u32, Instant)>,
+) -> bool {
+    let deliveries = DELIVERY_OWNERSHIP.lock().unwrap();
+    let Some(ownership) = deliveries.get(&generation) else {
+        return false;
+    };
+    matches!(event, Some((window, captured_at)) if captured_at >= ownership.delivered_at && window != ownership.window)
+}
+
+/// The newest focus event the WindowServer reported for this application, with its capture time.
+pub(crate) fn focused_window_event(pid: i32) -> Option<(u32, Instant)> {
+    LAST_FOCUS_EVENTS.lock().unwrap().get(&pid).copied()
+}
+
+/// Forget focus events for a terminated process so PID reuse cannot inherit them.
+pub(crate) fn clear_focused_window_event(pid: i32) {
+    LAST_FOCUS_EVENTS.lock().unwrap().remove(&pid);
+    DELIVERY_OWNERSHIP
+        .lock()
+        .unwrap()
+        .retain(|_, ownership| ownership.pid != pid);
 }
 
 /// Perform one bounded AXRaise through the cached exact window element, synchronously on the
@@ -157,13 +280,9 @@ pub(crate) unsafe fn raise_cached_window_ax_now(pid: i32, cgwid: u32) -> bool {
     err == K_AX_SUCCESS
 }
 
-/// The generation whose exact window was last *observed* focused (see `delivery_from_record`).
-/// Written on the main thread, read where a task is queued.
-static EXACT_DELIVERY: Mutex<Option<u64>> = Mutex::new(None);
-
 unsafe fn observe_exact_delivery(job: &MainThreadAxRaise) -> bool {
     if delivery_evidence_now(job.pid, job.cgwid) {
-        *EXACT_DELIVERY.lock().unwrap() = Some(job.generation);
+        record_exact_delivery(job.generation, job.pid, job.cgwid, Instant::now());
         true
     } else {
         false
@@ -220,7 +339,7 @@ pub(crate) fn handle_ax_raise_main() {
             // Read the delivery record *now*, not at enqueue time: a delivery confirmed after this
             // task was queued must still make it stand down, and one decision drives both the focus
             // authorization and the synthetic-click control below.
-            let delivered = delivery_from_record(*EXACT_DELIVERY.lock().unwrap(), job.generation);
+            let delivered = raise_delivery_observed(job.generation);
             if !focus_action_allowed(front_pid, focused_window, job.pid, job.cgwid, delivered) {
                 log_debug!(
                     "[raise] AXRaise skipped: front is pid={:?}, not the target pid={} ({}ms after the request)",
@@ -401,6 +520,17 @@ static RAISE_QUEUE: std::sync::LazyLock<RaiseQueue> = std::sync::LazyLock::new(|
 /// Called *before* the raise performs anything: the front-switch's own focus notification is
 /// captured inside that call, and arming afterwards would timestamp the boundary later than the
 /// arrival it is meant to accept (see `focus_notification_delivery`).
+/// Supersede every prepared exact-window raise because the caller is performing an
+/// application-only activation as a newer user-facing intent.
+///
+/// `activate_pid` has no window id and therefore cannot allocate a normal raise generation. Without
+/// this explicit invalidation, an older retarget's delayed AX backstop could still fire after the
+/// application-only restore and take the focus back.
+pub(crate) fn supersede_raise_intent() {
+    RAISE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    *PENDING_DELIVERY.lock().unwrap() = None;
+}
+
 pub(crate) fn begin_raise(pid: i32, cgwid: u32) -> u64 {
     if cgwid == 0 {
         return 0;
@@ -642,7 +772,7 @@ unsafe fn raise_other_desktop_window(
         // Both reference implementations use it for a cross-Space target; here it is the rescue for
         // the states where macOS refuses to activate the app.
         rescue_attempted = true;
-        let (slps_ok, click_ok) = if already_delivered(job.generation) {
+        let (slps_ok, click_ok) = if raise_delivery_observed(job.generation) {
             // The window is already exactly delivered: sending the click here would take the focus
             // back from whatever the user has chosen since.
             log_debug!(
@@ -855,7 +985,7 @@ unsafe fn retry_failed_fast_path(job: &RaiseJob) -> bool {
     let started = Instant::now();
     // Same protection as the rescue: an app activation and click aimed at a raise that has already
     // delivered would take the focus back from the user's current choice.
-    if already_delivered(job.generation) {
+    if raise_delivery_observed(job.generation) {
         log_debug!(
             "[raise] fast-path retry skipped: generation {} is already delivered",
             job.generation
@@ -880,7 +1010,7 @@ unsafe fn retry_failed_fast_path(job: &RaiseJob) -> bool {
         // delivered while this retry was waiting, and the click would then take the focus back.
         if !retry_click_allowed(
             raise_intent_current(job.generation),
-            already_delivered(job.generation),
+            raise_delivery_observed(job.generation),
         ) {
             log_debug!(
                 "[raise] fast recovery stopped before its click: pid={} cgwid={} gen={} delivered or superseded",

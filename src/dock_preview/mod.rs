@@ -534,32 +534,23 @@ pub(crate) fn apply_config_change(enabled: bool) {
 /// The app quit or the screens changed: anything on screen no longer describes the moment.
 /// Every application activation the system reports reaches the peek too.
 ///
-/// An activation that belongs to the peek is the front arriving at the window the peek just asked
-/// for; any other activation is someone else's, and the peek must stand aside rather than fight it.
-/// This covers the switcher's own Command+Tab and a Dock click, which both go through the same
-/// notification and would otherwise leave a peek holding a front it no longer owns.
+/// An application activation cannot prove which window of that application arrived, so exact
+/// delivery is left to the raise generation's focus evidence. This notification still wakes queued
+/// restore checks, and an activation outside the peek/origin pair is someone else's switch: the
+/// peek must stand aside rather than fight it. This covers the switcher's own Command+Tab and a
+/// Dock click, which both go through the same notification.
 pub(crate) fn handle_app_activation(pid: i32) {
     if !is_enabled() {
         return;
-    }
-    if let Ok(mut queue) = PEEK_RESTORES_READY.lock() {
-        for restore in queue.iter_mut() {
-            if restore.peeked.pid == pid {
-                restore.target_was_front = true;
-            }
-        }
     }
     // A restore that could not read the front is retried here first: this notification is exactly
     // the moment the front becomes readable, and it can arrive after the peek's own tick is gone.
     if is_main_thread() {
         drain_peek_restores();
     }
-    let Ok(mut slot) = PEEK.lock() else {
+    let Ok(slot) = PEEK.lock() else {
         return;
     };
-    if slot.model.peeked().is_some_and(|target| target.pid == pid) {
-        slot.target_was_front = true;
-    }
     // A raise is still being prepared: the peek is not up yet, but the pointer may already have
     // been abandoned, so the prepared switch is retired and the card held until the pointer leaves.
     if slot.raising.is_some() && slot.model.peeked().is_none() {
@@ -1500,6 +1491,15 @@ struct PeekState {
     /// through the activation transit only before that first observation; afterwards the origin
     /// holding the front is the user's own switch back.
     target_was_front: bool,
+    /// The raise generation whose exact focus arrival proves `target_was_front`.
+    target_raise_generation: Option<u64>,
+    /// When that raise began; same-application focus events before this are stale.
+    target_raise_started_at: Option<Instant>,
+    /// The previous previewed window during a retarget whose replacement has not landed yet.
+    handoff_from: Option<PeekTarget>,
+    /// A retarget target whose focus answer was unreadable; it does not retry until the pointer
+    /// leaves and returns, so one resting hover cannot repeat a synchronous AX wait forever.
+    retarget_blocked: Option<PeekTarget>,
 }
 
 impl PeekState {
@@ -1509,7 +1509,42 @@ impl PeekState {
         origin: None,
         raising: None,
         target_was_front: false,
+        target_raise_generation: None,
+        target_raise_started_at: None,
+        handoff_from: None,
+        retarget_blocked: None,
     };
+}
+
+/// The origin a new first preview inherits from an unresolved failed handoff.
+///
+/// When replacement target C disappears before landing, the previous preview B can still hold the
+/// front while the restore decides whether the original front A is owed. A new card hovered in that
+/// narrow window must not sample B as a fresh origin: that would erase the debt to A. Only an
+/// unresolved handoff restore inherits; ordinary restores do not, because a later interaction has
+/// already become a new focus decision.
+fn unresolved_failed_handoff(restores: &[PeekRestore], _now: Instant) -> Option<PeekRestore> {
+    restores
+        .iter()
+        .rev()
+        .copied()
+        .find(|restore| restore.handoff_from.is_some() && restore.underlay_started_at.is_none())
+}
+
+/// Whether the restore activation for a failed handoff still has to prove its exact landing.
+fn handoff_restore_raise_pending() -> bool {
+    let mut pending = HANDOFF_RESTORE_RAISE.lock().unwrap();
+    let Some((generation, issued_at)) = *pending else {
+        return false;
+    };
+    if crate::window_collector::raise_delivery_observed(generation)
+        || !crate::window_collector::raise_intent_current(generation)
+        || issued_at.elapsed() > peek::RESTORE_RETRY_WINDOW
+    {
+        *pending = None;
+        return false;
+    }
+    true
 }
 
 /// A raise a worker prepared: the peek state it belongs to and whether the target was confirmed.
@@ -1545,12 +1580,20 @@ struct PeekRestore {
     /// switch is observed (or a short timeout expires), or the two activations can race and leave
     /// the peeked application underneath settings again.
     underlay_started_at: Option<Instant>,
+    /// When the internal front-switch was first observed focused on the exact underlay window.
+    /// Before that point the previewed sibling may still be focus handoff; after it, focus back
+    /// on that sibling is the user's own choice.
+    underlay_observed_at: Option<Instant>,
     /// When the exact AX ordering repair was posted for the underlay. `AXUIElementPerformAction`
     /// returns after posting the action, not after the target application has processed it, so the
     /// settings restore waits one short bounded beat before taking the front back.
     underlay_settled_at: Option<Instant>,
     /// Whether the target activation was observed before the restore was requested.
     target_was_front: bool,
+    /// The previous previewed window while a retarget to `peeked` is still in flight.
+    handoff_from: Option<PeekTarget>,
+    /// The raise generation whose exact delivery can arrive after this request was queued.
+    target_raise_generation: Option<u64>,
     /// When the restore was requested. A restore that cannot confirm the front keeps its request
     /// for a bounded window and then gives up, so an unreadable front can neither strand the peek
     /// nor let the restore run long after the user moved on.
@@ -1562,6 +1605,9 @@ static PEEK_RAISES_READY: LazyLock<Mutex<Vec<PeekRaise>>> =
     LazyLock::new(|| Mutex::new(Vec::new()));
 static PEEK_RESTORES_READY: LazyLock<Mutex<Vec<PeekRestore>>> =
     LazyLock::new(|| Mutex::new(Vec::new()));
+/// The exact restore raise issued for a failed handoff, while its focus landing is still unproven.
+static HANDOFF_RESTORE_RAISE: LazyLock<Mutex<Option<(u64, Instant)>>> =
+    LazyLock::new(|| Mutex::new(None));
 /// How many attempts the post-`stop()` restore schedule makes, and the longest it sleeps between
 /// two of them. The schedule is aimed at the oldest request's deadline; these only bound how finely.
 const RESTORE_SETTLE_ATTEMPTS: usize = 4;
@@ -1678,8 +1724,34 @@ fn step_peek(now: Instant, zone: layout::PointerZone) {
         let target_alive = windows::process_is_running(target.pid)
             && windows::previewability_now(target.pid, target.wid) != windows::Previewability::Gone;
         let front_now = peek_frontmost();
-        if matches!(front_now, Frontmost::Other { pid, .. } if pid == target.pid) {
+        if !state.target_was_front
+            && state
+                .target_raise_generation
+                .is_some_and(crate::window_collector::raise_delivery_observed)
+        {
+            // The raise generation is exact-window evidence from the WindowServer/AX delivery
+            // record. A same-application pid match cannot provide this fact: that pid was already
+            // frontmost before the window switch. Only the false-to-true transition releases a
+            // blocked retarget; otherwise a post-delivery unreadable answer would retry forever.
             state.target_was_front = true;
+            state.handoff_from = None;
+            state.retarget_blocked = None;
+        }
+        let delivery_user_moved = state
+            .target_raise_generation
+            .is_some_and(crate::window_collector::raise_delivery_user_moved);
+        if state.target_was_front || delivery_user_moved {
+            let event = crate::window_collector::focused_window_event(target.pid);
+            let event_user_moved = state.target_raise_generation.is_some_and(|generation| {
+                crate::window_collector::raise_delivery_event_is_user_move(generation, event)
+            });
+            if delivery_user_moved || event_user_moved {
+                // A pid-only front sample cannot see this same-application move. The focus event
+                // is exact-window evidence that the preview no longer owns the front.
+                drop(slot);
+                hold_peek_card(ClearReason::UserSwitched);
+                return;
+            }
         }
         match peek::watch_peek(target, origin, origin_running, target_alive, front_now) {
             // A live peek continues into the SAME pointer decision the rest of this function
@@ -1733,6 +1805,18 @@ fn step_peek(now: Instant, zone: layout::PointerZone) {
         pid: window.pid,
         wid: window.wid,
     });
+    if state
+        .retarget_blocked
+        .is_some_and(|blocked| hovered != Some(blocked))
+    {
+        state.retarget_blocked = None;
+    }
+    if state.model.peeked().is_some() && peek::retarget_is_blocked(state.retarget_blocked, hovered)
+    {
+        state.model.disarm();
+        state.armed_at = None;
+        return;
+    }
     let frontmost = peek_frontmost();
     // The settings window is a real user-facing baseline, unlike the switcher and preview panels.
     // Its identity is read only while a body hover could start a NEW peek; a live peek's watch does
@@ -1760,14 +1844,56 @@ fn step_peek(now: Instant, zone: layout::PointerZone) {
             state.armed_at = Some(at);
         }
         PeekDecision::Peek { target } => {
+            // A replacement that vanished before landing leaves a narrow decision open: the
+            // previous preview may still hold the front, but the original front has not been
+            // restored yet. Do not let a new first peek sample that transitional window as its
+            // origin. Keep the card armed and wait for the handoff's bounded decision instead; once
+            // it resolves, the sample below either names the restored original front or the window
+            // the user deliberately kept.
+            {
+                let queue = PEEK_RESTORES_READY.lock().unwrap();
+                if unresolved_failed_handoff(&queue, now).is_some()
+                    || handoff_restore_raise_pending()
+                {
+                    state.armed_at = Some(now + peek::PEEK_DELAY);
+                    return;
+                }
+            }
             let generation = PEEK_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
             state.armed_at = None;
             state.model.disarm();
-            // Sampled before the worker can start, and never the card's own application (a card of
-            // the front application is refused by the decision itself).
+            // Sampled before the worker can start. A same-application card may pass the decision
+            // when its target is another window, so the origin must name that exact sibling.
             let Some(origin) = peek_origin_now() else {
                 return;
             };
+            match peek::same_app_start(origin.pid, origin.focused_window, target) {
+                peek::SameAppStart::Proceed => {}
+                peek::SameAppStart::AlreadyFocused => {
+                    // The exact origin sample is authoritative: when it names this very card,
+                    // there is no window switch to make. Hold the card quiet so the hover does
+                    // not repeat an Accessibility query every delay period.
+                    log_debug!(
+                        "[dock-preview] same-app peek skipped: target already focused pid={} wid={}",
+                        target.pid,
+                        target.wid
+                    );
+                    state.model.hold(target);
+                    return;
+                }
+                peek::SameAppStart::OriginUnreadable => {
+                    // A same-application peek is a switch between sibling windows. Without the exact
+                    // origin window there is nothing safe to restore, so this hover stays quiet rather
+                    // than leaving the user on whichever sibling the preview raised.
+                    log_debug!(
+                        "[dock-preview] same-app peek refused: focused origin unreadable pid={} wid={}",
+                        target.pid,
+                        target.wid
+                    );
+                    state.model.hold(target);
+                    return;
+                }
+            }
             let identity = CURRENT_APP
                 .lock()
                 .unwrap()
@@ -2003,7 +2129,7 @@ fn drain_peek_raises() {
         // card's copy of "minimized / hidden / other desktop" is as old as the panel.
         let hovered_now =
             panel::window_under_pointer().and_then(|(pid, wid)| panel::item_window(pid, wid));
-        let still_hovered = hovered_now
+        let still_hovered_initial = hovered_now
             .as_ref()
             .is_some_and(|window| window.pid == target.pid && window.wid == target.wid);
         // The switch itself waits for a confirmed "present": an unreadable window is not raised.
@@ -2013,7 +2139,7 @@ fn drain_peek_raises() {
         let front_now = peek_frontmost();
         // A first raise expects the front to still be the origin. A RETARGET expects it to still be
         // the application whose window is currently peeked: that is the switch this one continues.
-        let front_pid = match front_now {
+        let front_pid_initial = match front_now {
             Frontmost::Other { pid, .. } | Frontmost::Own { pid } => Some(pid),
             Frontmost::Unknown => None,
         };
@@ -2030,26 +2156,120 @@ fn drain_peek_raises() {
             raise.origin.focused_window,
             current_settings_key,
         );
+        // A pid match cannot see a deliberate move between sibling windows. Before a same-app
+        // first raise the focus must still be the exact origin sibling; before EVERY retarget it
+        // must still be the exact previewed window whose switch this one continues. The original
+        // application is only where the final restore goes; it is not the focus owner of a retarget.
+        let focus_reference = peek::raise_focus_reference(
+            retarget,
+            state.model.peeked(),
+            raise.origin.pid,
+            raise.origin.focused_window,
+            target,
+        );
+        if state
+            .target_raise_generation
+            .is_some_and(crate::window_collector::raise_delivery_observed)
+        {
+            state.target_was_front = true;
+            state.handoff_from = None;
+        }
+        if retarget
+            && state
+                .target_raise_generation
+                .is_some_and(crate::window_collector::raise_delivery_user_moved)
+        {
+            // The user already moved away from the current preview while this worker was out.
+            // Returning to the same window before the worker finishes does not resurrect the
+            // retarget: ownership ended with the recorded move.
+            drop(slot);
+            hold_peek_card(ClearReason::UserSwitched);
+            continue;
+        }
+        let reference_focused = match (front_pid_initial, focus_reference) {
+            (Some(front), Some(reference)) if front == reference.pid => unsafe {
+                crate::window_collector::focused_window_cgwid(reference.pid)
+            },
+            _ => None,
+        };
+        let focus_check =
+            peek::raise_focus_check(front_pid_initial, focus_reference, reference_focused);
+        let focus_ok_initial = matches!(
+            focus_check,
+            peek::RaiseFocusCheck::NotRequired | peek::RaiseFocusCheck::Matches
+        );
+        // The focus query above is a synchronous Accessibility round trip. The user can move the
+        // pointer or the front while it is in flight, so neither the earlier hit nor the earlier
+        // front sample may authorize the activation after the query returns.
+        let hovered_now =
+            panel::window_under_pointer().and_then(|(pid, wid)| panel::item_window(pid, wid));
+        let still_hovered = still_hovered_initial
+            && hovered_now
+                .as_ref()
+                .is_some_and(|window| window.pid == target.pid && window.wid == target.wid);
+        let front_now = peek_frontmost();
+        let front_pid = match front_now {
+            Frontmost::Other { pid, .. } | Frontmost::Own { pid } => Some(pid),
+            Frontmost::Unknown => None,
+        };
         let front_ok = origin_key_ok
+            && front_pid == front_pid_initial
             && match front_pid {
                 Some(pid) if retarget => state.model.peeked().map(|peeked| peeked.pid) == Some(pid),
                 Some(pid) => pid == raise.origin.pid,
                 None => false,
             };
-        if !still_hovered || !still_pokeable || !front_ok {
+        let focus_ok = focus_ok_initial;
+        if !still_hovered || !still_pokeable || !front_ok || !focus_ok {
             log_debug!(
-                "[dock-preview] peek raise dropped: hovered={still_hovered} pokeable={still_pokeable} front_ok={front_ok} origin_key={origin_key_ok} retarget={retarget}"
+                "[dock-preview] peek raise dropped: hovered={still_hovered} pokeable={still_pokeable} front_ok={front_ok} focus_ok={focus_ok} origin_key={origin_key_ok} retarget={retarget}"
             );
             state.armed_at = None;
             // A retarget that cannot land leaves the previous peek up, so the origin stays owned.
-            if !retarget {
+            if retarget {
+                match peek::retarget_focus_failure(focus_check, state.target_was_front) {
+                    peek::RetargetFocusFailure::EndOwnership => {
+                        // A positive exact mismatch after the current target was observed is the
+                        // user's own move inside the previewed application. Ownership ends here;
+                        // restoring would undo that move.
+                        drop(slot);
+                        hold_peek_card(ClearReason::UserSwitched);
+                        continue;
+                    }
+                    peek::RetargetFocusFailure::BlockRetry => {
+                        // A mismatch before the current target's arrival is still activation
+                        // transit, and no answer is not evidence of user movement. Neither may
+                        // turn a resting hover into a synchronous AX retry every dwell period.
+                        state.retarget_blocked = Some(target);
+                    }
+                    peek::RetargetFocusFailure::Other => {}
+                }
+            } else {
                 state.origin = None;
                 state.model.hold(target);
             }
             continue;
         }
+        if state
+            .target_raise_generation
+            .is_some_and(crate::window_collector::raise_delivery_observed)
+        {
+            state.target_was_front = true;
+            state.handoff_from = None;
+        }
+        if retarget {
+            // Use the exact reference this commit just validated, not the shared delivery record:
+            // in a chain the record can lag a window that AX already confirmed as focused. Until
+            // the replacement is observed, that validated window is the legitimate handoff owner.
+            state.handoff_from = focus_reference;
+        } else {
+            state.handoff_from = None;
+        }
         state.model.commit(target);
         state.target_was_front = false;
+        state.target_raise_generation = None;
+        state.target_raise_started_at = None;
+        state.retarget_blocked = None;
         drop(slot);
         if retarget {
             log_debug!(
@@ -2070,10 +2290,25 @@ fn drain_peek_raises() {
         }
         // The activation pair and the exact-window landing are the switcher's own; a peek is the
         // same switch with a shorter life, so it goes through the same call.
-        crate::overlay::activate_and_raise(target.pid, target.wid, false, false);
+        let raise_started_at = Instant::now();
+        let raise_generation =
+            crate::overlay::activate_and_raise(target.pid, target.wid, false, false);
         // A peeked application comes forward and its windows are ordered above ours: the preview
         // must stay visible over it, or the pointer would be hovering a panel the user cannot see.
         panel::order_front();
+        if raise_generation != 0 {
+            if let Ok(mut slot) = PEEK.lock() {
+                if slot.model.peeked() == Some(target) {
+                    slot.target_raise_generation = Some(raise_generation);
+                    slot.target_raise_started_at = Some(raise_started_at);
+                    if crate::window_collector::raise_delivery_observed(raise_generation) {
+                        slot.target_was_front = true;
+                        slot.handoff_from = None;
+                        slot.retarget_blocked = None;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -2088,6 +2323,11 @@ fn peek_session_reset() {
         slot.armed_at = None;
         slot.origin = None;
         slot.raising = None;
+        slot.target_was_front = false;
+        slot.target_raise_generation = None;
+        slot.target_raise_started_at = None;
+        slot.handoff_from = None;
+        slot.retarget_blocked = None;
     }
     PEEK_GENERATION.fetch_add(1, Ordering::AcqRel);
     PEEK_RAISES_READY.lock().unwrap().clear();
@@ -2153,15 +2393,27 @@ fn json_target(target: PeekTarget) -> String {
 /// This is the collection half of the teardown: `restore_peek` would drain immediately, which is the
 /// second synchronous AX pass this function exists to avoid.
 fn collect_peek_then_park_restores() {
-    let (target, origin, target_was_front) = {
+    let (target, origin, target_was_front, handoff_from, target_raise_generation) = {
         let Ok(mut slot) = PEEK.lock() else {
             return;
         };
         let state = &mut *slot;
         let target = state.model.forget();
         let target_was_front = state.target_was_front;
+        let handoff_from = state.handoff_from;
+        let target_raise_generation = state.target_raise_generation;
         state.target_was_front = false;
-        (target, state.origin.take(), target_was_front)
+        state.target_raise_generation = None;
+        state.target_raise_started_at = None;
+        state.handoff_from = None;
+        state.retarget_blocked = None;
+        (
+            target,
+            state.origin.take(),
+            target_was_front,
+            handoff_from,
+            target_raise_generation,
+        )
     };
     if let (Some(target), Some(origin)) = (target, origin) {
         PEEK_RESTORES_READY.lock().unwrap().push(PeekRestore {
@@ -2171,8 +2423,11 @@ fn collect_peek_then_park_restores() {
             focused_window: origin.focused_window,
             underlay: origin.underlay,
             underlay_started_at: None,
+            underlay_observed_at: None,
             underlay_settled_at: None,
             target_was_front,
+            handoff_from,
+            target_raise_generation,
             requested_at: Instant::now(),
         });
     }
@@ -2272,6 +2527,35 @@ fn schedule_peek_restore_settle() {
             let left = deadline.saturating_duration_since(Instant::now());
             std::thread::sleep(left.saturating_sub(RESTORE_SETTLE_MARGIN));
             settle_peek_restores_on_main();
+            // The final hop is asynchronous when this schedule runs on its worker. Wait for that
+            // main-thread drain before cleanup: an expired handoff still has one last exact-focus
+            // decision to make, and dropping it here would leave the previous previewed window in
+            // front without ever asking whether it owns the restore.
+            let callback_wait_deadline = Instant::now() + peek::RESTORE_RETRY_WINDOW;
+            while (RESTORE_SETTLE_CALLBACK_PENDING.load(Ordering::Acquire)
+                || PEEK_RESTORE_DRAINING.load(Ordering::Acquire))
+                && Instant::now() < callback_wait_deadline
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            // That pre-deadline callback may still answer Retry. Give the request its final
+            // post-deadline terminal decision on the main thread before any cleanup removes it.
+            let terminal_at = deadline + Duration::from_millis(20);
+            std::thread::sleep(terminal_at.saturating_duration_since(Instant::now()));
+            if PEEK_RESTORES_READY
+                .lock()
+                .map(|queue| !queue.is_empty())
+                .unwrap_or(false)
+            {
+                settle_peek_restores_on_main();
+                let terminal_wait_deadline = Instant::now() + peek::RESTORE_RETRY_WINDOW;
+                while (RESTORE_SETTLE_CALLBACK_PENDING.load(Ordering::Acquire)
+                    || PEEK_RESTORE_DRAINING.load(Ordering::Acquire))
+                    && Instant::now() < terminal_wait_deadline
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
             // Expired requests are removed after the schedule, so they do not sit in the queue until
             // an unrelated event happens to drain them.
             expire_stale_restores();
@@ -2431,8 +2715,11 @@ fn pause_peek_for_click() -> Vec<PeekRestore> {
                     focused_window: origin.focused_window,
                     underlay: origin.underlay,
                     underlay_started_at: None,
+                    underlay_observed_at: None,
                     underlay_settled_at: None,
                     target_was_front: state.target_was_front,
+                    handoff_from: state.handoff_from,
+                    target_raise_generation: state.target_raise_generation,
                     requested_at: Instant::now(),
                 });
             }
@@ -2440,6 +2727,11 @@ fn pause_peek_for_click() -> Vec<PeekRestore> {
         state.origin = None;
         state.armed_at = None;
         state.raising = None;
+        state.target_was_front = false;
+        state.target_raise_generation = None;
+        state.target_raise_started_at = None;
+        state.handoff_from = None;
+        state.retarget_blocked = None;
         state.model.clear();
     }
     PEEK_GENERATION.fetch_add(1, Ordering::AcqRel);
@@ -2521,18 +2813,30 @@ fn supersede_pending_restores(why: &str) {
 
 /// Give the front back to the application the peek took it from.
 fn restore_peek() {
-    let (target, origin, target_was_front) = {
+    let (target, origin, target_was_front, handoff_from, target_raise_generation) = {
         let Ok(mut slot) = PEEK.lock() else {
             return;
         };
         let state = &mut *slot;
         let target = state.model.forget();
         let target_was_front = state.target_was_front;
+        let handoff_from = state.handoff_from;
+        let target_raise_generation = state.target_raise_generation;
         state.target_was_front = false;
+        state.target_raise_generation = None;
+        state.target_raise_started_at = None;
+        state.handoff_from = None;
+        state.retarget_blocked = None;
         let origin = state.origin.take();
         state.armed_at = None;
         state.raising = None;
-        (target, origin, target_was_front)
+        (
+            target,
+            origin,
+            target_was_front,
+            handoff_from,
+            target_raise_generation,
+        )
     };
     let Some(target) = target else {
         return;
@@ -2552,8 +2856,11 @@ fn restore_peek() {
         focused_window: origin.focused_window,
         underlay: origin.underlay,
         underlay_started_at: None,
+        underlay_observed_at: None,
         underlay_settled_at: None,
         target_was_front,
+        handoff_from,
+        target_raise_generation,
         requested_at: Instant::now(),
     });
     // A queued hop is lost when the run loop is busy or the controller is not up yet (an early quit,
@@ -2582,11 +2889,24 @@ fn is_main_thread() -> bool {
 /// again and took the front back from the application the user had just chosen -- and the in-flight
 /// case had no card to hold at all, because the arm was cleared when the worker started.
 fn hold_peek_card(reason: ClearReason) {
-    let was_raising = PEEK
+    let (was_raising, restore_failed_handoff) = PEEK
         .lock()
-        .map(|slot| slot.raising.is_some())
-        .unwrap_or(false);
-    forget_peek(reason);
+        .map(|slot| {
+            (
+                slot.raising.is_some(),
+                reason == ClearReason::TargetGone
+                    && slot.handoff_from.is_some()
+                    && !slot.target_was_front,
+            )
+        })
+        .unwrap_or((false, false));
+    if restore_failed_handoff {
+        // A replacement that disappears before arriving does not erase the previous preview's
+        // debt: queue the restore so the exact handoff focus decides whether it may proceed.
+        restore_peek();
+    } else {
+        forget_peek(reason);
+    }
     if let Some((pid, wid)) =
         panel::peek_body_index(panel::current_pointer_zone()).and_then(panel::window_at_index)
     {
@@ -2604,6 +2924,11 @@ fn hold_card(target: PeekTarget) {
         slot.armed_at = None;
         slot.origin = None;
         slot.raising = None;
+        slot.target_was_front = false;
+        slot.target_raise_generation = None;
+        slot.target_raise_started_at = None;
+        slot.handoff_from = None;
+        slot.retarget_blocked = None;
     }
 }
 
@@ -2624,6 +2949,11 @@ fn forget_peek(reason: ClearReason) {
     state.armed_at = None;
     state.origin = None;
     state.raising = None;
+    state.target_was_front = false;
+    state.target_raise_generation = None;
+    state.target_raise_started_at = None;
+    state.handoff_from = None;
+    state.retarget_blocked = None;
 }
 
 /// Perform the restores the tick asked for. Main thread only, and deliberately the same call the
@@ -2662,6 +2992,90 @@ fn drain_peek_restores_once() -> bool {
     };
     let mut requeued: Vec<PeekRestore> = Vec::new();
     for mut restore in restores {
+        if !restore.target_was_front
+            && restore
+                .target_raise_generation
+                .is_some_and(crate::window_collector::raise_delivery_observed)
+        {
+            // Delivery can arrive after the pointer left and the request was queued. Latch it here
+            // too: origin focus after that fact is the user's own switch back, never activation
+            // still in flight.
+            restore.target_was_front = true;
+            restore.handoff_from = None;
+        }
+        let moved_to_window = restore
+            .target_raise_generation
+            .and_then(crate::window_collector::raise_delivery_moved_to_window);
+        let underlay_target_returned = restore.underlay_started_at.is_some_and(|started_at| {
+            restore.underlay.is_some_and(|underlay| {
+                restore.target_raise_generation.is_some_and(|generation| {
+                    crate::window_collector::raise_delivery_target_focused_after_window_since(
+                        generation,
+                        underlay.wid,
+                        started_at,
+                    )
+                })
+            })
+        });
+        let underlay_other_movement = restore.underlay_started_at.is_some_and(|started_at| {
+            restore.underlay.is_some_and(|underlay| {
+                restore.target_raise_generation.is_some_and(|generation| {
+                    crate::window_collector::raise_delivery_moved_except_after(
+                        generation,
+                        underlay.wid,
+                        started_at,
+                    )
+                })
+            })
+        });
+        if underlay_target_returned || underlay_other_movement {
+            log_debug!(
+                "[dock-preview] peek restore abandoned: ordered focus evidence shows user ownership after the underlay move"
+            );
+            crate::e2e_state::record("dock_preview_peek_restore_skipped");
+            continue;
+        }
+        let underlay_move_is_internal = restore.underlay_started_at.is_some_and(|started_at| {
+            restore.underlay.is_some_and(|underlay| {
+                restore.target_raise_generation.is_some_and(|generation| {
+                    crate::window_collector::raise_delivery_moved_to_includes_after(
+                        generation,
+                        underlay.wid,
+                        started_at,
+                    ) && !crate::window_collector::raise_delivery_moved_except_after(
+                        generation,
+                        underlay.wid,
+                        started_at,
+                    )
+                })
+            })
+        });
+        if moved_to_window.is_some() && !underlay_move_is_internal {
+            // This fact is sticky across a later return to the target. It must also bypass the
+            // settings-underlay fast path below: once the user took ownership, no restore branch
+            // may pull the front back.
+            log_debug!(
+                "[dock-preview] peek restore abandoned: the user moved inside the peeked app pid={}",
+                restore.peeked.pid
+            );
+            crate::e2e_state::record("dock_preview_peek_restore_skipped");
+            continue;
+        }
+        if restore
+            .target_raise_generation
+            .is_some_and(|generation| !crate::window_collector::raise_intent_current(generation))
+        {
+            // A newer exact raise is already the current window-switch intent. Check before every
+            // stage that can have a side effect, including the settings underlay's intermediate
+            // AXRaise, not only before the final restore.
+            log_debug!(
+                "[dock-preview] peek restore abandoned: a newer raise superseded pid={} wid={}",
+                restore.peeked.pid,
+                restore.peeked.wid
+            );
+            crate::e2e_state::record("dock_preview_peek_restore_skipped");
+            continue;
+        }
         if !windows::process_is_running(restore.origin) {
             log_debug!(
                 "[dock-preview] peek restore skipped: origin pid={} is gone",
@@ -2676,7 +3090,10 @@ fn drain_peek_restores_once() -> bool {
         // application they switched to.
         // An expired request is dropped before the Accessibility read: its window has closed, and a
         // round trip on its behalf would only block the main thread for an answer nobody uses.
-        if restore.underlay_started_at.is_none() && Instant::now() > restore_deadline(&restore) {
+        if restore.underlay_started_at.is_none()
+            && restore.handoff_from.is_none()
+            && Instant::now() > restore_deadline(&restore)
+        {
             log_debug!(
                 "[dock-preview] peek restore expired before its read: pid={}",
                 restore.peeked.pid
@@ -2704,17 +3121,24 @@ fn drain_peek_restores_once() -> bool {
             continue;
         }
         let front_before = peek_frontmost();
-        let focused_from_peeked = match front_before {
-            Frontmost::Other { pid, .. } if pid == restore.peeked.pid => unsafe {
-                crate::window_collector::focused_window_cgwid(pid)
-            },
+        let focus_read_pid = match front_before {
+            Frontmost::Other { pid, .. } if pid == restore.peeked.pid => Some(pid),
+            Frontmost::Other { pid, .. }
+                if restore
+                    .handoff_from
+                    .is_some_and(|handoff| handoff.pid == pid) =>
+            {
+                Some(pid)
+            }
             _ => None,
         };
+        let focused_from_front = focus_read_pid
+            .and_then(|pid| unsafe { crate::window_collector::focused_window_cgwid(pid) });
         let front = match peek_frontmost() {
             Frontmost::Other { pid, .. } | Frontmost::Own { pid } => Some(peek::FrontNow {
                 pid,
-                focused_window: if pid == restore.peeked.pid {
-                    focused_from_peeked
+                focused_window: if Some(pid) == focus_read_pid {
+                    focused_from_front
                 } else {
                     None
                 },
@@ -2747,6 +3171,14 @@ fn drain_peek_restores_once() -> bool {
         let mut proceed = false;
         if let Some((underlay_pid, underlay_wid)) = underlay_target {
             if let Some(started_at) = restore.underlay_started_at {
+                let underlay_arrived = restore.underlay_observed_at.is_some()
+                    || restore.target_raise_generation.is_some_and(|generation| {
+                        crate::window_collector::raise_delivery_moved_to_includes_after(
+                            generation,
+                            underlay_wid,
+                            started_at,
+                        )
+                    });
                 let front_pid = front.map(|front| front.pid);
                 if front_pid == Some(underlay_pid) {
                     let focused_underlay =
@@ -2770,15 +3202,26 @@ fn drain_peek_restores_once() -> bool {
                     }
                     let phase_expired = Instant::now() > restore_deadline(&restore);
                     match focused_underlay {
-                        Some(focused) if focused == underlay_wid => {}
+                        Some(focused) if focused == underlay_wid => {
+                            if restore.underlay_observed_at.is_none() {
+                                restore.underlay_observed_at = Some(Instant::now());
+                            }
+                        }
                         Some(focused)
                             if underlay_pid == restore.peeked.pid
                                 && focused == restore.peeked.wid =>
                         {
-                            // The exact front-switch has made the application frontmost, but focus
-                            // is still leaving the previewed sibling. That is handoff, not a user
-                            // choice; keep waiting through the bounded phase. At its end settings is
-                            // still restored because the focused window is exactly the peek we own.
+                            if underlay_arrived {
+                                // U had already arrived, so focus back on the previewed sibling is
+                                // the user's selection, not activation transit.
+                                log_debug!(
+                                    "[dock-preview] peek restore abandoned: the user returned to wid={} after underlay wid={} arrived",
+                                    focused,
+                                    underlay_wid
+                                );
+                                crate::e2e_state::record("dock_preview_peek_restore_skipped");
+                                continue;
+                            }
                             if !phase_expired {
                                 requeued.push(restore);
                                 continue;
@@ -2877,6 +3320,26 @@ fn drain_peek_restores_once() -> bool {
                             proceed = true;
                         }
                     }
+                } else if front_pid == Some(restore.peeked.pid)
+                    && underlay_arrived
+                    && matches!(
+                        front,
+                        Some(peek::FrontNow {
+                            focused_window: Some(window),
+                            ..
+                        }) if window == restore.peeked.wid
+                    )
+                {
+                    // This also covers the usual settings layout, where U belongs to another
+                    // application: once U demonstrably arrived, the previewed window owning the
+                    // front again is a user selection rather than activation transit.
+                    log_debug!(
+                        "[dock-preview] peek restore abandoned: the user returned to wid={} after underlay wid={} arrived",
+                        restore.peeked.wid,
+                        underlay_wid
+                    );
+                    crate::e2e_state::record("dock_preview_peek_restore_skipped");
+                    continue;
                 } else if started_at.elapsed() < UNDERLAY_ACTIVATION_WAIT
                     && (front.is_none() || front_pid == Some(restore.peeked.pid))
                 {
@@ -2900,23 +3363,16 @@ fn drain_peek_restores_once() -> bool {
                 Instant::now(),
                 restore.peeked,
                 restore.origin,
+                restore.focused_window,
+                peek::RestoreOwnership {
+                    target_was_front: restore.target_was_front,
+                    handoff_from: restore.handoff_from,
+                    user_moved: moved_to_window.is_some() && !underlay_move_is_internal,
+                },
                 front,
             ) {
                 peek::RestoreStep::Proceed => {}
                 peek::RestoreStep::Retry => {
-                    if restore.target_was_front
-                        && matches!(front, Some(peek::FrontNow { pid, .. }) if pid == restore.origin)
-                    {
-                        // The target HAD landed. If the origin is in front now, the user came back
-                        // themselves; keeping the request alive would undo a later deliberate switch
-                        // to the same target inside the retry window.
-                        log_debug!(
-                            "[dock-preview] peek restore abandoned: the user returned to origin pid={}",
-                            restore.origin
-                        );
-                        crate::e2e_state::record("dock_preview_peek_restore_skipped");
-                        continue;
-                    }
                     // The front could not be read, or the target activation is still in flight.
                     // Keep the request for the rest of its window instead of dropping it on one
                     // unreadable sample.
@@ -2944,6 +3400,10 @@ fn drain_peek_restores_once() -> bool {
                 if crate::window_collector::visible_ordinary_window_now(underlay_pid, underlay_wid)
                     == Some(true)
                 {
+                    // The timestamp belongs to the moment the internal raise is issued, not to
+                    // the completion of its synchronous system calls: ordered focus events use it
+                    // to separate a user move already in flight from this step's own arrival.
+                    let underlay_raise_started_at = Instant::now();
                     let (slps, click) =
                         crate::window_collector::raise_window_fast(underlay_pid, underlay_wid);
                     log_debug!(
@@ -2954,7 +3414,7 @@ fn drain_peek_restores_once() -> bool {
                         click
                     );
                     if slps && click {
-                        restore.underlay_started_at = Some(Instant::now());
+                        restore.underlay_started_at = Some(underlay_raise_started_at);
                         requeued.push(restore);
                         continue;
                     }
@@ -2979,8 +3439,18 @@ fn drain_peek_restores_once() -> bool {
         match restore.focused_window {
             // The origin's own focused window, when it was readable: the switch lands that window
             // rather than whichever one of the application's windows comes up first.
-            Some(wid) => crate::overlay::activate_and_raise(restore.origin, wid, false, false),
+            Some(wid) => {
+                let generation =
+                    crate::overlay::activate_and_raise(restore.origin, wid, false, false);
+                if restore.handoff_from.is_some() && generation != 0 {
+                    *HANDOFF_RESTORE_RAISE.lock().unwrap() = Some((generation, Instant::now()));
+                }
+            }
             None => {
+                // Application-only activation cannot allocate an exact-window generation of its
+                // own. It is still a newer user-facing intent, so retire any delayed retarget AX
+                // backstop explicitly instead of letting it fire after this restore.
+                crate::window_collector::supersede_raise_intent();
                 crate::window_collector::activate_pid(restore.origin);
             }
         }
@@ -4942,8 +5412,11 @@ fn smoke_parked_restore(origin: i32) -> PeekRestore {
         focused_window: None,
         underlay: None,
         underlay_started_at: None,
+        underlay_observed_at: None,
         underlay_settled_at: None,
         target_was_front: false,
+        handoff_from: None,
+        target_raise_generation: None,
         requested_at: Instant::now(),
     }
 }
@@ -5808,8 +6281,8 @@ mod tests {
     use super::{
         ax_window_scan_complete, click_action_plan, commit_click_candidate,
         quick_quit_commit_within_deadline, settings_origin_still_key, store_dock_click_config,
-        take_collect_context, underlay_activation_target, window_state_scan_needed,
-        ClickActionPlan, PeekTarget, Underlay,
+        take_collect_context, underlay_activation_target, unresolved_failed_handoff,
+        window_state_scan_needed, ClickActionPlan, PeekRestore, PeekTarget, Underlay,
     };
     use crate::dock_preview::dock_click::DockClickCandidate;
     use crate::dock_preview::layout::{DockEdge, Rect};
@@ -5851,6 +6324,52 @@ mod tests {
                 ..dock
             }
         ));
+    }
+
+    fn restore_with_handoff(
+        handoff_from: Option<PeekTarget>,
+        requested_at: std::time::Instant,
+    ) -> PeekRestore {
+        PeekRestore {
+            tried_in_this_callback: false,
+            peeked: PeekTarget { pid: 20, wid: 200 },
+            origin: 10,
+            focused_window: Some(100),
+            underlay: None,
+            underlay_started_at: None,
+            underlay_observed_at: None,
+            underlay_settled_at: None,
+            target_was_front: false,
+            handoff_from,
+            target_raise_generation: Some(1),
+            requested_at,
+        }
+    }
+
+    #[test]
+    fn only_an_unexpired_failed_handoff_defers_a_new_first_peek() {
+        let now = std::time::Instant::now();
+        let handoff = PeekTarget { pid: 30, wid: 300 };
+        assert!(unresolved_failed_handoff(
+            &[restore_with_handoff(
+                Some(handoff),
+                now - std::time::Duration::from_millis(1),
+            )],
+            now
+        )
+        .is_some());
+        assert!(unresolved_failed_handoff(&[restore_with_handoff(None, now)], now).is_none());
+        // Expiry is not terminal by itself: the restore queue still owes the handoff one final
+        // decision, so a new first peek must keep waiting until that request actually leaves.
+        assert!(unresolved_failed_handoff(
+            &[restore_with_handoff(
+                Some(handoff),
+                now - crate::dock_preview::peek::RESTORE_RETRY_WINDOW
+                    - std::time::Duration::from_millis(1),
+            )],
+            now
+        )
+        .is_some());
     }
 
     #[test]
@@ -6156,8 +6675,11 @@ mod tests {
                 focused_window: None,
                 underlay: None,
                 underlay_started_at: None,
+                underlay_observed_at: None,
                 underlay_settled_at: None,
                 target_was_front: false,
+                handoff_from: None,
+                target_raise_generation: None,
                 requested_at: Instant::now(),
             }
         }

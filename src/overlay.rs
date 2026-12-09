@@ -1922,7 +1922,15 @@ pub(crate) unsafe fn make_centered_label_with_class(
 ///
 /// The job then waits for the window to become part of the active desktop (fronting the app is its
 /// own retry) before the AX phase lands the exact window.
-pub(crate) fn activate_and_raise(pid: i32, cgwid: u32, minimized: bool, on_other_desktop: bool) {
+///
+/// Returns the raise generation, whose exact focus arrival can be observed through the window
+/// collector's delivery record. Zero means no exact window raise was armed.
+pub(crate) fn activate_and_raise(
+    pid: i32,
+    cgwid: u32,
+    minimized: bool,
+    on_other_desktop: bool,
+) -> u64 {
     let activation_started = Instant::now();
     // Allocate this raise's generation and arm its focus-arrival boundary before anything acts: the
     // front-switch below runs in this call, and the WindowServer notification it triggers is captured
@@ -2018,6 +2026,7 @@ pub(crate) fn activate_and_raise(pid: i32, cgwid: u32, minimized: bool, on_other
         generation,
         activation_started.elapsed().as_millis()
     );
+    generation
 }
 
 /// `input` is the caller's transaction snapshot. An independent entry (a timer, a notification)

@@ -176,6 +176,125 @@ pub(crate) fn focus_notification_delivery(
     }
 }
 
+/// The exact-window ownership of one delivered raise.
+///
+/// Delivery itself is sticky: once the target has been observed, a later focus move cannot make
+/// the raise undelivered. User movement is sticky too: if focus leaves the delivered target for
+/// another window of the same application and then returns, the later target event does not erase
+/// the deliberate move that happened in between.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DeliveryOwnership {
+    pub(crate) pid: i32,
+    pub(crate) window: u32,
+    pub(crate) delivered_at: std::time::Instant,
+    pub(crate) user_moved: bool,
+    /// The latest non-target window of the same application that took focus after delivery.
+    pub(crate) moved_to_window: Option<u32>,
+    /// Bounded ordered evidence of focus moving away from the target, across applications as well
+    /// as inside it. User ownership still uses the same-application fields above; the complete
+    /// sequence is what lets a settings restore recognize its intentional cross-application
+    /// underlay move. Capture time matters because only a move after that internal step started may
+    /// be treated as the step itself.
+    pub(crate) moved_windows: Vec<(u32, std::time::Instant)>,
+    /// Ordered evidence that the target itself held focus after delivery. A target return after an
+    /// internal underlay arrival is cancellation evidence even when focus later moves back to the
+    /// underlay.
+    pub(crate) target_focused_at: Vec<std::time::Instant>,
+}
+
+impl DeliveryOwnership {
+    pub(crate) fn delivered(pid: i32, window: u32, delivered_at: std::time::Instant) -> Self {
+        Self {
+            pid,
+            window,
+            delivered_at,
+            user_moved: false,
+            moved_to_window: None,
+            moved_windows: Vec::new(),
+            target_focused_at: Vec::new(),
+        }
+    }
+
+    /// Fold one WindowServer focus event into this delivered raise's ownership.
+    pub(crate) fn note_focus_event(
+        &mut self,
+        window: u32,
+        owner_pid: i32,
+        captured_at: std::time::Instant,
+    ) {
+        if window == self.window && captured_at >= self.delivered_at {
+            self.target_focused_at.push(captured_at);
+            if self.target_focused_at.len() > 8 {
+                self.target_focused_at.remove(0);
+            }
+        }
+        if window != self.window && captured_at >= self.delivered_at {
+            if self.moved_windows.last().map(|(last, _)| *last) != Some(window) {
+                self.moved_windows.push((window, captured_at));
+                if self.moved_windows.len() > 8 {
+                    self.moved_windows.remove(0);
+                }
+            }
+            if owner_pid == self.pid {
+                self.user_moved = true;
+                self.moved_to_window = Some(window);
+            }
+        }
+    }
+
+    /// A WindowServer event for this same delivered target may arrive after a later AX sample
+    /// already recorded delivery. The event's capture time is the earlier, authoritative arrival.
+    pub(crate) fn correct_delivery_time(
+        &mut self,
+        pid: i32,
+        window: u32,
+        captured_at: std::time::Instant,
+    ) {
+        if self.pid == pid && self.window == window && captured_at < self.delivered_at {
+            self.delivered_at = captured_at;
+        }
+    }
+
+    /// Whether the movement history contains anything other than the authorized internal move
+    /// happening after that internal step started. Even the same destination is user movement when
+    /// its capture time predates the internal step.
+    pub(crate) fn moved_anywhere_except_after(
+        &self,
+        allowed_window: u32,
+        since: std::time::Instant,
+    ) -> bool {
+        self.moved_windows
+            .iter()
+            .any(|(window, captured_at)| *window != allowed_window || *captured_at < since)
+    }
+
+    /// Whether the target took focus again after this destination arrived following `since`.
+    pub(crate) fn target_focused_after_window_since(
+        &self,
+        window: u32,
+        since: std::time::Instant,
+    ) -> bool {
+        let Some(arrived_at) = self
+            .moved_windows
+            .iter()
+            .find(|(moved, captured_at)| *moved == window && *captured_at >= since)
+            .map(|(_, captured_at)| *captured_at)
+        else {
+            return false;
+        };
+        self.target_focused_at
+            .iter()
+            .any(|captured_at| *captured_at > arrived_at)
+    }
+
+    /// Whether this destination arrived after the internal step started.
+    pub(crate) fn moved_to_includes_after(&self, window: u32, since: std::time::Instant) -> bool {
+        self.moved_windows
+            .iter()
+            .any(|(moved, captured_at)| *moved == window && *captured_at >= since)
+    }
+}
+
 /// Whether the system is *now* showing this raise as exactly delivered.
 ///
 /// All three facts are required. An application can call a window its focused window while that
@@ -199,18 +318,6 @@ pub(crate) fn exact_delivery_observed(
         && front_pid == Some(target_pid)
         && focused_window == Some(target_window)
         && frontmost_window == Some(target_window)
-}
-
-/// Whether this raise has already been observed as *exactly delivered*.
-///
-/// Delivery is a fact about what the system showed, not about what a call returned: `SLPS` reporting
-/// success, an AX lookup matching an element and an AX action being *enqueued* all say nothing about
-/// whether the target window ever held focus. The record is written only where it can be observed --
-/// on the main thread, with the target's application in front and its own focused window equal to the
-/// target -- and read here, per generation, so a task queued for a raise that has already landed is a
-/// post-delivery repair while one that has not is what completes the switch.
-pub(crate) fn delivery_from_record(recorded_generation: Option<u64>, generation: u64) -> bool {
-    recorded_generation == Some(generation)
 }
 
 /// Whether a queued raise may still act on the focus.
@@ -307,6 +414,82 @@ pub(crate) const OBSERVATION_BUDGET: Duration = Duration::from_millis(3000);
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn focus_movement_after_delivery_is_sticky_even_when_focus_returns() {
+        let started = std::time::Instant::now();
+        let mut ownership = DeliveryOwnership::delivered(10, 11, started);
+        ownership.note_focus_event(12, 10, started + Duration::from_millis(1));
+        assert!(ownership.user_moved);
+        ownership.note_focus_event(11, 10, started + Duration::from_millis(2));
+        assert!(
+            ownership.user_moved,
+            "returning to the target must not erase the deliberate move away"
+        );
+    }
+
+    #[test]
+    fn an_earlier_target_event_corrects_a_late_ax_delivery_sample() {
+        let started = std::time::Instant::now();
+        let mut ownership =
+            DeliveryOwnership::delivered(10, 11, started + Duration::from_millis(100));
+        ownership.correct_delivery_time(10, 11, started + Duration::from_millis(10));
+        ownership.note_focus_event(12, 10, started + Duration::from_millis(50));
+        assert!(ownership.user_moved);
+    }
+
+    #[test]
+    fn movement_history_keeps_a_later_user_move_even_when_it_returns_to_the_allowed_window() {
+        let started = std::time::Instant::now();
+        let mut ownership = DeliveryOwnership::delivered(10, 11, started);
+        ownership.note_focus_event(20, 10, started + Duration::from_millis(1));
+        ownership.note_focus_event(30, 10, started + Duration::from_millis(2));
+        ownership.note_focus_event(20, 10, started + Duration::from_millis(3));
+        assert!(ownership.moved_anywhere_except_after(20, started));
+        let mut internal_only = DeliveryOwnership::delivered(10, 11, started);
+        internal_only.note_focus_event(20, 10, started + Duration::from_millis(1));
+        assert!(!internal_only.moved_anywhere_except_after(20, started));
+        assert!(internal_only.moved_to_includes_after(20, started));
+    }
+
+    #[test]
+    fn a_move_before_the_internal_step_is_not_authorised_as_that_step() {
+        let started = std::time::Instant::now();
+        let internal_started = started + Duration::from_millis(10);
+        let mut ownership = DeliveryOwnership::delivered(10, 11, started);
+        ownership.note_focus_event(20, 10, started + Duration::from_millis(1));
+        assert!(ownership.moved_anywhere_except_after(20, internal_started));
+        assert!(!ownership.moved_to_includes_after(20, internal_started));
+    }
+
+    #[test]
+    fn cross_application_focus_history_can_confirm_an_internal_underlay_without_user_ownership() {
+        let started = std::time::Instant::now();
+        let internal_started = started + Duration::from_millis(10);
+        let mut ownership = DeliveryOwnership::delivered(10, 11, started);
+        ownership.note_focus_event(20, 99, internal_started + Duration::from_millis(1));
+        // The previewed target may be selected again before the next AX sample. Its target event is
+        // not a move away and must not erase the fact that the underlay had already arrived.
+        ownership.note_focus_event(11, 10, internal_started + Duration::from_millis(2));
+        ownership.note_focus_event(20, 99, internal_started + Duration::from_millis(3));
+        assert!(ownership.moved_to_includes_after(20, internal_started));
+        assert!(ownership.target_focused_after_window_since(20, internal_started));
+        assert!(!ownership.moved_anywhere_except_after(20, internal_started));
+        assert!(
+            !ownership.user_moved,
+            "a cross-application move is ordering evidence, not same-application ownership"
+        );
+    }
+
+    #[test]
+    fn focus_events_before_delivery_or_in_other_apps_do_not_move_ownership() {
+        let started = std::time::Instant::now();
+        let mut ownership = DeliveryOwnership::delivered(10, 11, started);
+        ownership.note_focus_event(12, 10, started - Duration::from_millis(1));
+        ownership.note_focus_event(21, 20, started + Duration::from_millis(1));
+        ownership.note_focus_event(11, 10, started + Duration::from_millis(2));
+        assert!(!ownership.user_moved);
+    }
+
     use super::*;
 
     fn evidence() -> TerminalEvidence {
@@ -528,15 +711,6 @@ mod tests {
             10,
             700
         ));
-    }
-
-    #[test]
-    fn delivery_is_a_recorded_observation_of_this_generation() {
-        // Observed for this raise: a later task for it is a post-delivery repair.
-        assert!(delivery_from_record(Some(7), 7));
-        // Never observed, or observed for another raise: this task is what completes the switch.
-        assert!(!delivery_from_record(None, 7));
-        assert!(!delivery_from_record(Some(6), 7));
     }
 
     #[test]

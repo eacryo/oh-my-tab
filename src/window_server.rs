@@ -319,11 +319,7 @@ fn enqueue_main_event(event: WindowServerEvent) {
             // Destruction is terminal for this window; stale focus or geometry refreshes cannot
             // supersede it within the same drain batch.
             events.retain(|queued| {
-                !matches!(
-                    queued,
-                    WindowServerEvent::Focused(id, _) | WindowServerEvent::GeometryChanged(id)
-                        if *id == window_id
-                )
+                !matches!(queued, WindowServerEvent::GeometryChanged(id) if *id == window_id)
             });
         }
         WindowServerEvent::Focused(window_id, _) => {
@@ -332,12 +328,9 @@ fn enqueue_main_event(event: WindowServerEvent) {
             ) {
                 return;
             }
-            if let Some(existing) = events.iter_mut().find(
-                |queued| matches!(queued, WindowServerEvent::Focused(id, _) if *id == window_id),
-            ) {
-                *existing = event;
-                return;
-            }
+            // Focus events are ownership transitions, not state snapshots: coalescing B -> A -> B
+            // in any form loses either the move away or the order of the two B events. Keep every
+            // focused event in the order the WindowServer reported it.
         }
         WindowServerEvent::GeometryChanged(window_id) => {
             if events.iter().any(
@@ -621,6 +614,29 @@ mod tests {
         assert_eq!(registry.by_window.get(&0x1002), Some(&10));
         assert_eq!(registry.by_pid.get(&10).map(HashSet::len), Some(2));
         assert_eq!(registry.by_window.get(&0x9999), None);
+    }
+
+    #[test]
+    fn repeated_focus_events_keep_their_reported_order() {
+        MAIN_EVENTS.lock().unwrap().clear();
+        enqueue_main_event(WindowServerEvent::Focused(11, Instant::now()));
+        enqueue_main_event(WindowServerEvent::Focused(12, Instant::now()));
+        enqueue_main_event(WindowServerEvent::Focused(11, Instant::now()));
+        let order = MAIN_EVENTS
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|event| match event {
+                WindowServerEvent::Focused(window, _) => Some(*window),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            order,
+            vec![11, 12, 11],
+            "B -> A -> B must keep both ownership transitions in order"
+        );
+        MAIN_EVENTS.lock().unwrap().clear();
     }
 
     #[test]

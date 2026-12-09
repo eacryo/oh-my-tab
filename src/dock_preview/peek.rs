@@ -40,8 +40,8 @@ pub(crate) enum PeekRefusal {
     /// The pointer is not on a card's body: the title box (tooltip) and the close slot have their own
     /// meaning, and the panel's padding is not a card.
     NotOnCardBody,
-    /// The card is already the frontmost application's window: bringing it forward would spend a
-    /// real activation on a switch that changes nothing.
+    /// The card is the window already holding the front: bringing it forward would spend a real
+    /// activation on a switch that changes nothing.
     AlreadyFrontmost,
     /// The card is a window of an application that is hidden (Command+H).
     AppHidden,
@@ -248,8 +248,9 @@ pub(crate) enum Frontmost {
 ///    in front with the preview gone;
 /// 3. every refusal clears the arm, so a refused card cannot keep a deadline that the next tick
 ///    would honour after the pointer moved on;
-/// 4. `AlreadyFrontmost` is a refusal, not a restore: the card belongs to the application that is
-///    already in front, so the baseline the peek would hold is the peek itself.
+/// 4. `AlreadyFrontmost` is a refusal, not a restore: the card is the exact window that already
+///    holds the front, so the baseline the peek would hold is the peek itself. Another window of
+///    the same application is a real switch and may peek.
 pub(crate) fn peek_decision(mod_: &Mod, input: &PeekInput) -> PeekDecision {
     let card = card_of(input.zone);
     let on_body = card.is_some() && input.hovered.is_some();
@@ -317,12 +318,20 @@ pub(crate) fn peek_decision(mod_: &Mod, input: &PeekInput) -> PeekDecision {
     let Some(target) = input.hovered else {
         return PeekDecision::Idle;
     };
-    // The card of the application that is already in front needs no activation at all.
-    let front_pid = match input.frontmost {
-        Frontmost::Other { pid, .. } | Frontmost::Own { pid } => Some(pid),
-        Frontmost::Unknown => None,
+    // The exact window that already holds the front needs no activation at all. A sibling window
+    // of the same application is different: raising it is a real window switch, and the restore can
+    // put the previously focused sibling back because the origin records that window exactly.
+    let already_front = match input.frontmost {
+        Frontmost::Other {
+            pid,
+            focused_window,
+        } => pid == target.pid && focused_window == Some(target.wid),
+        // Our own card is already refused unless the settings window is the baseline; a same-pid
+        // target outside that exception is not a peekable external window in the first place.
+        Frontmost::Own { pid } => pid == target.pid,
+        Frontmost::Unknown => false,
     };
-    if front_pid == Some(target.pid) {
+    if already_front {
         return match mod_.armed() {
             Some(_) => PeekDecision::Forget,
             None => PeekDecision::Idle,
@@ -442,6 +451,139 @@ pub(crate) struct FrontNow {
     pub focused_window: Option<u32>,
 }
 
+/// What the exact pre-activation focus sample says about a first hover.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SameAppStart {
+    /// Either this is not a same-application switch, or the focused sibling is not the target.
+    Proceed,
+    /// The exact target already holds focus: there is no window switch to perform.
+    AlreadyFocused,
+    /// A same-application switch has no exact sibling to restore.
+    OriginUnreadable,
+}
+
+/// Classify the exact origin sample taken immediately before a first peek is prepared.
+///
+/// The collection's `active` bit is only a hint and can be stale while the panel stays open; this
+/// sample is the authoritative check that lets a formerly active card preview after focus moved.
+pub(crate) fn same_app_start(
+    origin_pid: i32,
+    origin_focused_window: Option<u32>,
+    target: PeekTarget,
+) -> SameAppStart {
+    if origin_pid != target.pid {
+        return SameAppStart::Proceed;
+    }
+    match origin_focused_window {
+        Some(wid) if wid == target.wid => SameAppStart::AlreadyFocused,
+        Some(_) => SameAppStart::Proceed,
+        None => SameAppStart::OriginUnreadable,
+    }
+}
+
+/// Which exact window must still hold focus before a prepared raise may commit.
+///
+/// A first same-application peek is still standing on its origin sibling. A retarget is instead
+/// continuing the switch of the window currently being previewed -- even when that window belongs
+/// to a different application from the eventual restore origin.
+pub(crate) fn raise_focus_reference(
+    retarget: bool,
+    current_peeked: Option<PeekTarget>,
+    origin_pid: i32,
+    origin_focused_window: Option<u32>,
+    target: PeekTarget,
+) -> Option<PeekTarget> {
+    if retarget {
+        current_peeked
+    } else if origin_pid == target.pid {
+        origin_focused_window.map(|wid| PeekTarget {
+            pid: origin_pid,
+            wid,
+        })
+    } else {
+        None
+    }
+}
+
+/// How the exact focus sample bears on a prepared raise commit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RaiseFocusCheck {
+    /// This commit has no exact focus reference.
+    NotRequired,
+    /// The reference window still holds focus.
+    Matches,
+    /// A different window of that application holds focus: the user moved within it.
+    UserMoved,
+    /// The application answered no usable focused window.
+    Unreadable,
+    /// The reference application is not the front application at all.
+    WrongFront,
+}
+
+/// Classify one exact focus sample without treating unreadable and a positive mismatch alike.
+pub(crate) fn raise_focus_check(
+    front_pid: Option<i32>,
+    reference: Option<PeekTarget>,
+    focused_window: Option<u32>,
+) -> RaiseFocusCheck {
+    let Some(reference) = reference else {
+        return RaiseFocusCheck::NotRequired;
+    };
+    if front_pid != Some(reference.pid) {
+        return RaiseFocusCheck::WrongFront;
+    }
+    match focused_window {
+        Some(window) if window == reference.wid => RaiseFocusCheck::Matches,
+        Some(_) => RaiseFocusCheck::UserMoved,
+        None => RaiseFocusCheck::Unreadable,
+    }
+}
+
+/// What a failed exact focus check does to a retarget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RetargetFocusFailure {
+    /// Exact evidence says the user moved after the current preview had arrived.
+    EndOwnership,
+    /// Transit or an unreadable answer: suppress this target until the pointer leaves and returns.
+    BlockRetry,
+    /// Not a focus failure owned by the retarget rule.
+    Other,
+}
+
+/// Separate a proven user move from activation transit and an unreadable Accessibility answer.
+pub(crate) fn retarget_focus_failure(
+    check: RaiseFocusCheck,
+    current_target_was_front: bool,
+) -> RetargetFocusFailure {
+    match check {
+        RaiseFocusCheck::UserMoved if current_target_was_front => {
+            RetargetFocusFailure::EndOwnership
+        }
+        RaiseFocusCheck::UserMoved | RaiseFocusCheck::Unreadable => {
+            RetargetFocusFailure::BlockRetry
+        }
+        _ => RetargetFocusFailure::Other,
+    }
+}
+
+/// Whether a blocked retarget is the card currently under the pointer.
+pub(crate) fn retarget_is_blocked(
+    blocked: Option<PeekTarget>,
+    hovered: Option<PeekTarget>,
+) -> bool {
+    blocked.is_some_and(|blocked| hovered == Some(blocked))
+}
+
+/// What the restore knows about the previewed window's arrival and replacement handoff.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RestoreOwnership {
+    pub target_was_front: bool,
+    pub handoff_from: Option<PeekTarget>,
+    /// Exact evidence that focus left this delivered target for another window of the same
+    /// application. Sticky across a later return to the target.
+    pub user_moved: bool,
+}
+
 /// Whether a restore is still worth attempting.
 ///
 /// The front has to be the application the peek raised, AND -- when the focused window is readable
@@ -449,36 +591,100 @@ pub(crate) struct FrontNow {
 /// user can switch to another window of the previewed application themselves, and restoring then
 /// would take them back to where the peek took the front from, undoing their own choice.
 ///
-/// A front that is already the origin is ambiguous rather than proof that nothing is owed: the
+/// A front that is already the origin is ambiguous only before the target has been observed: the
 /// target's activation is asynchronous, so the pointer may have left while that activation is still
 /// in flight. The request therefore survives for the rest of its bounded window; if the target does
 /// take the front, the restore still undoes our switch, and if it never does the request expires
-/// without activating anything. A third application is the user's own switch. An unreadable front
-/// is no evidence at all, so the request likewise survives for the rest of its window.
+/// without activating anything. Once exact target delivery was observed, origin focus is instead
+/// the user's own switch back and ends the request. A third application is the user's own switch.
+/// An unreadable front is no evidence at all, so the request likewise survives for the rest of its
+/// window.
 pub(crate) fn restore_step(
     requested_at: Instant,
     now: Instant,
     peeked: PeekTarget,
     origin: i32,
+    origin_focused_window: Option<u32>,
+    ownership: RestoreOwnership,
     front: Option<FrontNow>,
 ) -> RestoreStep {
-    if now.duration_since(requested_at) > RESTORE_RETRY_WINDOW {
+    if ownership.user_moved {
         return RestoreStep::Abandon;
     }
+    if now.duration_since(requested_at) > RESTORE_RETRY_WINDOW {
+        // A failed retarget does not erase the previous preview's debt. If the handoff window is
+        // still exactly focused when the replacement's retry window closes, restore from that window
+        // rather than leaving the preview-held sibling in front merely because the replacement
+        // never arrived.
+        let handoff_still_focused = matches!(
+            front,
+            Some(FrontNow {
+                pid,
+                focused_window: Some(window),
+            }) if ownership.handoff_from.is_some_and(|handoff| handoff.pid == pid && handoff.wid == window)
+        );
+        return if handoff_still_focused {
+            RestoreStep::Proceed
+        } else {
+            RestoreStep::Abandon
+        };
+    }
     match front {
-        Some(FrontNow { pid, .. }) if pid == origin => RestoreStep::Retry,
+        // A retarget replacement has not landed yet, and the previous previewed application/window
+        // still owns the front. That is the handoff in flight, not the user choosing a third place.
+        Some(FrontNow {
+            pid,
+            focused_window,
+        }) if ownership.handoff_from.is_some_and(|handoff| {
+            handoff.pid == pid
+                && handoff.pid != peeked.pid
+                && focused_window.is_none_or(|window| window == handoff.wid)
+        }) =>
+        {
+            RestoreStep::Retry
+        }
         Some(FrontNow {
             pid,
             focused_window,
         }) if pid == peeked.pid => match focused_window {
-            // The peeked window is still the focused one: this restore undoes our own switch.
+            // The peeked window is still the focused one: this restore undoes our own switch. This
+            // branch must come before the origin application: a same-application peek has the same
+            // pid on both sides, and only the window id separates "our target landed" from "the
+            // original sibling is still focused".
             Some(window) if window == peeked.wid => RestoreStep::Proceed,
+            // The original sibling still has the focus in a same-application peek: either the
+            // target activation is still in flight, or it never landed. Keep the bounded request
+            // alive; if no target activation arrives it expires without activating anything.
+            Some(window) if pid == origin && origin_focused_window == Some(window) => {
+                if ownership.target_was_front {
+                    RestoreStep::Abandon
+                } else {
+                    RestoreStep::Retry
+                }
+            }
+            // The previous previewed window still holds the focus while its replacement is in
+            // flight. That is not a user move to a third window: it is the handoff this retarget
+            // has not completed yet, so the restore must remain alive for the replacement.
+            Some(window)
+                if ownership
+                    .handoff_from
+                    .is_some_and(|handoff| handoff.pid == pid && handoff.wid == window) =>
+            {
+                RestoreStep::Retry
+            }
             // Another window of the previewed application has the focus: the user moved within it.
             Some(_) => RestoreStep::Abandon,
             // The focused window could not be read: the application is still the one we raised, and
             // the request keeps its chance for the rest of its window.
             None => RestoreStep::Retry,
         },
+        Some(FrontNow { pid, .. }) if pid == origin => {
+            if ownership.target_was_front {
+                RestoreStep::Abandon
+            } else {
+                RestoreStep::Retry
+            }
+        }
         Some(_) => RestoreStep::Abandon,
         None => RestoreStep::Retry,
     }
@@ -495,12 +701,27 @@ mod restore_tests {
     /// One clock reading for both instants: two `Instant::now()` calls can straddle the boundary the
     /// test is about, which made the pre-deadline case flaky under scheduler delay.
     fn step(age_ms: u64, origin: i32, front: Option<FrontNow>) -> RestoreStep {
+        step_with_origin_focus(age_ms, origin, Some(200), front)
+    }
+
+    fn step_with_origin_focus(
+        age_ms: u64,
+        origin: i32,
+        origin_focused_window: Option<u32>,
+        front: Option<FrontNow>,
+    ) -> RestoreStep {
         let requested_at = Instant::now();
         restore_step(
             requested_at,
             requested_at + Duration::from_millis(age_ms),
             target(),
             origin,
+            origin_focused_window,
+            RestoreOwnership {
+                target_was_front: false,
+                handoff_from: None,
+                user_moved: false,
+            },
             front,
         )
     }
@@ -542,6 +763,104 @@ mod restore_tests {
         );
     }
 
+    /// A same-application peek has the same pid on both sides. The exact window id is therefore the
+    /// only thing that can tell "the target is still up" from "the original sibling never yielded".
+    #[test]
+    fn a_same_application_restore_compares_windows_before_pids() {
+        // Origin pid 10, origin window 21; peeked pid 10, window 11.
+        assert_eq!(
+            step_with_origin_focus(10, 10, Some(21), Some(front(10, Some(11)))),
+            RestoreStep::Proceed,
+            "the peeked sibling is focused"
+        );
+        assert_eq!(
+            step_with_origin_focus(10, 10, Some(21), Some(front(10, Some(21)))),
+            RestoreStep::Retry,
+            "the original sibling can mean the target activation is still in flight"
+        );
+        assert_eq!(
+            step_with_origin_focus(10, 10, Some(21), Some(front(10, Some(99)))),
+            RestoreStep::Abandon,
+            "a third sibling is the user's own move inside the application"
+        );
+        assert_eq!(
+            step_with_origin_focus(10, 10, Some(21), Some(front(10, None))),
+            RestoreStep::Retry,
+            "the focused sibling is unreadable"
+        );
+    }
+
+    /// Once exact delivery was observed, returning to the origin is the user's own switch back.
+    /// The request must end rather than remain capable of undoing a later deliberate target choice.
+    #[test]
+    fn a_delivered_target_makes_origin_focus_user_movement() {
+        let requested_at = Instant::now();
+        assert_eq!(
+            restore_step(
+                requested_at,
+                requested_at + Duration::from_millis(10),
+                target(),
+                20,
+                Some(200),
+                RestoreOwnership {
+                    target_was_front: true,
+                    handoff_from: None,
+                    user_moved: false,
+                },
+                Some(front(20, Some(200))),
+            ),
+            RestoreStep::Abandon
+        );
+    }
+
+    /// The handoff application need not be the replacement's application: a cross-application
+    /// retarget can still be in flight while the previous previewed window holds the front.
+    #[test]
+    fn a_cross_application_retarget_handoff_is_retried() {
+        let requested_at = Instant::now();
+        let handoff = PeekTarget { pid: 30, wid: 31 };
+        assert_eq!(
+            restore_step(
+                requested_at,
+                requested_at + Duration::from_millis(10),
+                target(),
+                20,
+                Some(200),
+                RestoreOwnership {
+                    target_was_front: false,
+                    handoff_from: Some(handoff),
+                    user_moved: false,
+                },
+                Some(front(30, Some(31))),
+            ),
+            RestoreStep::Retry
+        );
+    }
+
+    /// A retarget that has not landed yet must not make the previous previewed window look like a
+    /// user-chosen third window. While the replacement is in flight the restore stays alive.
+    #[test]
+    fn a_retarget_handoff_keeps_the_previous_window_from_abandoning_restore() {
+        let requested_at = Instant::now();
+        let handoff = PeekTarget { pid: 10, wid: 12 };
+        assert_eq!(
+            restore_step(
+                requested_at,
+                requested_at + Duration::from_millis(10),
+                target(),
+                20,
+                Some(200),
+                RestoreOwnership {
+                    target_was_front: false,
+                    handoff_from: Some(handoff),
+                    user_moved: false,
+                },
+                Some(front(10, Some(12))),
+            ),
+            RestoreStep::Retry
+        );
+    }
+
     /// The leave-before-activation race: the first sample can still be the origin, but that sample
     /// must not retire the request. When the asynchronous target activation lands inside the same
     /// bounded window, the next sample is allowed to undo it.
@@ -551,6 +870,71 @@ mod restore_tests {
         assert_eq!(
             step(100, 20, Some(front(10, Some(11)))),
             RestoreStep::Proceed
+        );
+    }
+
+    /// When a retarget never lands, expiry hands the restore debt back to the exact handoff window
+    /// that is still focused instead of abandoning it in front.
+    #[test]
+    fn an_unlanded_retarget_expiry_restores_from_the_focused_handoff_window() {
+        let requested_at = Instant::now();
+        let handoff = PeekTarget { pid: 30, wid: 31 };
+        let age = RESTORE_RETRY_WINDOW.as_millis() as u64 + 1;
+        assert_eq!(
+            restore_step(
+                requested_at,
+                requested_at + Duration::from_millis(age),
+                target(),
+                20,
+                Some(200),
+                RestoreOwnership {
+                    target_was_front: false,
+                    handoff_from: Some(handoff),
+                    user_moved: false,
+                },
+                Some(front(30, Some(31))),
+            ),
+            RestoreStep::Proceed
+        );
+        assert_eq!(
+            restore_step(
+                requested_at,
+                requested_at + Duration::from_millis(age),
+                target(),
+                20,
+                Some(200),
+                RestoreOwnership {
+                    target_was_front: false,
+                    handoff_from: Some(handoff),
+                    user_moved: false,
+                },
+                Some(front(30, Some(99))),
+            ),
+            RestoreStep::Abandon,
+            "a different window in the handoff application is the user's own choice"
+        );
+    }
+
+    /// Once exact focus evidence says the user moved away from a delivered target, a later return
+    /// to that target is the user's own choice again; the old restore must not undo it.
+    #[test]
+    fn a_user_move_away_is_sticky_even_when_focus_returns_to_the_target() {
+        let requested_at = Instant::now();
+        assert_eq!(
+            restore_step(
+                requested_at,
+                requested_at + Duration::from_millis(10),
+                target(),
+                20,
+                Some(200),
+                RestoreOwnership {
+                    target_was_front: true,
+                    handoff_from: None,
+                    user_moved: true,
+                },
+                Some(front(10, Some(11))),
+            ),
+            RestoreStep::Abandon
         );
     }
 
@@ -567,6 +951,123 @@ mod restore_tests {
             step(just_past, 20, Some(front(10, Some(11)))),
             RestoreStep::Abandon,
             "past the window even the peeked application is not restored"
+        );
+    }
+
+    #[test]
+    fn the_exact_same_application_start_sample_is_authoritative() {
+        let target = PeekTarget { pid: 10, wid: 11 };
+        assert_eq!(
+            same_app_start(10, Some(11), target),
+            SameAppStart::AlreadyFocused
+        );
+        assert_eq!(
+            same_app_start(10, Some(12), target),
+            SameAppStart::Proceed,
+            "a stale collection active bit must not keep this sibling from previewing"
+        );
+        assert_eq!(
+            same_app_start(10, None, target),
+            SameAppStart::OriginUnreadable
+        );
+        assert_eq!(
+            same_app_start(20, Some(11), target),
+            SameAppStart::Proceed,
+            "a cross-application first peek is not constrained by the sibling rule"
+        );
+    }
+
+    #[test]
+    fn focus_commit_separates_user_movement_from_an_unreadable_answer() {
+        let reference = PeekTarget { pid: 10, wid: 11 };
+        assert_eq!(
+            raise_focus_check(Some(10), Some(reference), Some(11)),
+            RaiseFocusCheck::Matches
+        );
+        assert_eq!(
+            raise_focus_check(Some(10), Some(reference), Some(12)),
+            RaiseFocusCheck::UserMoved
+        );
+        assert_eq!(
+            raise_focus_check(Some(10), Some(reference), None),
+            RaiseFocusCheck::Unreadable
+        );
+        assert_eq!(
+            raise_focus_check(Some(20), Some(reference), Some(11)),
+            RaiseFocusCheck::WrongFront
+        );
+        assert_eq!(
+            raise_focus_check(Some(10), None, None),
+            RaiseFocusCheck::NotRequired
+        );
+    }
+
+    #[test]
+    fn a_rejected_retarget_blocks_retries_unless_user_movement_is_proven() {
+        assert_eq!(
+            retarget_focus_failure(RaiseFocusCheck::UserMoved, true),
+            RetargetFocusFailure::EndOwnership
+        );
+        assert_eq!(
+            retarget_focus_failure(RaiseFocusCheck::UserMoved, false),
+            RetargetFocusFailure::BlockRetry,
+            "activation transit is not proof the user moved"
+        );
+        assert_eq!(
+            retarget_focus_failure(RaiseFocusCheck::Unreadable, true),
+            RetargetFocusFailure::BlockRetry
+        );
+        assert_eq!(
+            retarget_focus_failure(RaiseFocusCheck::Matches, true),
+            RetargetFocusFailure::Other
+        );
+    }
+
+    #[test]
+    fn a_chained_retarget_hands_off_the_latest_validated_window() {
+        let origin = PeekTarget { pid: 20, wid: 21 };
+        let b = PeekTarget { pid: 30, wid: 31 };
+        let c = PeekTarget { pid: 30, wid: 32 };
+        let d = PeekTarget { pid: 30, wid: 33 };
+        assert_eq!(
+            raise_focus_reference(true, Some(b), origin.pid, Some(origin.wid), c),
+            Some(b)
+        );
+        assert_eq!(
+            raise_focus_reference(true, Some(c), origin.pid, Some(origin.wid), d),
+            Some(c),
+            "even if the delivery record still lags C, the successful AX validation makes C the handoff"
+        );
+    }
+
+    #[test]
+    fn no_blocked_target_never_suppresses_the_leave_decision() {
+        let target = PeekTarget { pid: 10, wid: 11 };
+        assert!(!retarget_is_blocked(None, None));
+        assert!(!retarget_is_blocked(None, Some(target)));
+        assert!(retarget_is_blocked(Some(target), Some(target)));
+        assert!(!retarget_is_blocked(Some(target), None));
+    }
+
+    #[test]
+    fn a_retarget_focus_reference_is_the_current_preview_not_the_restore_origin() {
+        let current = PeekTarget { pid: 30, wid: 31 };
+        let origin = PeekTarget { pid: 20, wid: 21 };
+        let target = PeekTarget { pid: 30, wid: 32 };
+        assert_eq!(
+            raise_focus_reference(true, Some(current), origin.pid, Some(origin.wid), target),
+            Some(current)
+        );
+        assert_eq!(
+            raise_focus_reference(false, None, origin.pid, Some(origin.wid), target),
+            None,
+            "a first cross-application peek has no exact focus reference here"
+        );
+        let same_origin = PeekTarget { pid: 30, wid: 31 };
+        assert_eq!(
+            raise_focus_reference(false, None, same_origin.pid, Some(same_origin.wid), target),
+            Some(same_origin),
+            "a first same-application peek stands on its exact origin sibling"
         );
     }
 }
@@ -721,22 +1222,69 @@ mod tests {
         }
     }
 
-    /// The card of the application that is already in front is refused: peeking it would spend a
-    /// real activation on a switch that changes nothing.
+    /// The exact window that already holds the front is refused: peeking it would spend a real
+    /// activation on a switch that changes nothing.
     #[test]
-    fn a_card_of_the_front_application_is_not_peeked() {
+    fn the_focused_window_of_the_front_application_is_not_peeked() {
         let now = at(0);
         let decision = peek_decision(
             &Mod::default(),
             &PeekInput {
                 frontmost: Frontmost::Other {
                     pid: 10,
-                    focused_window: Some(9),
+                    focused_window: Some(1),
                 },
                 ..input(PointerZone::Card(0), Some(target(1)), now)
             },
         );
         assert_eq!(decision, PeekDecision::Idle);
+    }
+
+    /// A sibling of the focused window is a real switch even though its application is already in
+    /// front: the regression was a pid-only comparison that made every card of that application
+    /// look like the window already on screen.
+    #[test]
+    fn another_window_of_the_front_application_arms() {
+        let now = at(0);
+        let decision = peek_decision(
+            &Mod::default(),
+            &PeekInput {
+                frontmost: Frontmost::Other {
+                    pid: 10,
+                    focused_window: Some(1),
+                },
+                ..input(PointerZone::Card(1), Some(target(2)), now)
+            },
+        );
+        assert_eq!(
+            decision,
+            PeekDecision::Arm {
+                target: target(2),
+                at: now + PEEK_DELAY,
+            }
+        );
+    }
+
+    /// An unreadable focused window is not proof that the card is already up. The exact origin is
+    /// sampled again before activation, so the dwell may proceed; the activation path refuses the
+    /// peek if the sibling it would have to restore cannot be identified.
+    #[test]
+    fn an_unknown_focused_window_does_not_block_a_same_application_peek() {
+        let now = at(0);
+        let decision = peek_decision(
+            &Mod::default(),
+            &PeekInput {
+                frontmost: Frontmost::Other {
+                    pid: 10,
+                    focused_window: None,
+                },
+                ..input(PointerZone::Card(1), Some(target(2)), now)
+            },
+        );
+        assert!(matches!(
+            decision,
+            PeekDecision::Arm { target: t, .. } if t == target(2)
+        ));
     }
 
     /// An unreadable baseline never arms: the restore would have no application to give the front
