@@ -121,35 +121,79 @@ pub(crate) fn process_identity_matches(
         && app_identity::is_same_instance(pid, expected_key, expected_start_time_us)
 }
 
+/// What CoreGraphics alone says about a window. The two refusals are kept apart because they
+/// authorize different things: one may still be confirmed with Accessibility, the other may not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CgPresence {
+    /// Listed, and owned by the process the card belongs to.
+    Present,
+    /// The WindowServer does not list the window. Accessibility can still address it (the collector
+    /// admits AX-only windows), so this alone is not a refusal.
+    NotListed,
+    /// The WindowServer lists this id for a DIFFERENT process. That is the recycled-id case the
+    /// identity check exists for: acting on it would hit someone else's window.
+    OtherOwner,
+    /// The query itself failed: nothing is known.
+    Unreadable,
+}
+
 /// Whether the window still exists and still belongs to `pid`.
 ///
 /// `Unknown` is not "gone": a failed query must not remove a card or claim a close succeeded.
 pub(crate) fn window_presence(pid: i32, wid: u32) -> WindowPresence {
-    match window_presence_fast(pid, wid) {
-        // The on-screen layer-0 list does not carry every window (a minimized or hidden one, for
-        // example). An Accessibility answer that names the window is proof enough; a missing one
-        // is still unknown, never "gone". Callers that must not block the main thread use the
-        // fast variant and treat Unknown as "not yet".
-        WindowPresence::Unknown => match window_collector::get_ax_windows_for_pid(pid) {
-            Some(windows) if windows.iter().any(|(window_id, _, _)| *window_id == wid) => {
-                WindowPresence::Present
-            }
+    confirm_presence(cg_presence(pid, wid), wid, || fresh_ax_window_ids(pid))
+}
+
+/// The rule [`window_presence`] applies to the CoreGraphics answer, split out so it can be asserted
+/// without Accessibility. It runs on the click and close workers, never on the main thread -- the
+/// tick uses the fast variant.
+fn confirm_presence(
+    cg: CgPresence,
+    wid: u32,
+    ax_window_ids: impl FnOnce() -> Option<Vec<u32>>,
+) -> WindowPresence {
+    match cg {
+        CgPresence::Present => WindowPresence::Present,
+        // An id the WindowServer assigns to another process is not something an Accessibility answer
+        // may override, however recently that answer was read: it is the recycled-id refusal.
+        CgPresence::OtherOwner => WindowPresence::Gone,
+        // The WindowServer not listing a window is not proof the application cannot be asked about
+        // it: the collector admits AX-only windows that CG does not list (the orderOut'd settings
+        // dialog in `collect.rs`), and such a card is shown, so it has to stay clickable.
+        CgPresence::NotListed | CgPresence::Unreadable => match ax_window_ids() {
+            Some(ids) if ids.contains(&wid) => WindowPresence::Present,
+            // A missing window, or a scan that could not complete, is unknown -- never "gone".
             _ => WindowPresence::Unknown,
         },
-        presence => presence,
     }
+}
+
+/// The application's window ids from a scan taken now, bypassing the collector's short snapshot
+/// cache: that cache can still name a window destroyed inside its window, and a click must not act
+/// on one.
+fn fresh_ax_window_ids(pid: i32) -> Option<Vec<u32>> {
+    window_collector::get_ax_windows_for_pid_fresh(pid)
+        .map(|scan| scan.windows.into_iter().map(|(cgwid, ..)| cgwid).collect())
 }
 
 /// Presence from CoreGraphics alone: no Accessibility round trip, so the main-thread tick can
 /// afford it.
 pub(crate) fn window_presence_fast(pid: i32, wid: u32) -> WindowPresence {
+    match cg_presence(pid, wid) {
+        CgPresence::Present => WindowPresence::Present,
+        CgPresence::NotListed | CgPresence::OtherOwner => WindowPresence::Gone,
+        CgPresence::Unreadable => WindowPresence::Unknown,
+    }
+}
+
+fn cg_presence(pid: i32, wid: u32) -> CgPresence {
     match window_collector::window_presence_now(wid) {
-        None => WindowPresence::Unknown,
-        Some((false, _)) => WindowPresence::Gone,
+        None => CgPresence::Unreadable,
+        Some((false, _)) => CgPresence::NotListed,
         Some((true, _)) => match window_collector::owner_pid_for_cgwid(wid) {
-            Some(owner) if owner == pid => WindowPresence::Present,
-            Some(_) => WindowPresence::Gone,
-            None => WindowPresence::Unknown,
+            Some(owner) if owner == pid => CgPresence::Present,
+            Some(_) => CgPresence::OtherOwner,
+            None => CgPresence::Unreadable,
         },
     }
 }
@@ -241,5 +285,56 @@ mod tests {
         let mut windows: Vec<PreviewWindow> = Vec::new();
         sort_windows(&mut windows);
         assert!(windows.is_empty());
+    }
+
+    /// A window the WindowServer lists needs no Accessibility round trip: the click worker would
+    /// otherwise pay an AX enumeration on every activation.
+    #[test]
+    fn a_listed_window_does_not_ask_accessibility() {
+        let answer = confirm_presence(CgPresence::Present, 11, || {
+            panic!("a listed window must not trigger an AX enumeration")
+        });
+        assert_eq!(answer, WindowPresence::Present);
+    }
+
+    /// The reported class of defect: the collector admits AX-only windows the WindowServer does not
+    /// list (an orderOut'd settings dialog), and such a card is shown. CG saying "not listed" must
+    /// therefore be confirmed with Accessibility instead of refusing the click.
+    #[test]
+    fn an_ax_only_window_is_confirmed_present() {
+        let answer = confirm_presence(CgPresence::NotListed, 11, || Some(vec![11]));
+        assert_eq!(answer, WindowPresence::Present);
+    }
+
+    /// The recycled-id refusal: the WindowServer says this id belongs to another process, so no
+    /// Accessibility answer may bring the click back -- it would act on someone else's window.
+    #[test]
+    fn a_window_owned_by_another_process_is_gone_even_when_accessibility_names_it() {
+        let answer = confirm_presence(CgPresence::OtherOwner, 11, || Some(vec![11]));
+        assert_eq!(answer, WindowPresence::Gone);
+    }
+
+    /// Accessibility answering without the window is not proof of absence either, and it must never
+    /// be reported as "gone".
+    #[test]
+    fn a_window_accessibility_does_not_name_stays_unknown() {
+        let answer = confirm_presence(CgPresence::NotListed, 11, || Some(vec![12]));
+        assert_eq!(answer, WindowPresence::Unknown);
+    }
+
+    /// An AX scan that could not run is unknown, never "gone": that is what keeps a card from being
+    /// discarded or a close from being reported as succeeded.
+    #[test]
+    fn an_unreadable_ax_scan_is_unknown() {
+        let answer = confirm_presence(CgPresence::NotListed, 11, || None);
+        assert_eq!(answer, WindowPresence::Unknown);
+    }
+
+    /// A failed CoreGraphics query is not destruction either: the same Accessibility confirmation
+    /// decides it.
+    #[test]
+    fn an_unreadable_cg_query_is_confirmed_by_accessibility() {
+        let answer = confirm_presence(CgPresence::Unreadable, 11, || Some(vec![11]));
+        assert_eq!(answer, WindowPresence::Present);
     }
 }

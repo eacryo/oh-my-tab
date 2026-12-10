@@ -771,17 +771,20 @@ fn window_layer_now(cgwid: u32) -> Option<i32> {
 /// macOS 26). Reading it per window keeps the wait tied to the fact being waited for rather than
 /// to a fixed sleep.
 pub(crate) fn window_is_onscreen_now(cgwid: u32) -> bool {
-    // A failed query, a window the WindowServer no longer lists, and an unreadable on-screen field
-    // all mean "not shown on the active desktop" for the raise path's purposes.
-    matches!(window_presence_now(cgwid), Some((true, Some(true))))
+    // The targeted query lists only windows the WindowServer reports on screen, which is exactly
+    // this question -- so it answers both "yes" and "no" on its own. Going through the presence
+    // fallback would copy the whole window list on every "no", and the cross-desktop raise polls
+    // this every 20 ms while the Space switches.
+    matches!(targeted_presence(cgwid), Some((true, Some(true))))
 }
 
 /// The process that owns the window `cgwid`, if the WindowServer still lists it.
 ///
-/// `K_C_G_WINDOW_LIST_OPTION_INCLUDING_WINDOW` reaches a window that is not on screen, and the owner
-/// pid is what the gesture exclusion test needs: the app a click actually landed in, which is not
-/// always the app that owns the focused window (a click raises, and some panels never become key).
-/// `None` when the query produced nothing or the entry omits the pid -- unreadable, never "no app".
+/// The owner pid is what the gesture exclusion test needs: the app a click actually landed in, which
+/// is not always the app that owns the focused window (a click raises, and some panels never become
+/// key). The targeted query only answers for a window on screen, which is the only kind a click can
+/// land in; an off-screen window answers `None` here, and that stays "unreadable, never no app" --
+/// `window_presence_now` is the one that reaches off-screen windows through the full list.
 pub(crate) fn owner_pid_for_window_now(cgwid: u32) -> Option<i32> {
     if cgwid == 0 {
         return None;
@@ -841,6 +844,16 @@ pub(crate) fn frontmost_onscreen_window_now() -> Option<u32> {
     found
 }
 
+/// The on-screen flag of a window entry the queries above listed.
+///
+/// `kCGWindowIsOnscreen` is absent exactly when the window is not on screen (the key's contract, and
+/// measured 2026-12-10: every sampled off-screen window omitted it), so a missing key decodes as "off
+/// screen", never as "unknown". Answering "unknown" there left a hover peek alive over a window that
+/// had just been minimized, because nothing ended it.
+fn listed_on_screen(key: Option<bool>) -> Option<bool> {
+    Some(key.unwrap_or(false))
+}
+
 /// Whether the WindowServer still lists this window, and whether it reports it on screen.
 ///
 /// The two are different facts and the state decode reads both: a window that is simply not on
@@ -850,29 +863,94 @@ pub(crate) fn frontmost_onscreen_window_now() -> Option<u32> {
 /// on-screen field, `None` when the entry carries none. "Could not read" stays distinct from "the
 /// window is gone": only a query that *succeeded* while omitting the window proves destruction, and
 /// treating a failed query as destruction is how a raise would report a window it failed to see.
+///
+/// The targeted query answers only for windows the WindowServer reports on screen. Measured
+/// 2026-12-10 on this machine: it returned one entry for every on-screen window and no entry at all
+/// for every sampled off-screen one (minimized, Command+H-hidden, other Spaces), which the full list
+/// still carried -- with the on-screen key absent, as that key's contract says it is when the window
+/// is not on screen. An empty targeted answer therefore is not destruction (reading it as one made
+/// every click on an off-screen card die at its presence check,
+/// `[dock-preview] activation check ... presence=Gone`), and the full list decides instead.
 pub(crate) fn window_presence_now(cgwid: u32) -> Option<(bool, Option<bool>)> {
     if cgwid == 0 {
         return Some((false, None));
     }
+    resolve_presence(targeted_presence(cgwid), || presence_from_full_list(cgwid))
+}
+
+/// The targeted answer: `Some((listed, on-screen))`, or `None` when the query itself failed.
+fn targeted_presence(cgwid: u32) -> Option<(bool, Option<bool>)> {
     let array =
         unsafe { CGWindowListCopyWindowInfo(K_C_G_WINDOW_LIST_OPTION_INCLUDING_WINDOW, cgwid) };
     if array.is_null() {
         return None;
     }
-    let (present, onscreen) = unsafe {
+    let answer = unsafe {
         if CFArrayGetCount(array) <= 0 {
-            (false, None)
+            Some((false, None))
         } else {
             let dict = CFArrayGetValueAtIndex(array, 0);
             if dict.is_null() {
-                (true, None)
+                Some((true, None))
             } else {
-                (true, cf_dict_get_bool(dict, CgKey::IsOnscreen))
+                Some((
+                    true,
+                    listed_on_screen(cf_dict_get_bool(dict, CgKey::IsOnscreen)),
+                ))
             }
         }
     };
     unsafe { CFRelease(array) };
-    Some((present, onscreen))
+    answer
+}
+
+/// The full-list answer for one window: `Some((listed, on-screen))`, or `None` when the list itself
+/// could not be read.
+///
+/// This is the only query that reaches an off-screen window, so it is what keeps "not on screen" and
+/// "destroyed" apart. It costs one copy of the whole list, which is why it only runs when the
+/// targeted query came back empty.
+fn presence_from_full_list(cgwid: u32) -> Option<(bool, Option<bool>)> {
+    unsafe {
+        let array = CGWindowListCopyWindowInfo(K_C_G_WINDOW_LIST_OPTION_ALL, 0);
+        if array.is_null() {
+            return None;
+        }
+        let mut answer = Some((false, None));
+        for index in 0..CFArrayGetCount(array) {
+            let dict = CFArrayGetValueAtIndex(array, index);
+            if dict.is_null() || cf_dict_get_u32(dict, CgKey::Number) != Some(cgwid) {
+                continue;
+            }
+            answer = Some((
+                true,
+                listed_on_screen(cf_dict_get_bool(dict, CgKey::IsOnscreen)),
+            ));
+            break;
+        }
+        CFRelease(array);
+        answer
+    }
+}
+
+/// How the two answers combine. `full` is lazy: it copies the whole window list, so the on-screen
+/// case must not pay for it.
+fn resolve_presence(
+    targeted: Option<(bool, Option<bool>)>,
+    full: impl FnOnce() -> Option<(bool, Option<bool>)>,
+) -> Option<(bool, Option<bool>)> {
+    // A targeted query that could not run says nothing; a failed read is never destruction.
+    match targeted? {
+        // Listed by the targeted query, so its own entry carries the on-screen flag.
+        (true, onscreen) => Some((true, onscreen)),
+        // Omitted by the targeted query: only the full list can tell "off screen" from "gone".
+        (false, _) => match full() {
+            Some((true, onscreen)) => Some((true, onscreen)),
+            // The list was read and did not carry the window: this is the one proven-destroyed arm.
+            Some((false, _)) => Some((false, None)),
+            None => None,
+        },
+    }
 }
 
 /// The layer that classifies an AX-only window: this pass's snapshot entry when it has one, else a
@@ -1335,6 +1413,62 @@ mod ax_identity_tests {
 mod tests {
     use super::*;
     use crate::smoke_verdict::smoke_runner;
+
+    /// A full-list query that must not run: the on-screen path and the failed-query path both decide
+    /// without it, and copying the whole window list there would be pure cost.
+    fn never_copies_the_full_list() -> Option<(bool, Option<bool>)> {
+        panic!("the full window list must not be read for this answer");
+    }
+
+    /// The reported defect: a minimized window is off screen but alive. The targeted query omits it,
+    /// and answering "gone" from that omission made every click on such a card die at its presence
+    /// check.
+    #[test]
+    fn an_offscreen_window_is_present_and_not_gone() {
+        let answer = resolve_presence(Some((false, None)), || Some((true, Some(false))));
+        assert_eq!(answer, Some((true, Some(false))));
+    }
+
+    /// The only proven-destroyed arm: the query that reaches off-screen windows was read and did not
+    /// carry this one.
+    #[test]
+    fn a_window_the_full_list_also_omits_is_gone() {
+        let answer = resolve_presence(Some((false, None)), || Some((false, None)));
+        assert_eq!(answer, Some((false, None)));
+    }
+
+    /// A targeted query that could not run says nothing. Treating it as destruction is how a raise
+    /// reports a window it merely failed to see.
+    #[test]
+    fn a_failed_targeted_query_is_unknown_and_does_not_consult_the_list() {
+        let answer: Option<(bool, Option<bool>)> =
+            resolve_presence(None, never_copies_the_full_list);
+        assert_eq!(answer, None);
+    }
+
+    /// An off-screen answer is unreadable as a presence verdict: it stays unknown, never "gone".
+    #[test]
+    fn a_failed_full_list_query_is_unknown() {
+        let answer = resolve_presence(Some((false, None)), || None);
+        assert_eq!(answer, None);
+    }
+
+    /// The decode the regression turned on: a listed entry that omits the on-screen key is a window
+    /// that is not on screen. Asserting the merge with a hand-made `Some(false)` would keep passing
+    /// if the decode went back to "unknown".
+    #[test]
+    fn a_listed_window_without_an_onscreen_key_is_off_screen() {
+        assert_eq!(listed_on_screen(None), Some(false));
+        assert_eq!(listed_on_screen(Some(false)), Some(false));
+        assert_eq!(listed_on_screen(Some(true)), Some(true));
+    }
+
+    /// The on-screen path is the common one and keeps the targeted entry's own on-screen flag.
+    #[test]
+    fn an_onscreen_window_keeps_its_targeted_answer() {
+        let answer = resolve_presence(Some((true, Some(true))), never_copies_the_full_list);
+        assert_eq!(answer, Some((true, Some(true))));
+    }
 
     /// The exclusion matcher: exact bundle id, surrounding whitespace ignored, case folded. It is
     /// the one rule the loader, the settings list and the collector share, so a change here changes
