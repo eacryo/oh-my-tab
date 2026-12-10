@@ -4823,8 +4823,10 @@ fn paste_entry_ex(entry: ClipEntry, delete_after: bool) -> bool {
             }
         } else {
             // Paste write-back: stamp the marker (the poll skips it, so a paste is never
-            // re-captured as a fresh copy that reorders the history).
-            let ok = write_pasteboard_text(&entry.text, true);
+            // re-captured as a fresh copy that reorders the history). The stored rich payload, when
+            // there is one, rides along so a rich target keeps the formatting; anything that cannot
+            // be read degrades to the plain-text paste instead of failing it.
+            let ok = paste_writeback(&entry);
             if ok {
                 return finish_paste(&entry, burn, pinned);
             }
@@ -4835,6 +4837,32 @@ fn paste_entry_ex(entry: ClipEntry, delete_after: bool) -> bool {
         }
     }
     false
+}
+
+/// Write one entry back to the pasteboard: its text, plus its stored rich representation when one
+/// can be read.
+///
+/// A payload that is missing, damaged or fails to publish falls back to the plain-text write: the
+/// paste must still happen, and the marker is stamped by whichever write succeeded.
+unsafe fn paste_writeback(entry: &ClipEntry) -> bool {
+    if let Some(rich) = &entry.rich {
+        match super::rich::load(&rich.hash) {
+            Some(bytes) => {
+                if write_pasteboard_text_with_rich(&entry.text, &bytes, rich.format, true) {
+                    return true;
+                }
+                log_debug!(
+                    "[clip] rich write-back failed; pasting text only (format={})",
+                    rich.format.label()
+                );
+            }
+            None => log_debug!(
+                "[clip] rich payload unavailable; pasting text only (format={})",
+                rich.format.label()
+            ),
+        }
+    }
+    write_pasteboard_text(&entry.text, true)
 }
 
 /// The send half of a paste, after the write-back succeeded.
@@ -6198,6 +6226,7 @@ mod tests {
         ClipEntry {
             text: text.to_string(),
             image: None,
+            rich: None,
             pinned: false,
             source_app: String::new(),
             source_key: String::new(),
@@ -6218,6 +6247,7 @@ mod tests {
                     payloads.iter().map(|payload| payload.to_string()).collect(),
                 ),
             }),
+            rich: None,
             pinned: false,
             source_app: String::new(),
             source_key: String::new(),

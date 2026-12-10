@@ -115,6 +115,7 @@ fn kind_label(kind: ObjectKind) -> &'static str {
         ObjectKind::ImageData => "image",
         ObjectKind::Thumbnail => "preview",
         ObjectKind::Detail => "detail",
+        ObjectKind::RichText => "rich",
     }
 }
 
@@ -182,7 +183,7 @@ fn temp_file_name(file_name: &str) -> String {
 /// so on a sudden power loss the rename may not have reached the disk. Losing the newest clipboard
 /// entries that way is accepted; see `docs/clipboard-encryption-plan.md`, which keeps this
 /// boundary separate from the delete path's.
-fn write_sealed_file(
+pub(super) fn write_sealed_file(
     dir: &std::path::Path,
     file_name: &str,
     logical_name: &str,
@@ -513,6 +514,10 @@ fn write_history_snapshot(job: PersistJob) {
         job.entries.len(),
         job.generation
     );
+    // The index now on disk no longer names the payloads that were replaced or dropped, so this is
+    // the first moment their files may be removed. A failed write returns above and leaves them
+    // queued for the next successful one.
+    super::rich::commit_pending_reclaim(&job.entries);
 }
 
 /// Save the current history to disk (sealed, atomic temp+rename, mode 600). Skipped entirely
@@ -1230,6 +1235,32 @@ unsafe fn prepare_entry_on_worker(
     strict: bool,
     failed: &mut bool,
 ) -> PreparedEntry {
+    // The rich payload is verified HERE, with the key the merge installs: a present but
+    // unreadable/damaged object blocks the batch exactly as a damaged image object does, instead of
+    // being silently dropped and overwritten by the next save. A missing object keeps the entry's
+    // text -- the payload is an extra, not the entry.
+    if let Some(rich) = entry.rich.take() {
+        match super::rich::open_with_key(key, &rich.hash) {
+            super::rich::RichObject::Ok(_) => {
+                entry.rich = Some(RichEntry {
+                    data_path: super::rich::rich_path(&rich.hash),
+                    ..rich
+                });
+            }
+            super::rich::RichObject::Missing => {
+                log_info!(
+                    "Clipboard rich payload is missing; the text entry is kept without it (kind=rich, format={}).",
+                    rich.format.label()
+                );
+            }
+            super::rich::RichObject::Damaged => {
+                log_info!(
+                    "Clipboard rich payload is present but unreadable or does not authenticate (kind=rich, stage=authenticate)."
+                );
+                *failed |= strict;
+            }
+        }
+    }
     let Some(img) = entry.image.clone() else {
         return PreparedEntry::Restored(entry); // a text entry
     };
@@ -2418,6 +2449,7 @@ mod encryption_tests {
         ClipEntry {
             text: text.to_string(),
             image: None,
+            rich: None,
             pinned: false,
             source_app: String::new(),
             source_key: String::new(),
@@ -2436,6 +2468,7 @@ mod encryption_tests {
                 source_path: None,
                 barcode_payloads: None,
             }),
+            rich: None,
             pinned: false,
             source_app: String::new(),
             source_key: String::new(),

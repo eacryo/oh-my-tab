@@ -1209,6 +1209,27 @@ fn write(event: &str, committed: Option<(i32, u32, String, usize)>) {
         crate::clipboard::load_in_flight(),
         crate::clipboard::load_sequence()
     ));
+    // The history's shape: one row per entry with its kind, pinned flag and rich payload facts (never
+    // the text or the payload). A scenario asserts "the copy was captured as rich text" from here and
+    // the FORMAT itself from the target application after pasting.
+    {
+        let entries = crate::clipboard::e2e_history_summary();
+        let rows: Vec<String> = entries
+            .iter()
+            .enumerate()
+            .map(|(index, (kind, pinned, format, bytes))| {
+                format!(
+                    "{{\"index\":{index},\"kind\":{},\"pinned\":{pinned},\"rich_format\":{},\"rich_bytes\":{bytes}}}",
+                    json_string(kind),
+                    match format {
+                        Some(format) => json_string(format),
+                        None => "null".to_string(),
+                    },
+                )
+            })
+            .collect();
+        json.push_str(&format!("  \"clipboard_history\": [{}],\n", rows.join(",")));
+    }
     // The privacy controls: whether recording is paused right now, and which applications the
     // exclusion list names. A scenario that copies while paused asserts this plus the history
     // itself; the app's own claim is a hint, not evidence.

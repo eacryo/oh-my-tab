@@ -3,19 +3,103 @@
 use super::*;
 use objc2::rc::Retained;
 
-/// Read the pasteboard's plain text (None when no text).
-pub(super) unsafe fn read_pasteboard_text() -> Option<String> {
+/// Read the pasteboard's text, and -- only when the whole copy is ONE pasteboard item -- that item's
+/// own rich representation.
+///
+/// The pasteboard-level `stringForType:` concatenates the text of every item, while the
+/// pasteboard-level `dataForType:` takes the first item that provides the type. Pairing those two
+/// would show the user one text and paste another item's formatting, so a multi-item copy keeps the
+/// existing text-only behaviour and only a single-item copy can carry a payload.
+pub(super) type RichPayload = (RichFormat, Vec<u8>);
+
+pub(super) unsafe fn read_pasteboard_text_with_rich(
+    read_payload: bool,
+) -> Option<(String, Option<RichPayload>)> {
     let pb: *mut AnyObject = msg_send![class!(NSPasteboard), generalPasteboard];
     if pb.is_null() {
         return None;
     }
-    let type_ns = make_nsstring(NSPASTEBOARD_TYPE_STRING);
-    let s: *mut AnyObject = msg_send![pb, stringForType: type_ns];
-    CFRelease(type_ns as *const c_void);
-    if s.is_null() {
+    let item = single_pasteboard_item(pb);
+    let text = match item {
+        Some(item) => string_for_type(item, NSPASTEBOARD_TYPE_STRING),
+        None => string_for_type(pb, NSPASTEBOARD_TYPE_STRING),
+    }?;
+    let rich = item
+        .filter(|_| read_payload)
+        .and_then(|item| item_rich_payload(item));
+    Some((text, rich))
+}
+
+/// Whether a copy's text may be paired with one item's rich payload.
+///
+/// Only a single-item copy can: the pasteboard-level string concatenates every item's text, so a
+/// multi-item copy's text has no single counterpart, and pairing it with the first item that offers
+/// RTF would paste another item's formatting.
+fn pairs_rich_with_text(item_count: usize) -> bool {
+    item_count == 1
+}
+
+/// The pasteboard's only item, or `None` when the copy has zero or several.
+unsafe fn single_pasteboard_item(pb: *mut AnyObject) -> Option<*mut AnyObject> {
+    // `pasteboardItems`, not `items`: NSPasteboard has no `-items` method, and sending it traps
+    // inside the poll callback and aborts the process.
+    let items: *mut AnyObject = msg_send![pb, pasteboardItems];
+    if items.is_null() {
         return None;
     }
-    Some(nsstring_to_rust(s))
+    let count: usize = msg_send![items, count];
+    if !pairs_rich_with_text(count) {
+        return None;
+    }
+    let item: *mut AnyObject = msg_send![items, objectAtIndex: 0usize];
+    (!item.is_null()).then_some(item)
+}
+
+unsafe fn string_for_type(source: *mut AnyObject, uti: &str) -> Option<String> {
+    let type_ns = make_nsstring(uti);
+    let value: *mut AnyObject = msg_send![source, stringForType: type_ns];
+    CFRelease(type_ns as *const c_void);
+    if value.is_null() {
+        None
+    } else {
+        Some(nsstring_to_rust(value))
+    }
+}
+
+/// One item's rich payload: RTF first (the richest format native apps exchange), then HTML.
+///
+/// The bound is applied to the AppKit object's reported length BEFORE the bytes are copied, so an
+/// oversized copy costs no allocation here; a type that is over the bound or unreadable is skipped
+/// and the next one is tried. Logs carry the type and the size, never the content.
+unsafe fn item_rich_payload(item: *mut AnyObject) -> Option<RichPayload> {
+    for (format, uti) in [
+        (RichFormat::Rtf, NSPASTEBOARD_TYPE_RTF),
+        (RichFormat::Html, NSPASTEBOARD_TYPE_HTML),
+    ] {
+        let type_ns = make_nsstring(uti);
+        let data: *mut AnyObject = msg_send![item, dataForType: type_ns];
+        CFRelease(type_ns as *const c_void);
+        if data.is_null() {
+            continue;
+        }
+        let len: usize = msg_send![data, length];
+        if len == 0 || len > MAX_RICH_PAYLOAD_BYTES {
+            log_debug!(
+                "[clip] rich payload skipped: type={} bytes={} bound={}",
+                uti,
+                len,
+                MAX_RICH_PAYLOAD_BYTES
+            );
+            continue;
+        }
+        let ptr: *const c_void = msg_send![data, bytes];
+        if ptr.is_null() {
+            continue;
+        }
+        let bytes = std::slice::from_raw_parts(ptr as *const u8, len).to_vec();
+        return Some((format, bytes));
+    }
+    None
 }
 
 /// The nspasteboard.org marker naming the application that produced the content, as a UTF-8
@@ -539,6 +623,66 @@ pub(super) unsafe fn write_pasteboard_text(text: &str, stamp_marker: bool) -> bo
     ok
 }
 
+/// Write text back together with its rich representation, published as ONE pasteboard item.
+///
+/// Both representations must come from the same item, so a target that prefers RTF/HTML and a target
+/// that only takes plain text both see the same copy. Published through `writeObjects:` after
+/// `clearContents`, which returns the new change count the caller's paste path then verifies. A
+/// failed publish leaves nothing of ours on the pasteboard; the caller falls back to the plain write.
+pub(super) unsafe fn write_pasteboard_text_with_rich(
+    text: &str,
+    payload: &[u8],
+    format: RichFormat,
+    stamp_marker: bool,
+) -> bool {
+    let pb: *mut AnyObject = msg_send![class!(NSPasteboard), generalPasteboard];
+    if pb.is_null() || payload.is_empty() || payload.len() > MAX_RICH_PAYLOAD_BYTES {
+        return false;
+    }
+    let item: *mut AnyObject = msg_send![class!(NSPasteboardItem), new];
+    if item.is_null() {
+        return false;
+    }
+    let text_type = make_nsstring(NSPASTEBOARD_TYPE_STRING);
+    let text_value = make_nsstring(text);
+    let text_ok: bool = msg_send![item, setString: text_value, forType: text_type];
+    CFRelease(text_type as *const c_void);
+    CFRelease(text_value as *const c_void);
+    let rich_type = make_nsstring(format.pasteboard_type());
+    let data: *mut AnyObject = msg_send![
+        class!(NSData),
+        dataWithBytes: payload.as_ptr() as *const c_void,
+        length: payload.len()
+    ];
+    let rich_ok: bool = msg_send![item, setData: data, forType: rich_type];
+    CFRelease(rich_type as *const c_void);
+    // The marker is what stops the poll from treating this publish as a fresh copy. It must actually
+    // be on the item: a write that could not carry it is refused rather than silently mis-recorded.
+    let mut marker_ok = !stamp_marker;
+    if stamp_marker {
+        let marker_type = make_nsstring(PASTE_MARKER_TYPE);
+        let marker_value = make_nsstring("1");
+        marker_ok = msg_send![item, setString: marker_value, forType: marker_type];
+        CFRelease(marker_type as *const c_void);
+        CFRelease(marker_value as *const c_void);
+    }
+    let mut ok = false;
+    if text_ok && rich_ok && marker_ok {
+        let array: *mut AnyObject = msg_send![class!(NSArray), arrayWithObject: item];
+        let _: isize = msg_send![pb, clearContents];
+        ok = msg_send![pb, writeObjects: array];
+    }
+    release_obj(item);
+    log_debug!(
+        "[clip] write back {} chars + {} payload ({} bytes, ok={})",
+        text.chars().count(),
+        format.label(),
+        payload.len(),
+        ok
+    );
+    ok
+}
+
 /// Whether a paste must be refused up front, with a notice the user can actually see. An image
 /// whose bytes cannot be produced (no cache file, nothing pending) would otherwise paste nothing at
 /// all; the caller shows the notice BEFORE hiding the picker, because the toast lives inside it.
@@ -643,6 +787,16 @@ pub(super) unsafe fn write_pasteboard_file(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only a single-item copy can pair its text with its rich payload: the pasteboard-level string
+    /// concatenates every item's text, so a multi-item copy has no single counterpart.
+    #[test]
+    fn only_a_single_item_copy_pairs_its_rich_payload() {
+        assert!(pairs_rich_with_text(1));
+        assert!(!pairs_rich_with_text(0));
+        assert!(!pairs_rich_with_text(2));
+        assert!(!pairs_rich_with_text(7));
+    }
 
     /// An uncompressed 24-bit BMP whose pixels vary with `seed`, so no decoder cache can share
     /// one decode between calls.

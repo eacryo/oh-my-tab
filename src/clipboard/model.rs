@@ -146,7 +146,22 @@ impl MetaField {
 pub(super) fn meta_table(entry: &ClipEntry, show_source: bool) -> Vec<(String, String)> {
     MetaField::ALL
         .into_iter()
-        .map(|field| (t(field.label_key()), field.value(entry, show_source)))
+        .map(|field| {
+            let mut value = field.value(entry, show_source);
+            // The rich representation is named in the Type row, not in a row of its own: the pane's
+            // row order, document height and button anchors are built from `ALL`, so an extra row
+            // would draw six fields into a five-row layout.
+            if field == MetaField::Type {
+                if let Some(rich) = &entry.rich {
+                    value = format!(
+                        "{value} · {} · {}",
+                        rich.format.label(),
+                        format_byte_size(rich.len)
+                    );
+                }
+            }
+            (t(field.label_key()), value)
+        })
         .collect()
 }
 
@@ -610,6 +625,51 @@ pub(super) struct ImageEntry {
     pub(super) barcode_payloads: Option<Vec<String>>,
 }
 
+/// Which pasteboard type a stored rich payload is. Only the two formats the history keeps; the
+/// bundled `public.rtfd` (a directory that can carry attachments) is never captured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum RichFormat {
+    Rtf,
+    Html,
+}
+
+impl RichFormat {
+    /// The pasteboard type this format is written back as.
+    pub(super) fn pasteboard_type(self) -> &'static str {
+        match self {
+            Self::Rtf => "public.rtf",
+            Self::Html => "public.html",
+        }
+    }
+
+    /// A short label for the detail line (`RTF` / `HTML`).
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Rtf => "RTF",
+            Self::Html => "HTML",
+        }
+    }
+}
+
+/// The original rich-text representation kept with a text entry.
+///
+/// The bytes live on disk as one sealed object, exactly like an image's original bytes: the
+/// history file only carries this reference, because it is re-serialized on every change. `hash` is
+/// the payload's content identity (SHA-256 over the format tag and the bytes), which names the
+/// cache file and is the reuse key: an identical payload is never written twice.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(super) struct RichEntry {
+    pub(super) format: RichFormat,
+    /// Hex content identity. Not a `u64`: a 64-bit hash is not a sound reuse key for stored content.
+    pub(super) hash: String,
+    /// Stored byte count (the detail line shows it; the content is never logged).
+    pub(super) len: u64,
+    /// The sealed cache file. Skipped in serialization: rebuilt from `hash` on load.
+    #[serde(skip)]
+    pub(super) data_path: std::path::PathBuf,
+}
+
 /// A history entry: text + a pinned flag + the source app name + the source icon-cache key.
 /// Pinned entries stay at the top.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -619,6 +679,10 @@ pub(super) struct ClipEntry {
     /// and an image are on the pasteboard, text wins -- images are only recorded when
     /// there is no text.
     pub(super) image: Option<ImageEntry>,
+    /// The original rich-text representation (RTF/HTML) the copy supplied, if any. None means a
+    /// plain-text copy: pasting such an entry writes text only, never a format it did not have.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) rich: Option<RichEntry>,
     pub(super) pinned: bool,
     /// The frontmost app name when the text was copied (empty = unknown, e.g. legacy entries
     /// or an unavailable frontmost app).
@@ -686,6 +750,7 @@ pub(super) fn expire_entries(
     };
     let mut dropped = 0;
     let mut dropped_image_hashes = Vec::new();
+    let mut dropped_rich_hashes: Vec<String> = Vec::new();
     history.retain(|e| {
         // Clock rollback (now < copied_at): saturating_sub yields 0, under ttl, safe.
         let expired = !e.pinned
@@ -699,6 +764,9 @@ pub(super) fn expire_entries(
                     dropped_image_hashes.push(hash);
                 }
             }
+            if let Some(rich) = &e.rich {
+                dropped_rich_hashes.push(rich.hash.clone());
+            }
         }
         !expired
     });
@@ -706,6 +774,9 @@ pub(super) fn expire_entries(
     dropped_image_hashes.dedup();
     for hash in dropped_image_hashes {
         cache_delete_for_hash(history, hash);
+    }
+    for hash in dropped_rich_hashes {
+        super::rich::reclaim_hash(history, &hash);
     }
     if dropped > 0 {
         super::bump_history_revision();
@@ -819,6 +890,7 @@ pub(super) fn clip_entry_identity_snapshot(entry: &ClipEntry) -> ClipEntry {
             entry.text.clone()
         },
         image,
+        rich: None,
         pinned: false,
         source_app: String::new(),
         source_key: String::new(),
@@ -1014,6 +1086,31 @@ pub(super) fn record_text(
     source_key: &str,
     max: usize,
 ) -> bool {
+    record_text_with_rich(history, text, RichUpdate::Keep, source, source_key, max)
+}
+
+/// What one copy does to an entry's stored rich payload.
+pub(super) enum RichUpdate {
+    /// Leave the stored payload alone: our own paste write-back, which re-captures the plain text the
+    /// app itself just wrote and must not drop the formatting it wrote alongside it.
+    Keep,
+    /// The copy supplied this payload; it becomes the entry's, and the previous object is reclaimed
+    /// only after the new reference is in place.
+    Replace(RichEntry),
+    /// The copy supplied none (plain text, over the bound, unreadable): the stored payload must go, or
+    /// the next paste would restore formatting from an earlier copy the user has moved on from.
+    Clear,
+}
+
+/// Record a text copy, applying `rich` to an existing entry's payload or attaching it to a new one.
+pub(super) fn record_text_with_rich(
+    history: &mut Vec<ClipEntry>,
+    text: &str,
+    rich: RichUpdate,
+    source: &str,
+    source_key: &str,
+    max: usize,
+) -> bool {
     if text.is_empty() || max == 0 {
         return false;
     }
@@ -1026,25 +1123,65 @@ pub(super) fn record_text(
         if history[idx].source_key != source_key {
             history[idx].source_key = source_key.to_string();
         }
+        // The payload follows the NEWEST copy: replacing publishes the new reference first and only
+        // then releases the old object, and a copy without one clears it. `Keep` is our own write-back.
+        //
+        // The released object is QUEUED, never deleted here: the history write is asynchronous, so
+        // removing the file before that write lands would leave the on-disk index naming a payload
+        // that is already gone. The queue is drained after the next successful save.
+        let mut released: Option<String> = None;
+        match rich {
+            RichUpdate::Keep => {}
+            RichUpdate::Replace(new) => {
+                let new_hash = new.hash.clone();
+                if let Some(old) = history[idx].rich.replace(new) {
+                    released = Some(old.hash);
+                }
+                // The entry now names it, so a reclaim may consider it again.
+                super::rich::note_recorded(&new_hash);
+            }
+            RichUpdate::Clear => {
+                if let Some(old) = history[idx].rich.take() {
+                    released = Some(old.hash);
+                }
+            }
+        }
         // A dedup-move = the latest copy: refresh the timestamp so expiry counts from
         // the most recent copy, not the first one.
         history[idx].copied_at = Some(now_secs());
         move_entry_to_front(history, idx);
+        if let Some(hash) = released {
+            // After the reorder, so the retained check sees the final order: a payload another entry
+            // still references is not queued at all.
+            super::rich::reclaim_hash(history, &hash);
+        }
         super::bump_history_revision();
         return true;
     }
     let pos = insert_position(history);
+    let stored_hash = match &rich {
+        RichUpdate::Replace(new) => Some(new.hash.clone()),
+        RichUpdate::Keep | RichUpdate::Clear => None,
+    };
     history.insert(
         pos,
         ClipEntry {
             text: text.to_string(),
             image: None,
+            rich: match rich {
+                RichUpdate::Replace(new) => Some(new),
+                RichUpdate::Keep | RichUpdate::Clear => None,
+            },
             pinned: false,
             source_app: source.to_string(),
             source_key: source_key.to_string(),
             copied_at: Some(now_secs()),
         },
     );
+    if let Some(hash) = stored_hash {
+        // The new entry names it: a reclaim may consider the object again.
+        super::rich::note_recorded(&hash);
+    }
     trim_to_max(history, max);
     super::bump_history_revision();
     true
@@ -1155,6 +1292,7 @@ pub(super) fn record_image(
                 .map(|p| p.rsplit('/').next().unwrap_or("").to_string())
                 .unwrap_or_default(),
             image: Some(image),
+            rich: None,
             pinned: false,
             source_app: source.to_string(),
             source_key: source_key.to_string(),
@@ -1471,10 +1609,157 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
+    fn rich_entry(format: RichFormat, bytes: &[u8]) -> RichEntry {
+        super::rich::store(format, bytes).expect("the test session can store a payload")
+    }
+
+    /// A real copy that supplies no payload clears the stored one: keeping it would let a later
+    /// paste restore formatting from a copy the user has moved on from.
+    #[test]
+    fn a_copy_without_rich_text_clears_the_stored_payload() {
+        let stored = rich_entry(RichFormat::Rtf, b"{\\rtf1 a}");
+        let path = stored.data_path.clone();
+        let hash = stored.hash.clone();
+        let mut history = Vec::new();
+        assert!(record_text_with_rich(
+            &mut history,
+            "same text",
+            RichUpdate::Replace(stored),
+            "App",
+            "key",
+            50
+        ));
+        assert!(history[0].rich.is_some());
+        assert!(record_text_with_rich(
+            &mut history,
+            "same text",
+            RichUpdate::Clear,
+            "App",
+            "key",
+            50
+        ));
+        assert!(history[0].rich.is_none(), "the payload must go with it");
+        // The object is NOT deleted here: the history write is asynchronous, so removing the file
+        // before the index lands could leave the on-disk index referencing a missing payload. It is
+        // queued instead, and only a successful save removes it.
+        assert!(path.exists(), "the object is left for the commit");
+        super::sweep_clip_image_cache(&history);
+        assert!(path.exists(), "queueing removes nothing");
+        // The queue itself is process-wide and other tests drain it, so its membership is not asserted
+        // here; the release RULE is pinned by `rich::may_release`'s own test.
+        let _ = &hash;
+    }
+
+    /// Our own paste write-back re-captures the plain text we just wrote; treating it as a fresh
+    /// plain copy would drop the formatting written beside it.
+    #[test]
+    fn our_own_writeback_keeps_the_rich_payload_and_only_moves_the_entry() {
+        let stored = rich_entry(RichFormat::Html, b"<b>a</b>");
+        let path = stored.data_path.clone();
+        let mut history = Vec::new();
+        record_text_with_rich(
+            &mut history,
+            "text",
+            RichUpdate::Replace(stored),
+            "App",
+            "key",
+            50,
+        );
+        record_text(&mut history, "other", "App", "key", 50);
+        assert!(record_text_with_rich(
+            &mut history,
+            "text",
+            RichUpdate::Keep,
+            "App",
+            "key",
+            50
+        ));
+        assert_eq!(
+            history[0].text, "text",
+            "the write-back moves it to the top"
+        );
+        assert!(history[0].rich.is_some());
+        assert!(path.exists());
+        let hash = history[0]
+            .rich
+            .as_ref()
+            .map(|rich| rich.hash.clone())
+            .unwrap();
+        delete_entry(&mut history, 0);
+        // Deleting the entry queues the payload; the next successful save removes the file, so the
+        // on-disk index can never name a payload that is already gone.
+        assert!(path.exists(), "queueing removes nothing yet");
+        // The queue itself is process-wide and other tests drain it, so membership is not asserted here;
+        // the release RULE is pinned by `rich::may_release`'s own test.
+        let _ = &hash;
+    }
+
+    /// The newest payload wins, and the previous object is reclaimed only after the new reference is
+    /// in place (the other order would leave the entry pointing at nothing).
+    #[test]
+    fn a_new_payload_replaces_the_old_one_and_reclaims_it() {
+        let first = rich_entry(RichFormat::Rtf, b"{\\rtf1 first}");
+        let first_path = first.data_path.clone();
+        let first_hash = first.hash.clone();
+        let second = rich_entry(RichFormat::Html, b"<i>second</i>");
+        let second_path = second.data_path.clone();
+        let mut history = Vec::new();
+        record_text_with_rich(&mut history, "t", RichUpdate::Replace(first), "A", "k", 50);
+        record_text_with_rich(&mut history, "t", RichUpdate::Replace(second), "A", "k", 50);
+        assert_eq!(
+            history[0].rich.as_ref().map(|rich| rich.format),
+            Some(RichFormat::Html)
+        );
+        assert!(second_path.exists());
+        // The replaced object is NOT deleted at record time (the index write is asynchronous); it is
+        // queued, and only a successful save removes it.
+        assert!(
+            first_path.exists(),
+            "the replaced object is left for the commit"
+        );
+        super::sweep_clip_image_cache(&history);
+        assert!(first_path.exists(), "queueing removes nothing");
+        let _ = &first_hash;
+    }
+
+    /// An older history file has no `rich` field: it must load as a plain text entry, and a stored
+    /// reference must round-trip with its runtime path rebuilt rather than persisted.
+    #[test]
+    fn a_history_entry_without_the_rich_field_loads_as_a_plain_text_entry() {
+        let plain: ClipEntry = toml::from_str(
+            "text = \"hello\"\npinned = false\nsource_app = \"App\"\nsource_key = \"k\"\ncopied_at = 1\n",
+        )
+        .expect("an entry from before the payload existed parses");
+        assert!(plain.rich.is_none());
+
+        let stored = rich_entry(RichFormat::Html, b"<u>hi</u>");
+        let entry = ClipEntry {
+            text: "hi".to_string(),
+            image: None,
+            rich: Some(stored.clone()),
+            pinned: false,
+            source_app: String::new(),
+            source_key: String::new(),
+            copied_at: Some(2),
+        };
+        let text = toml::to_string(&entry).expect("serializes");
+        let back: ClipEntry = toml::from_str(&text).expect("round-trips");
+        let rich = back.rich.expect("the reference survives");
+        assert_eq!(rich.format, RichFormat::Html);
+        assert_eq!(rich.hash, stored.hash);
+        assert_eq!(rich.len, stored.len);
+        assert!(
+            rich.data_path.as_os_str().is_empty(),
+            "data_path is rebuilt on load"
+        );
+        super::rich::delete(&stored.hash);
+    }
+
     fn entry(text: &str) -> ClipEntry {
         ClipEntry {
             text: text.to_string(),
             image: None,
+            rich: None,
             pinned: false,
             source_app: String::new(),
             source_key: String::new(),
@@ -1493,6 +1778,7 @@ mod tests {
                 source_path: None,
                 barcode_payloads: payloads,
             }),
+            rich: None,
             pinned: false,
             source_app: String::new(),
             source_key: String::new(),

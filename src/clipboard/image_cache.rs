@@ -945,6 +945,11 @@ pub(super) fn cache_delete_for_hash(history: &[ClipEntry], hash: u64) {
 /// the hash is no longer referenced by any surviving entry; a degenerate entry (hash=0)
 /// has no files.
 pub(super) fn cache_delete_for_removed(history: &[ClipEntry], removed: &ClipEntry) {
+    // A rich payload goes with its entry and survives only while another entry still references the
+    // same object (two texts can share one payload's bytes).
+    if let Some(rich) = &removed.rich {
+        super::rich::delete_if_unreferenced(history, &rich.hash);
+    }
     let Some(img) = &removed.image else {
         return;
     };
@@ -982,6 +987,7 @@ pub(super) fn sweep_clip_image_cache(history: &[ClipEntry]) -> usize {
         }
     }
 
+    let rich_hashes = super::rich::retained_hashes(history);
     let dir = clip_image_cache_dir();
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return 0;
@@ -995,6 +1001,19 @@ pub(super) fn sweep_clip_image_cache(history: &[ClipEntry]) -> usize {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
+        // Rich-text payloads share this directory and this sweep, but not the image rules: one is
+        // kept exactly while a text entry references its identity, and a replaced payload has no
+        // "raw file" variant to preserve.
+        if let Some(stem) = name.strip_suffix(".rich") {
+            // QUEUED, never deleted here: the sweep runs before the merged index is written, so the
+            // file may still be named by the index currently on disk. The queue is drained after the
+            // next successful save.
+            if !rich_hashes.contains(stem) {
+                super::rich::reclaim_hash(history, stem);
+                removed += 1;
+            }
+            continue;
+        }
         let (stem, is_raw) = if let Some(stem) = name.strip_suffix(".preview") {
             (stem, false)
         } else if let Some(stem) = name.strip_suffix(".detail") {

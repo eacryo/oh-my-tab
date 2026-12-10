@@ -136,16 +136,23 @@ pub(super) fn poll_clipboard() {
             return;
         }
     }
+    // Whether this change is our own paste write-back (we always stamp the marker on one). It matters
+    // for the rich payload: a write-back re-captures only the plain text we just wrote, and treating
+    // that as a fresh plain copy would drop the formatting we wrote beside it.
+    let own_writeback = unsafe { pasteboard_has_paste_marker() };
+    // A file-url on the pasteboard means a FILE copy: this app only supports a
+    // SINGLE image-file copy (recorded as an image entry); every other file copy
+    // -- non-image files, multi-file selections -- is skipped entirely, so the
+    // filename text never leaks into the history as plain text. Decide the file case
+    // FIRST and resolve the source/icon only when something will actually be
+    // recorded, avoiding pointless AppKit work for non-image file copies.
+    let has_file_url = unsafe { pasteboard_has_file_url() };
+    // The payload is READ only for a copy that can keep it: our own write-back keeps whatever is
+    // stored, and a file copy is never a rich-text copy, so neither needs the bytes.
+    let read_payload = !own_writeback && !has_file_url;
     let mut history_changed = false;
-    match unsafe { read_pasteboard_text() } {
-        Some(text) => {
-            // A file-url on the pasteboard means a FILE copy: this app only supports a
-            // SINGLE image-file copy (recorded as an image entry); every other file copy
-            // -- non-image files, multi-file selections -- is skipped entirely, so the
-            // filename text never leaks into the history as plain text. Decide the file case
-            // FIRST and resolve the source/icon only when something will actually be
-            // recorded, avoiding pointless AppKit work for non-image file copies.
-            let has_file_url = unsafe { pasteboard_has_file_url() };
+    match unsafe { read_pasteboard_text_with_rich(read_payload) } {
+        Some((text, rich_payload)) => {
             let file_img = if has_file_url {
                 unsafe { file_copy_image(&text) }
             } else {
@@ -172,6 +179,14 @@ pub(super) fn poll_clipboard() {
             } else {
                 record_source(&snapshot)
             };
+            // The payload is sealed and written HERE, before the history lock: the disk write and the
+            // encryption are I/O, and the lock also serialises the picker's reads. An empty text is
+            // refused by the record path, so its payload must not be written first.
+            let rich_update = if skip_file_text || text.is_empty() {
+                RichUpdate::Keep
+            } else {
+                rich_update_for(own_writeback, rich_payload)
+            };
             let mut hist = CLIP_HISTORY.lock().unwrap();
             if let Some(img) = &file_img {
                 if record_image(&mut hist, img, &source, &source_key, max_entries()) {
@@ -192,7 +207,14 @@ pub(super) fn poll_clipboard() {
                     "[clip] change skipped: file copy without a single image file ({} chars)",
                     text.chars().count()
                 );
-            } else if record_text(&mut hist, &text, &source, &source_key, max_entries()) {
+            } else if record_text_with_rich(
+                &mut hist,
+                &text,
+                rich_update,
+                &source,
+                &source_key,
+                max_entries(),
+            ) {
                 history_changed = true;
                 log_debug!(
                     "[clip] recorded text ({} chars, total {})",
@@ -254,6 +276,39 @@ pub(super) fn poll_clipboard() {
 ///
 /// Both signals are consulted and either match excludes: the frontmost application (the app the
 /// user was in when the copy happened) and, when present, the copier declared by
+/// What this copy does to an entry's rich payload.
+///
+/// Our own paste write-back keeps it. A real copy takes the payload it supplied -- written to disk
+/// here, AFTER the capture boundary proved the pasteboard still holds what was read -- and a copy
+/// without one (plain text, over the bound, unreadable, unstorable) clears it, so a later paste can
+/// never restore formatting from an earlier copy the user has moved on from.
+fn rich_update_for(own_writeback: bool, payload: Option<(RichFormat, Vec<u8>)>) -> RichUpdate {
+    if own_writeback {
+        return RichUpdate::Keep;
+    }
+    let Some((format, bytes)) = payload else {
+        return RichUpdate::Clear;
+    };
+    match super::rich::store(format, &bytes) {
+        Some(entry) => {
+            log_debug!(
+                "[clip] rich payload stored: format={} bytes={}",
+                format.label(),
+                entry.len
+            );
+            RichUpdate::Replace(entry)
+        }
+        None => {
+            log_debug!(
+                "[clip] rich payload not stored: format={} bytes={}",
+                format.label(),
+                bytes.len()
+            );
+            RichUpdate::Clear
+        }
+    }
+}
+
 /// `org.nspasteboard.source`. The declared identifier is self-reported by the writer, so it is an
 /// ADDITIONAL signal only -- it can never override the frontmost verdict, which would re-admit a
 /// copy from an excluded app that happened to declare another identifier.

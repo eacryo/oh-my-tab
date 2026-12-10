@@ -1650,6 +1650,12 @@ pub(super) fn discard_deleted_clipboard_entry() {
     };
     let history = CLIP_HISTORY.lock().unwrap();
     cache_delete_for_removed(&history, &pending.entry);
+    drop(history);
+    // The undo slot was the last thing keeping that payload. The reclaim itself must be decided
+    // against an index that no longer names it, so the removal is queued and a save is requested: the
+    // save thread performs the deletion with the snapshot it just committed. If the session may not
+    // write, the save is skipped and the payload simply stays on disk -- the safe direction.
+    save_history();
 }
 
 fn schedule_clipboard_undo_expiry() {
@@ -1666,14 +1672,29 @@ fn schedule_clipboard_undo_expiry() {
 }
 
 pub(super) fn remember_deleted_clipboard_entry(entry: ClipEntry, original_index: usize) {
-    discard_deleted_clipboard_entry();
+    // The NEW slot is installed BEFORE the old one is released. Deleting the same content twice inside
+    // one undo window is legitimate (copy, delete, copy the same content, delete again), and the two
+    // deletions share one payload object: releasing the old slot first would leave a window in which
+    // the committed index, the live history, the undo slot and the in-flight set all fail to name that
+    // object, and a save landing in it would reclaim the payload the new slot is about to protect.
     let generation = DELETED_CLIPBOARD_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
-    *DELETED_CLIPBOARD_ENTRY.lock().unwrap() = Some(DeletedClipboardEntry {
-        entry,
-        original_index,
-        expires_at: Instant::now() + CLIPBOARD_UNDO_WINDOW,
-        generation,
-    });
+    let previous = {
+        let mut slot = DELETED_CLIPBOARD_ENTRY.lock().unwrap();
+        slot.replace(DeletedClipboardEntry {
+            entry,
+            original_index,
+            expires_at: Instant::now() + CLIPBOARD_UNDO_WINDOW,
+            generation,
+        })
+    };
+    if let Some(previous) = previous {
+        // The replaced slot's own reference is gone; the payload can go unless something else -- the new
+        // slot included -- still names it, which `cache_delete_for_removed` checks.
+        let history = CLIP_HISTORY.lock().unwrap();
+        cache_delete_for_removed(&history, &previous.entry);
+        drop(history);
+        save_history();
+    }
     schedule_clipboard_undo_expiry();
 }
 
@@ -1705,13 +1726,25 @@ pub(super) fn undo_deleted_clipboard_entry() -> Option<ClipEntry> {
     if clipboard_undo_expired(pending.expires_at, Instant::now()) {
         let history = CLIP_HISTORY.lock().unwrap();
         cache_delete_for_removed(&history, &pending.entry);
+        drop(history);
+        // Leaving the payload queued without a save would keep the file until an unrelated write, so
+        // the expiry asks for the save that lets the reclaim commit.
+        save_history();
         return None;
     }
+    let released_rich = pending.entry.rich.clone();
     let restored = pending.entry.clone();
     let mut history = CLIP_HISTORY.lock().unwrap();
     let (_, inserted) = restore_entry_at(&mut history, pending.entry, pending.original_index);
     let max = max_entries();
     trim_to_max(&mut history, max);
+    if !inserted {
+        // An identical entry already exists, so the pending one was NOT restored: its payload is
+        // released here (the save below lets the queue drain against the new index).
+        if let Some(rich) = &released_rich {
+            super::rich::reclaim_hash(&history, &rich.hash);
+        }
+    }
     let restored_h_idx = history
         .iter()
         .position(|entry| same_clip_entry_identity(entry, &restored));
@@ -1726,7 +1759,7 @@ pub(super) fn undo_deleted_clipboard_entry() -> Option<ClipEntry> {
     }
     drop(history);
     DELETED_CLIPBOARD_GENERATION.fetch_add(1, Ordering::SeqCst);
-    if inserted || present {
+    if inserted || present || released_rich.is_some() {
         save_history();
     }
     present.then_some(restored)
@@ -2001,6 +2034,12 @@ fn clear_clipboard_scope(clear_all: bool, group: Option<DayGroup>) {
         .collect();
     for hash in removed_hashes {
         cache_delete_for_hash(&history, hash);
+    }
+    // Rich payloads of the entries that just left, under the same sharing/undo rule as the images.
+    for entry in &removed_entries {
+        if let Some(rich) = &entry.rich {
+            super::rich::reclaim_hash(&history, &rich.hash);
+        }
     }
     let kept_count = history.len();
     drop(history);

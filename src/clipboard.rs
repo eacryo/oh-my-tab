@@ -16,6 +16,9 @@
 //!   copy_detail_selection: the selection, or the full text when nothing is selected). No
 //!   paste marker is stamped -- a selection copy is a genuine copy that enters the history
 //!   normally.
+//! - Text entries keep the raw text, plus -- when the copy supplied one and it is a single pasteboard
+//!   item -- the original RTF/HTML representation as one sealed object in the cache directory
+//!   (`rich.rs`), so a paste into a rich target keeps its formatting; nothing renders it.
 //! - Text entries keep the raw text; image-DATA entries keep their ORIGINAL bytes ON DISK
 //!   (`~/Library/Caches/oh-my-tab-clip-images/`, keyed by a content hash) with only a
 //!   downsampled PNG preview in memory; pasting reads the bytes back on demand and writes
@@ -76,6 +79,7 @@ mod pasteboard;
 mod persist;
 mod picker;
 mod pin;
+mod rich;
 mod search;
 mod smoke;
 mod storage;
@@ -92,6 +96,7 @@ use pasteboard::*;
 use persist::*;
 use picker::*;
 use pin::*;
+use rich::*;
 use search::*;
 use smoke::*;
 use storage::*;
@@ -113,6 +118,17 @@ pub(crate) use notifications::{
     keychain_row_status, record_applied_about_status, record_applied_action, storage_action,
     AppliedAction, NoticeSurface, StorageAction,
 };
+/// The rich payload the picker's undo slot still needs, if any.
+///
+/// The 30-second undo window holds a deleted entry; deleting its payload inside that window would let
+/// Cmd+Z restore the text without the formatting.
+pub(super) fn undo_rich_hash() -> Option<String> {
+    DELETED_CLIPBOARD_ENTRY.lock().ok().and_then(|slot| {
+        slot.as_ref()
+            .and_then(|pending| pending.entry.rich.as_ref().map(|rich| rich.hash.clone()))
+    })
+}
+
 /// Whether a pinned paste is waiting for its target to take keyboard focus (for the smoke runner).
 pub(crate) use paste_handback::handback_in_flight;
 pub(crate) use paste_handback::note_external_app_activated;
@@ -313,6 +329,12 @@ pub(super) fn clear_history_state() {
 const NSPASTEBOARD_TYPE_FILE_URL: &str = "public.file-url";
 /// The generic pasteboard URL type (carried by Finder file copies; compatibility).
 const NSPASTEBOARD_TYPE_URL: &str = "public.url";
+/// The RTF pasteboard type (same as NSPasteboardTypeRTF): the rich representation this app keeps
+/// when the copy supplied one.
+const NSPASTEBOARD_TYPE_RTF: &str = "public.rtf";
+/// The HTML pasteboard type (same as NSPasteboardTypeHTML): the fallback rich representation for
+/// copies that only offer HTML (a browser selection, some editors).
+const NSPASTEBOARD_TYPE_HTML: &str = "public.html";
 /// The plain-text pasteboard type (same as NSPasteboardTypeString).
 const NSPASTEBOARD_TYPE_STRING: &str = "public.utf8-plain-text";
 /// The pasteboard PNG type (same as NSPasteboardTypePNG).
@@ -797,6 +819,40 @@ pub(crate) struct HistoryStats {
     pub(crate) metadata_bytes: u64,
 }
 /// Hold the lock only while reading these counters.
+/// Per-entry summary for `--e2e-state`: kind, pinned flag, and the rich payload's format and byte
+/// count. It deliberately carries neither the text nor the payload: a diagnostic file must not leak
+/// clipboard content, and a scenario asserts the target application's text through Accessibility.
+pub(crate) fn e2e_history_summary() -> Vec<(String, bool, Option<&'static str>, u64)> {
+    let Ok(history) = CLIP_HISTORY.lock() else {
+        return Vec::new();
+    };
+    history
+        .iter()
+        .map(|entry| {
+            let kind = if entry.image.is_some() {
+                "image"
+            } else {
+                match classify_text(&entry.text) {
+                    TextKind::Url => "link",
+                    TextKind::Code => "code",
+                    TextKind::Plain => "text",
+                }
+            };
+            let (format, len) = match &entry.rich {
+                Some(rich) => (
+                    Some(match rich.format {
+                        RichFormat::Rtf => "rtf",
+                        RichFormat::Html => "html",
+                    }),
+                    rich.len,
+                ),
+                None => (None, 0),
+            };
+            (kind.to_string(), entry.pinned, format, len)
+        })
+        .collect()
+}
+
 pub(crate) fn history_stats() -> HistoryStats {
     let history = CLIP_HISTORY.lock().unwrap();
     let mut stats = HistoryStats {
@@ -2339,6 +2395,7 @@ fn demo_fixture_entries(specs: &[DemoFixtureEntry], now: u64) -> Vec<ClipEntry> 
         .map(|spec| ClipEntry {
             text: spec.text.clone(),
             image: None,
+            rich: None,
             pinned: spec.pinned,
             source_app: spec.source_app.clone(),
             source_key: String::new(),
@@ -2513,6 +2570,91 @@ static REBUILDING: AtomicBool = AtomicBool::new(false);
 #[cfg(test)]
 mod tests {
     use crate::smoke_verdict::smoke_runner;
+
+    fn rich_text_entry(text: &str, rich: super::RichEntry) -> super::ClipEntry {
+        super::ClipEntry {
+            text: text.to_string(),
+            image: None,
+            rich: Some(rich),
+            pinned: false,
+            source_app: String::new(),
+            source_key: String::new(),
+            copied_at: Some(1),
+        }
+    }
+
+    /// A payload is a reference into the cache and is verified like an image object: a missing file
+    /// keeps the entry's text, a present but unauthenticated one blocks the load instead of being
+    /// silently dropped and overwritten by the next save.
+    #[test]
+    fn a_missing_rich_payload_keeps_the_text_and_a_damaged_one_blocks_the_load() {
+        let key = super::keyring::test_key();
+        let stored = super::rich::store(super::RichFormat::Rtf, b"{\\rtf1 gone}").expect("stores");
+        super::rich::delete(&stored.hash); // simulate a purged or cleaned cache
+        let restored = unsafe {
+            super::persist::restore_entries_on_worker(
+                vec![rich_text_entry("gone", stored)],
+                &key,
+                true,
+            )
+        };
+        let (entries, _) = restored.expect("a missing payload is not damage");
+        assert_eq!(entries.len(), 1);
+        assert!(
+            entries[0].rich.is_none(),
+            "the text survives without its payload"
+        );
+
+        let hash = "cd".repeat(32);
+        std::fs::create_dir_all(super::clip_image_cache_dir()).ok();
+        std::fs::write(super::rich::rich_path(&hash), b"not a sealed object").unwrap();
+        let damaged = super::RichEntry {
+            format: super::RichFormat::Html,
+            hash: hash.clone(),
+            len: 8,
+            data_path: super::rich::rich_path(&hash),
+        };
+        let restored = unsafe {
+            super::persist::restore_entries_on_worker(
+                vec![rich_text_entry("bad", damaged)],
+                &key,
+                true,
+            )
+        };
+        assert!(
+            restored.is_err(),
+            "a present but unauthenticated payload blocks the load"
+        );
+        let _ = std::fs::remove_file(super::rich::rich_path(&hash));
+    }
+
+    /// The cache sweep keeps a payload exactly while a text entry references its identity.
+    #[test]
+    fn the_cache_sweep_keeps_referenced_payloads_and_removes_orphans() {
+        let referenced =
+            super::rich::store(super::RichFormat::Html, b"<b>keep</b>").expect("stores");
+        let orphan_hash = "ef".repeat(32);
+        std::fs::create_dir_all(super::clip_image_cache_dir()).ok();
+        std::fs::write(super::rich::rich_path(&orphan_hash), b"orphan").unwrap();
+        let history = vec![rich_text_entry("x", referenced.clone())];
+        let removed = super::sweep_clip_image_cache(&history);
+        assert!(removed >= 1, "the orphan was found");
+        assert!(
+            super::rich::rich_path(&referenced.hash).exists(),
+            "a referenced payload stays"
+        );
+        // The sweep only QUEUES an unreferenced payload: it runs before the merged index is written,
+        // so the file may still be named by the index currently on disk. A successful save removes it.
+        assert!(
+            super::rich::rich_path(&orphan_hash).exists(),
+            "queueing removes nothing yet"
+        );
+        // Membership of the process-wide queue is not asserted (other tests drain it); the sweep's
+        // "queue, never delete" behaviour is what this pins.
+
+        super::rich::delete(&referenced.hash);
+        super::rich::delete(&orphan_hash);
+    }
 
     /// The collection gate is process-wide, so the tests that drive it must not overlap.
     fn gate_lock() -> std::sync::MutexGuard<'static, ()> {
@@ -3000,6 +3142,7 @@ mod tests {
         let entry = ClipEntry {
             text,
             image: None,
+            rich: None,
             pinned: false,
             source_app: String::with_capacity(16),
             source_key: String::with_capacity(24),
@@ -3025,6 +3168,7 @@ mod tests {
         let image_entry = ClipEntry {
             text: String::new(),
             image: Some(image),
+            rich: None,
             pinned: false,
             source_app: String::new(),
             source_key: String::new(),
@@ -3183,6 +3327,7 @@ mod tests {
         ClipEntry {
             text: text.to_string(),
             image: None,
+            rich: None,
             pinned: false,
             source_app: String::new(),
             source_key: String::new(),
@@ -3193,6 +3338,7 @@ mod tests {
         ClipEntry {
             text: text.to_string(),
             image: None,
+            rich: None,
             pinned: false,
             source_app: source.to_string(),
             source_key: String::new(),
@@ -3273,6 +3419,7 @@ mod tests {
         ClipEntry {
             text: String::new(),
             image: Some(image(png)),
+            rich: None,
             pinned: false,
             source_app: "Safari".to_string(),
             source_key: "com.apple.Safari".to_string(),
@@ -3586,6 +3733,7 @@ mod tests {
         let mut h = vec![ClipEntry {
             text: String::new(),
             image: Some(img.clone()),
+            rich: None,
             pinned: false,
             source_app: String::new(),
             source_key: String::new(),
@@ -3887,6 +4035,7 @@ mod tests {
             ClipEntry {
                 text: "sweep-file.png".to_string(),
                 image: Some(file_img.clone()),
+                rich: None,
                 pinned: false,
                 source_app: String::new(),
                 source_key: String::new(),
@@ -3956,6 +4105,7 @@ mod tests {
             ClipEntry {
                 text: "密码 A\n第二行 🎉".to_string(),
                 image: None,
+                rich: None,
                 pinned: true,
                 source_app: "1Password".to_string(),
                 source_key: "com.agilebits.onepassword".to_string(),
@@ -3964,6 +4114,7 @@ mod tests {
             ClipEntry {
                 text: String::new(),
                 image: Some(img.clone()),
+                rich: None,
                 pinned: false,
                 source_app: "Safari".to_string(),
                 source_key: "com.apple.Safari".to_string(),
@@ -3972,6 +4123,7 @@ mod tests {
             ClipEntry {
                 text: "vva划船.gif".to_string(),
                 image: Some(file_ref),
+                rich: None,
                 pinned: false,
                 source_app: "Finder".to_string(),
                 source_key: String::new(),
@@ -4006,6 +4158,7 @@ mod tests {
         let with_ts = ClipEntry {
             text: "ts".to_string(),
             image: None,
+            rich: None,
             pinned: false,
             source_app: String::new(),
             source_key: String::new(),
@@ -4046,6 +4199,7 @@ mod tests {
                     source_path: None,
                     barcode_payloads: None,
                 }),
+                rich: None,
                 pinned: false,
                 source_app: String::new(),
                 source_key: String::new(),
@@ -4110,6 +4264,7 @@ mod tests {
             ClipEntry {
                 text: "expired".to_string(),
                 image: None,
+                rich: None,
                 pinned: false,
                 source_app: String::new(),
                 source_key: String::new(),
@@ -4118,6 +4273,7 @@ mod tests {
             ClipEntry {
                 text: "pinned-old".to_string(),
                 image: None,
+                rich: None,
                 pinned: true,
                 source_app: String::new(),
                 source_key: String::new(),
@@ -4126,6 +4282,7 @@ mod tests {
             ClipEntry {
                 text: "fresh".to_string(),
                 image: None,
+                rich: None,
                 pinned: false,
                 source_app: String::new(),
                 source_key: String::new(),
@@ -4138,6 +4295,7 @@ mod tests {
         let mut h = vec![ClipEntry {
             text: "expired".to_string(),
             image: None,
+            rich: None,
             pinned: false,
             source_app: String::new(),
             source_key: String::new(),
@@ -4169,6 +4327,7 @@ mod tests {
                 source_path: None,
                 barcode_payloads: Some(vec!["https://example.com/qr\u{0}tail".to_string()]),
             }),
+            rich: None,
             pinned: false,
             source_app: String::new(),
             source_key: String::new(),
@@ -4234,6 +4393,7 @@ mod tests {
         let entry = ClipEntry {
             text: String::new(),
             image: Some(img.clone()),
+            rich: None,
             pinned: true,
             source_app: "Safari".to_string(),
             source_key: String::new(),
@@ -4256,6 +4416,7 @@ mod tests {
         let ghost_entry = ClipEntry {
             text: String::new(),
             image: Some(ghost),
+            rich: None,
             pinned: false,
             source_app: String::new(),
             source_key: String::new(),
@@ -4266,6 +4427,7 @@ mod tests {
         let text_entry = ClipEntry {
             text: "hello".to_string(),
             image: None,
+            rich: None,
             pinned: false,
             source_app: String::new(),
             source_key: String::new(),
@@ -4282,6 +4444,7 @@ mod tests {
         let file_entry = ClipEntry {
             text: "exists.gif".to_string(),
             image: Some(file_ref),
+            rich: None,
             pinned: false,
             source_app: "Finder".to_string(),
             source_key: String::new(),
@@ -4304,6 +4467,7 @@ mod tests {
         let degen_entry = ClipEntry {
             text: "broken.gif".to_string(),
             image: Some(degenerate),
+            rich: None,
             pinned: false,
             source_app: String::new(),
             source_key: String::new(),
@@ -4332,6 +4496,7 @@ mod tests {
                 source_path: None,
                 barcode_payloads: None,
             }),
+            rich: None,
             pinned: false,
             source_app: String::new(),
             source_key: String::new(),
@@ -4596,6 +4761,7 @@ mod tests {
             ClipEntry {
                 text: String::new(),
                 image: Some(image(b"apple image")),
+                rich: None,
                 pinned: false,
                 source_app: String::new(),
                 source_key: String::new(),
@@ -5576,6 +5742,7 @@ mod tests {
         let data_entry = ClipEntry {
             text: String::new(),
             image: Some(image(bytes)),
+            rich: None,
             pinned: true,
             source_app: String::new(),
             source_key: String::new(),
@@ -5584,6 +5751,7 @@ mod tests {
         let file_entry = ClipEntry {
             text: "x.gif".to_string(),
             image: Some(image_from_file(bytes, "/tmp/x.gif")),
+            rich: None,
             pinned: false,
             source_app: String::new(),
             source_key: String::new(),
@@ -6225,6 +6393,7 @@ mod tests {
         let mk = |text: &str, pinned: bool, copied_at: Option<u64>| ClipEntry {
             text: text.to_string(),
             image: None,
+            rich: None,
             pinned,
             source_app: String::new(),
             source_key: String::new(),
@@ -6268,6 +6437,7 @@ mod tests {
         let mut h = vec![ClipEntry {
             text: String::new(),
             image: Some(img.clone()),
+            rich: None,
             pinned: false,
             source_app: String::new(),
             source_key: String::new(),
@@ -6287,6 +6457,7 @@ mod tests {
             ClipEntry {
                 text: String::new(),
                 image: Some(img.clone()),
+                rich: None,
                 pinned: true, // pinned survivor
                 source_app: String::new(),
                 source_key: String::new(),
@@ -6295,6 +6466,7 @@ mod tests {
             ClipEntry {
                 text: String::new(),
                 image: Some(img.clone()),
+                rich: None,
                 pinned: false,
                 source_app: String::new(),
                 source_key: String::new(),

@@ -2572,6 +2572,7 @@ mod tests {
                 source_path: None,
                 barcode_payloads: Some(vec!["https://example.com".to_string()]),
             }),
+            rich: None,
             pinned: false,
             source_app: String::new(),
             source_key: String::new(),
@@ -2580,6 +2581,7 @@ mod tests {
         let copied_payload = ClipEntry {
             text: "https://example.com".to_string(),
             image: None,
+            rich: None,
             pinned: false,
             source_app: String::new(),
             source_key: String::new(),

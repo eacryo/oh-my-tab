@@ -381,6 +381,7 @@ clipboard/
 ├── text_style.rs       # text measurement and attributed-style helpers
 ├── notifications.rs    # pasteboard notification observers + the scroll capsules
 ├── image_cache.rs      # on-disk image bytes and preview cache
+├── rich.rs             # the original RTF/HTML payload kept with a text entry
 ├── persist.rs          # encrypted history write, migration, load, purge
 ├── crypto.rs           # the on-disk envelope and the master key
 ├── keyring.rs          # where the master key comes from
@@ -397,6 +398,18 @@ clipboard/
   each say so. Deletion is a verified transaction — an unreadable record set, a failed delete, or an unrevoked
   purge marker blocks loading and writing rather than overwriting anything. See
   `docs/clipboard-encryption-plan.md`.
+- A **text** entry keeps the original rich representation when the copy supplied one. The payload is one
+  sealed object per content identity (SHA-256 over format tag and bytes) in the image cache directory, named
+  `{sha256}.rich`, and the history file carries only the reference — never inline, because the TOML is
+  re-serialized on every change. `public.rtf` is preferred over `public.html`, and `public.rtfd` (a directory
+  that can carry attachments) is never captured. Only a **single-item** copy can pair its text with a payload:
+  the pasteboard-level string concatenates every item's text, so a multi-item copy stays text-only. The newest
+  copy decides — a copy without a payload (plain text, over the 256 KiB bound, unreadable, unstorable) clears
+  the stored one, so a paste can never restore formatting from an earlier copy — except our own paste
+  write-back, which keeps it. At paste time the text and the payload are published as ONE pasteboard item, and
+  a missing or damaged payload degrades to a plain-text paste. Nothing renders or interprets the payload: it is
+  stored and written back verbatim, so no remote reference inside HTML is ever fetched. On load a missing object
+  keeps the entry's text; a present but unauthenticated one blocks the load like a damaged image object.
 - QR recognition in copied images is local-only and enabled by default (`clipboard.recognize_qr_codes`): after
   the pasteboard boundary has been validated, a bounded background worker scans the original image bytes through
   the macOS Vision framework and applies the result back by cache generation and per-hash epoch, so a deleted or

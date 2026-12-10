@@ -499,6 +499,59 @@ Two operational notes.
 
 
 
+## Clipboard rich text (RTF/HTML payloads)
+
+A text entry keeps the copy's original rich representation when the copy supplied one, and publishes it
+again beside the plain text on paste, so a target that accepts that format can keep the formatting. **The
+app does not transform the payload and cannot promise what a given target does with it**: it writes the
+source's own RTF (or HTML) and lets the receiving application choose which representation to use.
+
+Verified scope (2026-12-10, macOS 26): a copied RTF payload was captured (`rich payload stored`, 85 bytes),
+published again by the app's paste (`write back ... + RTF ... ok=true`, pasteboard reporting `«class RTF »
+85`), and a fresh TextEdit rich document pasted from that pasteboard saved back as RTF containing the
+`\b` bold run. Pages, Word, Mail, Notes and browser editors have NOT been measured; their fidelity is
+whatever they do with the source format. The list, the search index and the detail body remain the plain
+text: nothing renders the payload, and no HTML is ever loaded into a view, so a remote image or tracking
+pixel inside it is never fetched.
+
+- **What is kept.** `public.rtf` first, `public.html` as the fallback, and never `public.rtfd` (a directory
+  that can carry attachments). One payload per entry, at most 256 KiB; the bound is checked on the AppKit
+  object's `length` before the bytes are copied, and again when the object is read back. A copy over the
+  bound is recorded as text only.
+- **Pairing.** Only a SINGLE-item copy can pair text with a payload: the pasteboard-level `stringForType:`
+  concatenates every item's text while `dataForType:` takes the first item that offers the type, so a
+  multi-item copy stays text-only rather than pasting another item's formatting.
+- **Object identity and ordering.** The payload is one sealed object named `{sha256}.rich` in the image cache
+  directory, where the hash is SHA-256 over the format tag and the bytes (not a 64-bit content hash: a
+  collision would make two payloads share one name, and the sealed file would authenticate against it while
+  carrying the other entry's bytes). The history file carries only `{format, hash, len}`. The object is
+  written before the index that names it, and reclaimed only after the reference is gone: an orphan file is
+  recoverable (the cache sweep removes it), a dangling reference is not. The sweep keeps a `.rich` file
+  exactly while a text entry references its identity.
+- **Newest copy wins.** Re-copying the same text replaces the payload, and a real copy that supplies none
+  (plain text, over the bound, unreadable, unstorable) CLEARS it, so a paste can never restore formatting
+  from a copy the user has moved on from. Our own paste write-back is the exception: it re-captures the plain
+  text the app itself just wrote and keeps the payload (detected by the own-paste marker).
+- **Paste.** Text and payload are published as ONE `NSPasteboardItem` (plain text + RTF/HTML + the own-paste
+  marker) through `clearContents` + `writeObjects:`, so a target that prefers a rich type and one that only
+  takes plain text see the same copy. A payload that is missing, damaged or fails to publish degrades to the
+  plain-text write; the paste still happens.
+- **Load.** Every reference is verified with the key the merge installs. A missing object keeps the entry's
+  text (the payload is an extra, not the entry); a present but unreadable or unauthenticated object blocks the
+  load exactly as a damaged image object does, so it is never silently dropped and overwritten.
+- **Diagnostics.** `--e2e-state`'s `clipboard_history` lists one row per entry with its kind, pinned flag,
+  `rich_format` and `rich_bytes` -- never the text or the payload. Logs carry the format and the size only.
+- **Deletion and ordering.** A payload is never deleted before the index that references it has been
+  replaced. Every removal path -- replace, clear, expiry, trim, the clear buttons, and the cache sweep --
+  QUEUES the identity, and the queue is drained only after a successful sealed history write
+  (`rich::commit_pending_reclaim`, called from the writer). A failed or skipped write leaves the queue
+  for the next one, so an early delete can never leave the on-disk index naming a missing payload. Entry removal paths that already delete
+  image files (delete, expiry, trim, the clear buttons, burn-after-paste) reclaim the payload too, under
+  the same sharing rule, and the picker's 30-second undo slot keeps a deleted entry's payload alive so
+  Cmd+Z restores the formatting with the text. Switch-off, `clear_on_quit` and the full purge wipe the
+  cache directory wholesale.
+
+
 ## Global key bindings
 
 Window control and the quick actions are one feature: one ordered binding list, one action registry,

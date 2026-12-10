@@ -38,6 +38,8 @@ pub(super) enum ObjectKind {
     ImageData = 2,
     Thumbnail = 3,
     Detail = 4,
+    /// The original RTF/HTML payload kept with a text entry (`rich.rs`).
+    RichText = 5,
 }
 
 impl ObjectKind {
@@ -47,6 +49,7 @@ impl ObjectKind {
             2 => Some(Self::ImageData),
             3 => Some(Self::Thumbnail),
             4 => Some(Self::Detail),
+            5 => Some(Self::RichText),
             _ => None,
         }
     }
