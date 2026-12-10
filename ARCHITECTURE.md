@@ -91,6 +91,7 @@ src/
 ├── version_consistency.rs       # workspace release-version agreement (root Cargo.toml vs every member)
 ├── window_collector.rs          # switchable-window discovery + raising (see below)
 │   ├── window_collector/
+│   │   └── hidden_apps.rs       # main-thread hidden-app state cache + worker snapshot
 ├── window_management.rs         # Option+arrow tiling/moving window behaviours
 ├── window_refresh.rs            # window-snapshot refresh pipeline (merge, generation, apply)
 └── window_server.rs             # WindowServer lifecycle/focus notification adapter
@@ -164,6 +165,12 @@ lib.rs (run)                                                      wiring + run l
 
 - The **Accessibility window list is authoritative** for what may be switched to; stored AX titles are what
   activation uses. Presentation-only fallbacks belong in the UI layer, never in this module's answer.
+- `window_collector/hidden_apps.rs` owns the hidden/visible state of running applications. The
+  AppKit dynamic `NSRunningApplication.isHidden` is read only on the main thread, where the cache is
+  seeded at startup and maintained from the Workspace hide/unhide/launch/terminate notifications; a
+  worker consumes either one immutable per-pass `HiddenSnapshot` or, for the close transaction's
+  rechecks, a bounded main-thread sample. A PID is trusted only with the process start time it was
+  recorded against, so a recycled PID starts unknown.
 - `window_collector/collect.rs` gathers per-PID AX windows (parallelizable); `raiser.rs` runs the AX phase on a
   dedicated thread under a generation guard; `raise.rs` performs exact per-window raising through SLPS private
   APIs; `skylight.rs` supplies window→Space membership, and a missing private symbol makes the caller fall back

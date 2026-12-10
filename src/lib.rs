@@ -131,6 +131,7 @@ impl AppState {
         // Seed the MRU from the system's front-to-back window order at startup, so the
         // initial ordering after a restart matches the native app-level Cmd+Tab order.
         let mut mru = window_collector::seed_mru_from_system_order();
+        window_collector::hidden_apps::seed_on_main();
         let windows = if has_accessibility_permission() {
             let windows = window_collector::collect_windows(&mut mru);
             // The startup collection opens a scope pass like any other; this is the only consumer of
@@ -873,6 +874,9 @@ fn on_app_activated_inner(notification: *mut c_void) {
         // The switcher's window/MRU and icon paths intentionally handle only Regular apps.
         let policy: i64 = msg_send![app, activationPolicy];
         let pid: i32 = msg_send![app, processIdentifier];
+        if window_collector::hidden_apps::note_activated_on_main(app, pid) {
+            window_refresh::request_visibility_refresh();
+        }
         clipboard::note_external_app_activated(pid, policy);
         // The Dock preview's peek holds the front for as long as the pointer rests on a card; any
         // activation that is not the peek's own means the user is somewhere else now.
@@ -892,6 +896,46 @@ fn on_app_activated_inner(notification: *mut c_void) {
         // to 50ms (target app unresponsive), so it must run off the main thread.
         schedule_activation_focus(pid, activated_at);
     }
+}
+
+/// The application object a Workspace notification carries. The caller releases nothing: the
+/// notification owns it for the duration of the callback.
+unsafe fn workspace_application(notification: *mut c_void) -> Option<*mut AnyObject> {
+    let user_info: *mut AnyObject = msg_send![notification as *mut AnyObject, userInfo];
+    if user_info.is_null() {
+        return None;
+    }
+    let key = make_nsstring("NSWorkspaceApplicationKey");
+    let app: *mut AnyObject = msg_send![user_info, objectForKey: key];
+    CFRelease(key as *const c_void);
+    (!app.is_null()).then_some(app)
+}
+
+extern "C" fn on_app_hidden(_self: *mut c_void, _cmd: Sel, notification: *mut c_void) {
+    callback_guard::void("on_app_hidden", || unsafe {
+        on_app_visibility_changed(notification, true)
+    });
+}
+
+extern "C" fn on_app_unhidden(_self: *mut c_void, _cmd: Sel, notification: *mut c_void) {
+    callback_guard::void("on_app_unhidden", || unsafe {
+        on_app_visibility_changed(notification, false)
+    });
+}
+
+/// A hide/unhide notification. The main thread updates the hidden-state cache and asks for a
+/// lifecycle refresh, so a pass already in flight cannot publish cards for the old state.
+unsafe fn on_app_visibility_changed(notification: *mut c_void, hidden: bool) {
+    let Some(app) = workspace_application(notification) else {
+        return;
+    };
+    let pid: i32 = msg_send![app, processIdentifier];
+    if pid <= 0 {
+        return;
+    }
+    window_collector::hidden_apps::note_hidden_on_main(app, pid, hidden);
+    log_debug!("[hidden] workspace visibility: pid={pid} hidden={hidden}");
+    window_refresh::request_visibility_refresh();
 }
 
 /// Publish the activated application's bundle id for the gesture tap thread.
@@ -1113,7 +1157,12 @@ fn on_app_launched_inner(notification: *mut c_void) {
         if app.is_null() {
             return;
         }
-        msg_send![app, processIdentifier]
+        let pid: i32 = msg_send![app, processIdentifier];
+        if pid > 0 {
+            window_collector::hidden_apps::note_launched_on_main(app, pid);
+            window_refresh::request_visibility_refresh();
+        }
+        pid
     };
     if pid <= 0 {
         return;
@@ -1320,9 +1369,14 @@ fn on_app_terminated_inner(notification: *mut c_void) {
         if app.is_null() {
             return;
         }
-        msg_send![app, processIdentifier]
+        let pid: i32 = msg_send![app, processIdentifier];
+        if pid > 0 {
+            window_collector::hidden_apps::note_terminated_on_main(app, pid);
+        }
+        pid
     };
     if pid > 0 {
+        window_refresh::request_visibility_refresh();
         // Termination clears the activation token and this PID's window MRUs immediately,
         // invalidating in-flight retries and preventing PID/CGWindowID reuse contamination.
         note_app_terminated(pid);
@@ -2172,6 +2226,24 @@ fn controller_class() -> StaticClass {
             cls,
             sel!(handleAppActivation:),
             on_app_activated as *mut c_void,
+            types_v_obj.as_ptr(),
+        );
+        class_addMethod(
+            cls,
+            sel!(handleAppHidden:),
+            on_app_hidden as *mut c_void,
+            types_v_obj.as_ptr(),
+        );
+        class_addMethod(
+            cls,
+            sel!(handleAppUnhide:),
+            on_app_unhidden as *mut c_void,
+            types_v_obj.as_ptr(),
+        );
+        class_addMethod(
+            cls,
+            sel!(handleHiddenStateSample:),
+            window_collector::hidden_apps::on_sample_requested as *mut c_void,
             types_v_obj.as_ptr(),
         );
         class_addMethod(
@@ -4030,6 +4102,7 @@ pub fn run() {
         reset_thumbnail_state: overlay::reset_thumbnail_state,
         show_overlay: overlay::show_overlay,
         refresh_highlight: overlay::refresh_highlight,
+        rebuild_cards: overlay::rebuild_cards,
     });
     window_refresh::start_lifecycle_backstop();
 
@@ -4046,6 +4119,24 @@ pub fn run() {
             object: std::ptr::null::<AnyObject>(),
         ];
         CFRelease(name as *const c_void);
+
+        let hide_name = make_nsstring("NSWorkspaceDidHideApplicationNotification");
+        let _: () = msg_send![nc,
+            addObserver: controller,
+            selector: sel!(handleAppHidden:),
+            name: hide_name,
+            object: std::ptr::null::<AnyObject>(),
+        ];
+        CFRelease(hide_name as *const c_void);
+
+        let unhide_name = make_nsstring("NSWorkspaceDidUnhideApplicationNotification");
+        let _: () = msg_send![nc,
+            addObserver: controller,
+            selector: sel!(handleAppUnhide:),
+            name: unhide_name,
+            object: std::ptr::null::<AnyObject>(),
+        ];
+        CFRelease(unhide_name as *const c_void);
 
         // Pre-cache icons for apps launched after startup so they're ready
         // before the user summons the switcher (fixes missing icons for apps
@@ -4069,6 +4160,10 @@ pub fn run() {
             object: std::ptr::null::<AnyObject>(),
         ];
         CFRelease(term_name as *const c_void);
+        // The startup seed ran before the application observers existed. Ask the first lifecycle
+        // backstop (after the run loop has processed events) to calibrate once, so a hide/unhide in
+        // that gap is not carried into the first collections.
+        window_collector::hidden_apps::calibrate_on_next_backstop();
 
         // Space-change notifications use NSWorkspace's notification center. Collection adds a
         // fullscreen-scoped onscreen-window flip fallback for setups where fullscreen enters omit

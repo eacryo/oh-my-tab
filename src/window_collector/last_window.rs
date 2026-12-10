@@ -35,6 +35,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
+use super::hidden_apps;
 use super::*;
 
 /// How long between the two post-close readings. The delay is what absorbs the destroy-then-recreate
@@ -48,6 +49,10 @@ const TOTAL_BUDGET: Duration = Duration::from_millis(2000);
 /// detail of the close rather than a delay on it; evidence gathered past this budget describes a
 /// moment too far from the close to be used.
 const PRECHECK_BUDGET: Duration = Duration::from_millis(250);
+/// The hidden-state sample each evidence read may spend on the main-thread round trip. The
+/// pre-check has 250ms to spend on its whole evidence read, so its share is smaller.
+const HIDDEN_SAMPLE_BUDGET: Duration = Duration::from_millis(120);
+const PRECHECK_HIDDEN_SAMPLE_BUDGET: Duration = Duration::from_millis(60);
 /// `kAXErrorNoValue`: the attribute exists but has no value, which for `AXWindows` means the app
 /// has no window. Not an error for this module, while a failure to complete the query is.
 const K_AX_NO_VALUE: AXError = -25212;
@@ -188,7 +193,14 @@ pub(crate) fn precheck(target: CloseTarget) -> Option<PendingQuit> {
             return None;
         }
         let precheck_deadline = started + PRECHECK_BUDGET;
-        let evidence = read_evidence(target.pid, Some(precheck_deadline));
+        let mut evidence = read_evidence(target.pid, Some(precheck_deadline));
+        let remaining = precheck_deadline.saturating_duration_since(Instant::now());
+        let hidden = hidden_apps::current_within(
+            target.pid,
+            target.process_start_time_us,
+            remaining.min(PRECHECK_HIDDEN_SAMPLE_BUDGET),
+        );
+        apply_hidden_evidence(&mut evidence, hidden);
         let judgement = judge_precheck(&evidence, target.cgwid);
         // The pre-check is bounded like the rest of the transaction: a reading that took too long
         // means the evidence describes a moment too far from the close to be used.
@@ -254,7 +266,10 @@ fn release(pending: PendingQuit, outcome: &'static str) {
 trait TransactionSource {
     fn alive(&self, pid: i32) -> bool;
     fn sleep_before(&self, delay: Duration, deadline: Instant) -> bool;
-    fn evidence(&self, target: &CloseTarget) -> Evidence;
+    fn evidence(&self, target: &CloseTarget, deadline: Instant) -> Evidence;
+    /// A fresh hidden-state answer taken immediately before the quit request, with the same
+    /// instance check as the evidence reads.
+    fn hidden_now(&self, target: &CloseTarget, deadline: Instant) -> Option<bool>;
     /// Resolve and verify the instance the request would go to. Runs BEFORE the ticket is spent, so a
     /// replaced instance cannot burn the one request.
     fn prepare_quit(&self, target: &CloseTarget) -> bool;
@@ -284,8 +299,29 @@ impl TransactionSource for LiveSource {
         sleep_within(delay, deadline)
     }
 
-    fn evidence(&self, target: &CloseTarget) -> Evidence {
-        read_evidence(target.pid, None)
+    fn evidence(&self, target: &CloseTarget, deadline: Instant) -> Evidence {
+        // Gather the window evidence FIRST and sample the hidden state at the end. A hide that
+        // lands while AX/CG are being read is therefore caught by this sample instead of being
+        // read as "the windows went off screen because they closed". The sample's budget is what
+        // remains AFTER the read, not what remained before it.
+        let mut evidence = read_evidence(target.pid, Some(deadline));
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let hidden = hidden_apps::current_within(
+            target.pid,
+            target.process_start_time_us,
+            remaining.min(HIDDEN_SAMPLE_BUDGET),
+        );
+        apply_hidden_evidence(&mut evidence, hidden);
+        evidence
+    }
+
+    fn hidden_now(&self, target: &CloseTarget, deadline: Instant) -> Option<bool> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        hidden_apps::current_within(
+            target.pid,
+            target.process_start_time_us,
+            remaining.min(HIDDEN_SAMPLE_BUDGET),
+        )
     }
 
     fn prepare_quit(&self, target: &CloseTarget) -> bool {
@@ -341,13 +377,13 @@ fn complete_within(
     if !source.sleep_before(RECHECK_DELAY, deadline) {
         return "aborted, the recheck budget was spent before the first reading";
     }
-    if !close_evidence_holds(&source.evidence(target), target.cgwid) {
+    if !close_evidence_holds(&source.evidence(target, deadline), target.cgwid) {
         return "aborted, the app still has a user window at the first recheck";
     }
     if !source.sleep_before(RECHECK_DELAY, deadline) {
         return "aborted, the recheck budget was spent before the second reading";
     }
-    if !close_evidence_holds(&source.evidence(target), target.cgwid) {
+    if !close_evidence_holds(&source.evidence(target, deadline), target.cgwid) {
         return "aborted, a window appeared at the second recheck";
     }
     // The instance is prepared BEFORE the ticket is spent: a replaced or dead instance must not burn
@@ -355,6 +391,12 @@ fn complete_within(
     // after the budget was claimed.
     if !source.prepare_quit(target) {
         return "aborted, the process is no longer the instance this close targeted";
+    }
+    // The last hidden check sits after the blocking identity preparation and immediately before the
+    // quit request: a hide that landed during prepare_quit must not be read as the app having no
+    // windows left.
+    if hidden_blocks_evidence(source.hidden_now(target, deadline)) {
+        return "aborted, the app became hidden before the quit could be requested";
     }
     // The generation, the deadline and "not already committed" are one decision: a superseded
     // transaction cannot slip a request in after a newer close took over.
@@ -441,6 +483,20 @@ fn sleep_within(duration: Duration, deadline: Instant) -> bool {
     }
     std::thread::sleep(duration);
     true
+}
+
+/// Whether the hidden evidence forbids judging the window list. `Some(false)` is the only answer
+/// that permits it; `Some(true)` and an unreadable `None` both decline.
+fn hidden_blocks_evidence(hidden: Option<bool>) -> bool {
+    hidden != Some(false)
+}
+
+/// Fold the hidden-state answer into evidence that was gathered first. A hidden app's off-screen
+/// windows are not "closed", and an unreadable answer is not proof either.
+fn apply_hidden_evidence(evidence: &mut Evidence, hidden: Option<bool>) {
+    if hidden_blocks_evidence(hidden) {
+        evidence.unknown = true;
+    }
 }
 
 /// The app's windows as one fresh reading describes them.
@@ -539,12 +595,6 @@ fn read_ax_windows(pid: i32, deadline: Option<Instant>, evidence: &mut Evidence)
 
 /// Fill `on_screen` with the app's on-screen windows; false = the window list could not be read.
 fn read_cg_windows(pid: i32, evidence: &mut Evidence) -> bool {
-    // A hidden application shows nothing and every one of its windows is off screen: judging it now
-    // would read "hidden" as "closed". Never request a quit for it (the next close can be judged).
-    if app_hidden(pid) == Some(true) {
-        evidence.unknown = true;
-        return true;
-    }
     let mut off_screen = Vec::new();
     unsafe {
         let array = CGWindowListCopyWindowInfo(K_C_G_WINDOW_LIST_OPTION_ALL, 0);
@@ -643,21 +693,6 @@ fn classify_off_screen(_pid: i32, off_screen: &[u32], evidence: &mut Evidence) {
             MembershipScope::Unknown => evidence.unknown = true,
         }
     }
-}
-
-/// Whether the application is hidden, or `None` when that cannot be read.
-fn app_hidden(pid: i32) -> Option<bool> {
-    objc2::rc::autoreleasepool(|_| unsafe {
-        let app: *mut AnyObject = msg_send![
-            class!(NSRunningApplication),
-            runningApplicationWithProcessIdentifier: pid
-        ];
-        if app.is_null() {
-            return None;
-        }
-        let hidden: bool = msg_send![app, isHidden];
-        Some(hidden)
-    })
 }
 
 /// Judge the pre-check: the target must be present and be the app's only user window.
@@ -1603,6 +1638,11 @@ mod tests {
         readings: RefCell<Vec<Evidence>>,
         identity_matches: bool,
         requested: Cell<usize>,
+        /// The answer the final pre-quit hidden check sees.
+        hidden_now: Cell<Option<bool>>,
+        /// An answer to install when the instance is prepared, to model a hide that lands while
+        /// the blocking identity preparation runs.
+        hidden_after_prepare: Cell<Option<bool>>,
     }
 
     impl Scripted {
@@ -1611,6 +1651,8 @@ mod tests {
                 readings: RefCell::new(vec![evidence_with(&[]), evidence_with(&[])]),
                 identity_matches: true,
                 requested: Cell::new(0),
+                hidden_now: Cell::new(Some(false)),
+                hidden_after_prepare: Cell::new(None),
             }
         }
 
@@ -1631,7 +1673,7 @@ mod tests {
             true
         }
 
-        fn evidence(&self, _target: &CloseTarget) -> Evidence {
+        fn evidence(&self, _target: &CloseTarget, _deadline: Instant) -> Evidence {
             let mut readings = self.readings.borrow_mut();
             if readings.is_empty() {
                 evidence_with(&[])
@@ -1640,7 +1682,14 @@ mod tests {
             }
         }
 
+        fn hidden_now(&self, _target: &CloseTarget, _deadline: Instant) -> Option<bool> {
+            self.hidden_now.get()
+        }
+
         fn prepare_quit(&self, _target: &CloseTarget) -> bool {
+            if let Some(hidden) = self.hidden_after_prepare.get() {
+                self.hidden_now.set(Some(hidden));
+            }
             self.identity_matches
         }
 
@@ -1673,6 +1722,56 @@ mod tests {
         let outcome = complete(source, &pending.target, &pending);
         registry().lock().unwrap().end(pending.ticket);
         outcome
+    }
+
+    #[test]
+    fn hidden_and_unknown_hidden_state_both_decline() {
+        assert!(hidden_blocks_evidence(Some(true)));
+        assert!(hidden_blocks_evidence(None));
+        assert!(!hidden_blocks_evidence(Some(false)));
+    }
+
+    #[test]
+    fn applying_a_hidden_answer_marks_evidence_unknown_and_visible_keeps_it() {
+        let mut hidden = evidence_with(&[7]);
+        apply_hidden_evidence(&mut hidden, Some(true));
+        assert!(hidden.unknown);
+
+        let mut unknown = evidence_with(&[7]);
+        apply_hidden_evidence(&mut unknown, None);
+        assert!(unknown.unknown);
+
+        let mut visible = evidence_with(&[7]);
+        apply_hidden_evidence(&mut visible, Some(false));
+        assert!(!visible.unknown);
+    }
+
+    #[test]
+    fn a_hide_during_instance_preparation_never_requests_a_quit() {
+        let source = Scripted::clean();
+        source.hidden_after_prepare.set(Some(true));
+        let outcome = run_scripted(&source, 91010, 7010, Instant::now() + TOTAL_BUDGET);
+        assert!(outcome.contains("became hidden"), "{outcome}");
+        assert_eq!(source.requested.get(), 0);
+    }
+
+    #[test]
+    fn a_hide_before_the_quit_check_never_requests_a_quit() {
+        let mut source = Scripted::clean();
+        source.hidden_now.set(Some(true));
+        let outcome = run_scripted(&source, 91009, 7009, Instant::now() + TOTAL_BUDGET);
+        assert!(outcome.contains("became hidden"), "{outcome}");
+        assert_eq!(source.requested.get(), 0);
+    }
+
+    #[test]
+    fn a_hidden_app_at_a_recheck_never_requests_a_quit() {
+        // `read_evidence` turns a hidden (or unreadable) state into `Unknown`, which is the same
+        // conservative evidence an unreadable AX read produces.
+        let source = Scripted::with_readings(vec![unreadable(), evidence_with(&[])]);
+        let outcome = run_scripted(&source, 91008, 7008, Instant::now() + TOTAL_BUDGET);
+        assert!(outcome.contains("first recheck"), "{outcome}");
+        assert_eq!(source.requested.get(), 0);
     }
 
     #[test]

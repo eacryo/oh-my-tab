@@ -224,6 +224,7 @@ struct CardSignature {
     window_title: String,
     icon_path: Option<String>,
     minimized: bool,
+    app_hidden: bool,
     fullscreen: bool,
     /// Whether the card presents a window of another desktop (icon-only). A window that moves
     /// between desktops must Replace, or reuse would keep a captured thumbnail attached to a
@@ -276,6 +277,7 @@ fn card_signature(
         window_title: window.window_title.clone(),
         icon_path: window.icon_path.clone(),
         minimized: window.minimized,
+        app_hidden: window.app_hidden,
         fullscreen: window.fullscreen,
         on_other_desktop: window.on_other_desktop,
         theme_dark: input.dark,
@@ -471,7 +473,8 @@ pub(crate) use callbacks::{
 pub(crate) use cancel::{
     apply_backdrop_material, apply_theme, close_window_at, extract_uncached_icons,
     install_click_to_cancel, install_overlay_edge, on_deferred_raise, on_delayed_order_out,
-    refresh_highlight, refresh_thumbnail_previews, switcher_backdrop_options, vanish_overlay,
+    rebuild_cards, refresh_highlight, refresh_thumbnail_previews, switcher_backdrop_options,
+    vanish_overlay,
 };
 pub(crate) use cards::{create_card_view, show_overlay};
 pub(crate) use cards::{CardLayout, CardPlan};
@@ -1372,6 +1375,7 @@ mod tests {
             window_title: title.into(),
             icon_path: None,
             minimized: false,
+            app_hidden: false,
             fullscreen: false,
             on_other_desktop: false,
             theme_dark: false,
@@ -1401,6 +1405,19 @@ mod tests {
         assert_eq!(
             card_reconcile_action(None, &signature("new")),
             CardReconcileAction::Create
+        );
+    }
+
+    #[test]
+    fn card_reconcile_action_replaces_when_only_the_hidden_flag_changed() {
+        // Reuse would keep the old visibility badge: `app_hidden` drives the eye-slash badge and
+        // must be part of the signature even when every other field is equal.
+        let current = signature("same");
+        let mut hidden = signature("same");
+        hidden.app_hidden = true;
+        assert_eq!(
+            card_reconcile_action(Some(&current), &hidden),
+            CardReconcileAction::Replace
         );
     }
 

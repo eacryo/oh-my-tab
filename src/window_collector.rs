@@ -25,6 +25,7 @@ use crate::skylight;
 use crate::{log_debug, log_info};
 
 mod collect;
+pub(crate) mod hidden_apps;
 pub(crate) mod last_window;
 mod raise;
 mod raise_diagnostics;

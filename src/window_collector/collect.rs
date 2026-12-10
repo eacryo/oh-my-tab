@@ -1,5 +1,6 @@
 //! Parallelizable per-PID AX collection and result merging.
 
+use super::hidden_apps;
 use super::space_membership::{
     query_with_provider, MembershipSnapshot, SkyLightMembershipProvider,
 };
@@ -58,14 +59,6 @@ fn should_filter_hidden_app(show_hidden_app_windows: bool, is_hidden: Option<boo
     !show_hidden_app_windows && is_hidden == Some(true)
 }
 
-unsafe fn application_is_hidden(pid: i32) -> Option<bool> {
-    let app: *mut AnyObject = msg_send![
-        class!(NSRunningApplication),
-        runningApplicationWithProcessIdentifier: pid
-    ];
-    (!app.is_null()).then(|| msg_send![app, isHidden])
-}
-
 /// Process a chunk of PIDs: resolve each app identity + query its AX window list. AX
 /// remote messaging works from any thread (messaging timeouts are per-element);
 /// resolve_app_identity only reads NSRunningApplication properties + stat. The whole
@@ -79,6 +72,7 @@ unsafe fn ax_collect_chunk(
     pid_names: &HashMap<i32, String>,
     cg_layer0_ids: &HashMap<i32, HashSet<u32>>,
     show_hidden_app_windows: bool,
+    hidden: &hidden_apps::HiddenSnapshot,
 ) -> AxPartial {
     let mut partial = AxPartial {
         icon_ids: HashMap::new(),
@@ -95,7 +89,9 @@ unsafe fn ax_collect_chunk(
     // as the background icon-extraction thread.
     let pool: *mut AnyObject = msg_send![class!(NSAutoreleasePool), new];
     for &pid in chunk {
-        let app_hidden = unsafe { application_is_hidden(pid) } == Some(true);
+        let identity = unsafe { resolve_app_identity(pid) };
+        let process_start_time_us = identity.process_start_time_us;
+        let app_hidden = hidden.is_hidden(pid, process_start_time_us) == Some(true);
         if app_hidden {
             partial.hidden_app_pids.insert(pid);
         }
@@ -103,8 +99,6 @@ unsafe fn ax_collect_chunk(
             continue;
         }
         let t_pid = Instant::now();
-        let identity = unsafe { resolve_app_identity(pid) };
-        let process_start_time_us = identity.process_start_time_us;
         partial.icon_ids.insert(pid, identity);
         // ObjC exception boundary (AX internals in HIServices do throw NSExceptions). Such an
         // exception unwinds through Rust frames, and the thread-level catch_unwind cannot catch a
@@ -331,7 +325,8 @@ fn collect_windows_for_pid_with_policy(
 ) -> Option<FocusedCollection> {
     unsafe {
         let pool: *mut AnyObject = msg_send![class!(NSAutoreleasePool), new];
-        let result = collect_windows_for_pid_inner(mru, pid, focused_cgwid, policy);
+        let hidden = hidden_apps::HiddenSnapshot::current();
+        let result = collect_windows_for_pid_inner(mru, pid, focused_cgwid, policy, &hidden);
         let _: () = msg_send![pool, drain];
         result
     }
@@ -389,6 +384,7 @@ unsafe fn collect_windows_for_pid_inner(
     pid: i32,
     focused_cgwid: u32,
     policy: DirectedCollectionPolicy,
+    hidden: &hidden_apps::HiddenSnapshot,
 ) -> Option<FocusedCollection> {
     // One policy snapshot for the whole pass, already taken by the caller.
     let (show_minimized, show_hidden_app_windows, show_other_desktops) = (
@@ -399,7 +395,9 @@ unsafe fn collect_windows_for_pid_inner(
     // See the full-collection entry: staging is per pass and published only on acceptance.
     crate::thumbnail::begin_scope_pass();
     let _identity_pass = begin_ax_identity_pass();
-    let app_hidden = unsafe { application_is_hidden(pid) } == Some(true);
+    let identity = unsafe { resolve_app_identity(pid) };
+    let process_start_time_us = identity.process_start_time_us;
+    let app_hidden = hidden.is_hidden(pid, process_start_time_us) == Some(true);
     if should_filter_hidden_app(show_hidden_app_windows, app_hidden.then_some(true)) {
         // A successful, empty answer with NO snapshot: this returns before the CG enumeration, so
         // there is no subscription set to publish. The caller must not read this as "subscribe to
@@ -450,7 +448,6 @@ unsafe fn collect_windows_for_pid_inner(
     }
     let display_bounds = active_display_bounds();
 
-    let identity = resolve_app_identity(pid);
     // No WindowServer evidence on this path, so the AX read falls back to its empty-list rule and
     // never widens this refresh's admission (see the partition below).
     let no_window_server_evidence: HashSet<u32> = HashSet::new();
@@ -1986,6 +1983,10 @@ pub(crate) fn collect_windows_with_frontmost_bump(
     // custom title bar and an empty AXTitle). Their titleless windows are real
     // main windows and must not be dropped as popups.
     let mut titleless_pids: HashSet<i32> = HashSet::new();
+    // One immutable hidden-state view for the whole pass: every AX chunk, the CG fallback and the
+    // card flags must describe the same instant. A hide/unhide arriving mid-pass updates the
+    // main-thread cache and asks for a superseding refresh, never half of this pass.
+    let hidden = hidden_apps::HiddenSnapshot::current();
     let t_ax = Instant::now();
     {
         let pid_list: Vec<i32> = pids.iter().copied().collect();
@@ -2016,6 +2017,7 @@ pub(crate) fn collect_windows_with_frontmost_bump(
                                     &pid_names,
                                     &cg_layer0_ids,
                                     show_hidden_app_windows,
+                                    &hidden,
                                 )
                             }))
                             .unwrap_or_else(|exception| {

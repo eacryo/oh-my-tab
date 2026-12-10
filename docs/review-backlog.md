@@ -816,3 +816,7 @@ Gate: `scripts/gate.sh --offline` -> 75 (INCOMPLETE), six headless tiers PASSED.
 - **Dock hover retry：`screen_frame=None` 事件可能清掉点击抑制 latch 的已知边界**（dock-hover-retry 轮，pi 复审 LOW-B，2026-12-09，**延后**：罕见瞬态边界）。若某次签名变化事件恰好因 `display_containing` 瞬时失败携带 `screen_frame=None`，`TileHit::consistent_with` 会认为 latch 的几何前提失效并清除它；500ms press 窗口过后，同一 tile 的悬停可能重新打开刚被点击关闭的预览。复审核对后认为静息按压期间没有签名变化事件，因此该路径在正常使用中不可达。
   **为什么延后：** 这是 AX/display 瞬时失败与签名变化同时发生的边界；没有可控注入缝能稳定复现，且三轮代码审查预算已经用完。现在为它为 `DockState.screen` 设计保留/失效语义会扩大本轮改动面。
   **重新审视的触发条件：** 收到「点击 Dock 图标关闭预览后，未离开图标却又自动打开」的报告时；或下一次改动 `display_containing` 失败处理、`DockState.screen` 更新或点击抑制 latch 时。
+
+- **隐藏状态变化时卡片证据来源的 Unknown 标注**（hidden-state-crash 代码审查 round 1/3，2026-12-10，MEDIUM，**延后**：诊断字段 + M2 验证）。采集缓存缺少某 pid 的 hidden 记录时，卡片仍把 `app_hidden_source` 标成 `AppKit`；行为本身按“未知不过滤”fail-open，过滤决策没有错。可见徽标的实际重绘已在 round 3 修复：`state_refresh_changed` 按窗口身份比较并触发 `overlay::rebuild_cards`，`CardSignature` 也纳入了 `app_hidden`；但“徽标像素确实变了”仍需要打开切换器的 M2 隐藏/取消隐藏场景。
+  **为什么延后：** 这是诊断字段和可见 UI 的 M2 断言缺口，不是崩溃、数据丢失或过滤错误；M2 需要用户授权，且 `app_hidden_source` 的最便宜充分断言要等 M2 真正消费该字段。
+  **重新审视的触发条件：** 用户授权 M2 隐藏/取消隐藏场景时；或下一次改动 `window_refresh` 的 state_refresh 发布路径、`overlay/cards.rs` 的 hidden 徽标，或 `card_state_evidence` 的 `app_hidden_source` 时。

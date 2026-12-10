@@ -1,5 +1,6 @@
 //! Exact per-window raising through the SLPS private APIs.
 
+use super::hidden_apps;
 use super::*;
 use crate::ffi::RetainedCf;
 
@@ -1069,6 +1070,10 @@ pub(crate) fn hide_application_verified(
         if !should_continue() {
             return false;
         }
+        let requested_at = Instant::now();
+        // The original confirmation window was 6 × 50ms. Keep the TOTAL unchanged: five cache
+        // polls leave the rest for one bounded main-thread sample when a notification is missing.
+        let confirmation_deadline = requested_at + std::time::Duration::from_millis(300);
         let accepted: bool = msg_send![app, hide];
         if accepted {
             return true;
@@ -1076,15 +1081,36 @@ pub(crate) fn hide_application_verified(
         // macOS can report false even when the hide request is delivered and acted on (observed
         // with Calculator on macOS 26). The caller is already on a worker after the native Dock
         // activation turn, so spend a short bounded wait confirming the state rather than reporting
-        // a successful hide as a refusal.
-        for _ in 0..6 {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            let hidden: bool = msg_send![app, isHidden];
-            if hidden {
+        // a successful hide as a refusal. `isHidden` itself must stay on the main thread (it is a
+        // dynamic AppKit property); the hide notification updates this cache, and the poll only
+        // reads Rust state.
+        for _ in 0..5 {
+            let remaining = confirmation_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            std::thread::sleep(remaining.min(std::time::Duration::from_millis(50)));
+            if !should_continue() {
+                return false;
+            }
+            if hidden_apps::is_hidden_since(pid, process_start_time_us, requested_at) == Some(true)
+            {
                 return true;
             }
         }
-        false
+        if !should_continue() {
+            return false;
+        }
+        // A hidden state that did not change (the app was already hidden) produces no notification,
+        // and a delivered hide whose notice was missed has no post-request cache write either. One
+        // bounded main-thread sample closes both without falling back to a worker-side AppKit read.
+        let remaining = confirmation_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        let hidden =
+            hidden_apps::current_within(pid, process_start_time_us, remaining) == Some(true);
+        hidden && should_continue()
     })
 }
 

@@ -625,6 +625,10 @@ struct Card {
     minimized: bool,
     fullscreen: bool,
     other_desktop: bool,
+    /// The hidden flag the card actually consumed, not only its evidence source and the
+    /// WindowServer cross-check. An assertion for "the card was kept, and with the hidden state the
+    /// switch promised" needs this value directly.
+    app_hidden: bool,
     /// Whether the cache already holds a frame for this window.
     thumbnail_ready: bool,
     /// Whether a card actually rendered a thumbnail for this window (as opposed to the icon
@@ -918,6 +922,7 @@ fn collect() -> Snapshot {
                     minimized: w.minimized,
                     fullscreen: w.fullscreen,
                     other_desktop: w.on_other_desktop,
+                    app_hidden: w.app_hidden,
                     thumbnail_ready: crate::thumbnail::frame_available(w.pid, w.window_id),
                     thumbnail_rendered: crate::thumbnail::frame_was_rendered(w.pid, w.window_id),
                     ax_identified: crate::window_collector::is_ax_identified_window_for_pid(
@@ -1746,7 +1751,7 @@ fn write(event: &str, committed: Option<(i32, u32, String, usize)>) {
             json.push(',');
         }
         json.push_str(&format!(
-            "\n    {{\"index\": {index}, \"pid\": {}, \"window_id\": {}, \"app\": {}, \"bundle\": {}, \"title\": {}, \"active\": {}, \"minimized\": {}, \"fullscreen\": {}, \"other_desktop\": {}, \"thumbnail_ready\": {}, \"thumbnail_rendered\": {}, \"ax_identified\": {}, \"on_screen\": {}, \"bounds\": [{}, {}, {}, {}], \"minimized_source\": {}, \"fullscreen_source\": {}, \"app_hidden_source\": {}, \"ordered_in\": {}, \"ax_pairing\": {}, \"window_server_hidden\": {}, \"ws_attributes\": {}, \"ws_tags\": {}, \"ws_space_type_mask\": {}}}",
+            "\n    {{\"index\": {index}, \"pid\": {}, \"window_id\": {}, \"app\": {}, \"bundle\": {}, \"title\": {}, \"active\": {}, \"minimized\": {}, \"fullscreen\": {}, \"other_desktop\": {}, \"app_hidden\": {}, \"thumbnail_ready\": {}, \"thumbnail_rendered\": {}, \"ax_identified\": {}, \"on_screen\": {}, \"bounds\": [{}, {}, {}, {}], \"minimized_source\": {}, \"fullscreen_source\": {}, \"app_hidden_source\": {}, \"ordered_in\": {}, \"ax_pairing\": {}, \"window_server_hidden\": {}, \"ws_attributes\": {}, \"ws_tags\": {}, \"ws_space_type_mask\": {}}}",
             card.pid,
             card.window_id,
             json_string(&card.app),
@@ -1756,6 +1761,7 @@ fn write(event: &str, committed: Option<(i32, u32, String, usize)>) {
             card.minimized,
             card.fullscreen,
             card.other_desktop,
+            card.app_hidden,
             card.thumbnail_ready,
             card.thumbnail_rendered,
             card.ax_identified,

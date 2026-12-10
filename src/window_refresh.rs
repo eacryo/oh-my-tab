@@ -29,6 +29,9 @@ pub(crate) struct OverlayPresenter {
     pub(crate) reset_thumbnail_state: fn(),
     pub(crate) show_overlay: fn(),
     pub(crate) refresh_highlight: fn(),
+    /// Rebuild only the cards whose presented flags changed, preserving frames, overlay position
+    /// and scroll. Used when the window set and order are unchanged.
+    pub(crate) rebuild_cards: fn(&[usize]),
 }
 
 static OVERLAY_PRESENTER: OnceLock<OverlayPresenter> = OnceLock::new();
@@ -293,7 +296,16 @@ pub(crate) fn start_lifecycle_backstop() {
 }
 
 pub(crate) extern "C" fn on_lifecycle_backstop(_self: *mut c_void, _cmd: Sel, _arg: *mut c_void) {
-    crate::callback_guard::void("on_lifecycle_backstop", request_lifecycle_window_refresh);
+    crate::callback_guard::void("on_lifecycle_backstop", || {
+        let recalibrated = crate::window_collector::hidden_apps::refresh_if_stale_on_main();
+        if recalibrated {
+            // A recalibration can change the hidden state; the replacement pass must supersede an
+            // in-flight result that carries the old snapshot.
+            request_visibility_refresh();
+        } else {
+            request_lifecycle_window_refresh();
+        }
+    });
 }
 
 /// Record an explicit Workspace notification or a fullscreen-scoped onscreen-window flip.
@@ -425,6 +437,33 @@ fn recover_stalled_deferred_refresh(generation: u64, token: u64) -> bool {
 
 fn request_lifecycle_window_refresh() {
     request_window_refresh_for(WindowRefreshReason::Lifecycle);
+}
+
+/// A real hide/unhide/launch/terminate state change. It invalidates an in-flight result first: that
+/// pass's immutable hidden snapshot describes the old state, and applying it after the change would
+/// put the old cards back for a frame. The lifecycle request that follows is the replacement pass.
+pub(crate) fn request_visibility_refresh() {
+    crate::debug_assert_main_thread();
+    // A visibility change during the FIRST summon must not demote the replacement to a lifecycle
+    // pass: only a summon pass computes `summon_focus_key`, and the first-show commit still needs
+    // it. Later visibility changes are ordinary lifecycle passes.
+    let first_show_pending = with_tab_state(|state_opt| {
+        state_opt
+            .as_ref()
+            .is_some_and(|state| state.pending_first_show)
+    });
+    WINDOW_REFRESH_GENERATION.fetch_add(1, Ordering::AcqRel);
+    request_window_refresh_for(visibility_refresh_reason(first_show_pending));
+}
+
+/// The reason a visibility-triggered replacement pass must carry: summon wins while the first show
+/// is still pending, lifecycle otherwise.
+fn visibility_refresh_reason(first_show_pending: bool) -> WindowRefreshReason {
+    if first_show_pending {
+        WindowRefreshReason::Summon
+    } else {
+        WindowRefreshReason::Lifecycle
+    }
 }
 
 fn request_focused_window_refresh(pid: i32, window_id: u32) {
@@ -565,6 +604,31 @@ fn request_window_refresh_request(request: WindowRefreshRequest) {
     // The flag is now set and owned by the guard, which resets it on any exit that never
     // reaches the main-thread apply stage.
     start_window_refresh(request, in_flight, space_transition_generation);
+}
+
+/// Whether a card that survives the pass changed a presented flag. Keyed by window identity, not
+/// by position: an MRU reorder moves the same cards to different indices, and a positional zip would
+/// then pair two different windows and miss a real `app_hidden`/`minimized` flip.
+fn state_changed_card_indices(old: &[WindowInfo], new: &[WindowInfo]) -> Vec<usize> {
+    let old: HashMap<(i32, u32), (bool, bool)> = old
+        .iter()
+        .map(|window| {
+            (
+                (window.pid, window.window_id),
+                (window.minimized, window.app_hidden),
+            )
+        })
+        .collect();
+    new.iter()
+        .enumerate()
+        .filter_map(|(index, window)| {
+            old.get(&(window.pid, window.window_id))
+                .is_some_and(|&(minimized, app_hidden)| {
+                    minimized != window.minimized || app_hidden != window.app_hidden
+                })
+                .then_some(index)
+        })
+        .collect()
 }
 
 /// Prefer the exact focus key from the current summon snapshot over a cached key.  Both keys
@@ -958,91 +1022,94 @@ fn apply_window_refresh_inner(in_flight: InFlightGuard) {
     // apply closure and its generation/space-transition guards accepted it).
     let clear_invalidation_after_apply = matches!(policy_decision, PolicyApply::ApplyClearing);
 
-    let applied =
-        crate::space_transition::while_stable(result.space_transition_generation, || {
-            with_tab_state(|state_opt| {
-                // Nothing to apply into: the guard resets the flag when the else branch returns.
-                let state = state_opt.as_mut()?;
-                let selected_key = state
-                    .windows
-                    .get(state.selected)
-                    .map(|window| (window.pid, window.window_id));
-                let prune = result.replace_pid.is_none() && result.candidates_complete;
-                let mru = merge_refreshed_mru(&state.mru, result.mru, result.started_at, prune);
-                let replace_pid = result.replace_pid;
-                let active_key = result.active_key;
-                // A directed refresh replaces only the target PID; cards and ordering memory for every
-                // other application remain intact.
-                let mut sorted_windows =
-                    merge_refreshed_windows(&state.windows, replace_pid, result.windows);
-                sort_windows_by_mru(&mut sorted_windows, &mru, std::time::Instant::now());
-                if replace_pid.is_none() {
-                    // Re-establish one frontmost representative after a full merge so an old snapshot
-                    // cannot leave multiple stale is_active flags behind.
-                    for window in &mut sorted_windows {
-                        window.is_active = false;
-                    }
-                    if let Some(first) = sorted_windows.first_mut() {
-                        first.is_active = true;
-                    }
-                } else if let Some(active_key) = active_key {
-                    for window in &mut sorted_windows {
-                        window.is_active = (window.pid, window.window_id) == active_key;
-                    }
+    let applied = crate::space_transition::while_stable(result.space_transition_generation, || {
+        with_tab_state(|state_opt| {
+            // Nothing to apply into: the guard resets the flag when the else branch returns.
+            let state = state_opt.as_mut()?;
+            let selected_key = state
+                .windows
+                .get(state.selected)
+                .map(|window| (window.pid, window.window_id));
+            let prune = result.replace_pid.is_none() && result.candidates_complete;
+            let mru = merge_refreshed_mru(&state.mru, result.mru, result.started_at, prune);
+            let replace_pid = result.replace_pid;
+            let active_key = result.active_key;
+            // A directed refresh replaces only the target PID; cards and ordering memory for every
+            // other application remain intact.
+            let mut sorted_windows =
+                merge_refreshed_windows(&state.windows, replace_pid, result.windows);
+            sort_windows_by_mru(&mut sorted_windows, &mru, std::time::Instant::now());
+            if replace_pid.is_none() {
+                // Re-establish one frontmost representative after a full merge so an old snapshot
+                // cannot leave multiple stale is_active flags behind.
+                for window in &mut sorted_windows {
+                    window.is_active = false;
                 }
-                let set_changed = replace_pid.is_some() || {
-                    let old: HashSet<(i32, u32)> =
-                        state.windows.iter().map(|w| (w.pid, w.window_id)).collect();
-                    let new: HashSet<(i32, u32)> = sorted_windows
-                        .iter()
-                        .map(|w| (w.pid, w.window_id))
-                        .collect();
-                    old != new
-                };
-                // A per-card STATE change with the same window set. Minimizing a window while
-                // `show_minimized` is on keeps every window key while flipping that card, so a
-                // consumer that only keyed off `set_changed` would never learn about it -- the A2
-                // scenario could not observe a correct Cmd+M. Narrow on purpose: only the minimized
-                // flag, which is the one this feature changes without touching the set.
-                let state_refresh_changed = state.windows.iter().zip(sorted_windows.iter()).any(
-                    |(old_window, new_window)| {
-                        (old_window.pid, old_window.window_id)
-                            == (new_window.pid, new_window.window_id)
-                            && old_window.minimized != new_window.minimized
-                    },
-                );
-                let was_visible = state.visible;
-                let windows = if was_visible && !set_changed {
-                    preserve_existing_window_order(&state.windows, sorted_windows)
-                } else {
-                    sorted_windows
-                };
-                // Selection follows the target window, not the live list index:
-                // - user_picked=true (user navigated): pin to selected_target_key; reorders cannot move it.
-                // - user_picked=false (still the first-frame default): lock to the summon-time target so a
-                //   refresh doesn't re-pick just because the MRU order was bumped by the frontmost window.
-                let selected = select_index_after_refresh(
-                    state.user_picked,
-                    state.selected_target_key,
-                    selected_key,
-                    state.selected,
-                    &windows,
-                );
-                // Set-level change (windows added/removed): only this needs a full overlay rebuild. A pure
-                // reorder (MRU bumped by the frontmost, surface flip) only updates data without rebuilding
-                // the list — otherwise the overlay "keeps jumping after it opened". A directed refresh
-                // (replace_pid) swapping a PID's cards also counts as a set change.
-                state.windows = windows;
-                WINDOW_COUNT.store(state.windows.len(), std::sync::atomic::Ordering::Release);
-                state.selected = selected;
-                state.mru = mru;
-                if state.windows.is_empty() {
-                    state.visible = false;
+                if let Some(first) = sorted_windows.first_mut() {
+                    first.is_active = true;
                 }
-                Some((was_visible, set_changed, state_refresh_changed))
-            })
-        });
-    let (was_visible, set_changed, state_refresh_changed) = match applied {
+            } else if let Some(active_key) = active_key {
+                for window in &mut sorted_windows {
+                    window.is_active = (window.pid, window.window_id) == active_key;
+                }
+            }
+            let set_changed = replace_pid.is_some() || {
+                let old: HashSet<(i32, u32)> =
+                    state.windows.iter().map(|w| (w.pid, w.window_id)).collect();
+                let new: HashSet<(i32, u32)> = sorted_windows
+                    .iter()
+                    .map(|w| (w.pid, w.window_id))
+                    .collect();
+                old != new
+            };
+            // A per-card STATE change with the same window set. Minimizing a window while
+            // `show_minimized` is on keeps every window key while flipping that card, and a
+            // hide/unhide with `show_hidden_app_windows` on does the same for its hidden flag;
+            // a consumer that only keyed off `set_changed` would never learn about either -- the
+            // A2 scenario could not observe a correct Cmd+M or hidden badge. Keep this to the
+            // flags a refresh can change without touching the set.
+            let was_visible = state.visible;
+            let windows = if was_visible && !set_changed {
+                preserve_existing_window_order(&state.windows, sorted_windows)
+            } else {
+                sorted_windows
+            };
+            // `rebuild_cards` indexes the FINAL display order. Compute the affected cards after
+            // restoring the old order: MRU order and display order can differ, and indexing the
+            // sorted list would rebuild the wrong card for the same flip.
+            let changed_indices = state_changed_card_indices(&state.windows, &windows);
+            let state_refresh_changed = !changed_indices.is_empty();
+            // Selection follows the target window, not the live list index:
+            // - user_picked=true (user navigated): pin to selected_target_key; reorders cannot move it.
+            // - user_picked=false (still the first-frame default): lock to the summon-time target so a
+            //   refresh doesn't re-pick just because the MRU order was bumped by the frontmost window.
+            let selected = select_index_after_refresh(
+                state.user_picked,
+                state.selected_target_key,
+                selected_key,
+                state.selected,
+                &windows,
+            );
+            // Set-level change (windows added/removed): only this needs a full overlay rebuild. A pure
+            // reorder (MRU bumped by the frontmost, surface flip) only updates data without rebuilding
+            // the list — otherwise the overlay "keeps jumping after it opened". A directed refresh
+            // (replace_pid) swapping a PID's cards also counts as a set change.
+            state.windows = windows;
+            WINDOW_COUNT.store(state.windows.len(), std::sync::atomic::Ordering::Release);
+            state.selected = selected;
+            state.mru = mru;
+            if state.windows.is_empty() {
+                state.visible = false;
+            }
+            Some((
+                was_visible,
+                set_changed,
+                state_refresh_changed,
+                changed_indices,
+            ))
+        })
+    });
+    let (was_visible, set_changed, state_refresh_changed, changed_indices) = match applied {
         Some(Some(applied)) => applied,
         Some(None) => return,
         None => {
@@ -1174,6 +1241,13 @@ fn apply_window_refresh_inner(in_flight: InFlightGuard) {
         if let Some(presenter) = overlay_presenter() {
             (presenter.show_overlay)();
             (presenter.refresh_highlight)();
+        }
+    } else if was_visible && state_refresh_changed {
+        // Same windows and order, only a presented flag moved: rebuild those cards in place. The
+        // full show path re-selects a target screen from `is_active` and can move an already-open
+        // overlay to another display for what is only a badge change.
+        if let Some(presenter) = overlay_presenter() {
+            (presenter.rebuild_cards)(&changed_indices);
         }
     }
     // WindowServer observes every CG candidate instead of only AX-confirmed display cards.
@@ -1390,8 +1464,9 @@ mod tests {
     use super::{
         merge_refreshed_mru, merge_refreshed_windows, policy_apply_decision,
         preserve_existing_window_order, promoted_request_under_invalidation,
-        run_apply_with_in_flight_guard, selection_index_after_refresh, PolicyApply,
-        WindowRefreshReason, WindowRefreshRequest, WindowRefreshResult,
+        run_apply_with_in_flight_guard, selection_index_after_refresh, state_changed_card_indices,
+        visibility_refresh_reason, PolicyApply, WindowRefreshReason, WindowRefreshRequest,
+        WindowRefreshResult,
     };
     use crate::window_collector::WindowInfo;
     use std::collections::HashMap;
@@ -1467,6 +1542,15 @@ mod tests {
     /// been posted for. Taking it left that callback with nothing to consume: it handed the in-flight
     /// flag off to a later stage that never ran, so the flag stayed set and every later summon, focus
     /// event and backstop could only queue -- the refresh pipeline stopped for good.
+    #[test]
+    fn a_visibility_refresh_keeps_the_first_summon_priority() {
+        assert_eq!(visibility_refresh_reason(true), WindowRefreshReason::Summon);
+        assert_eq!(
+            visibility_refresh_reason(false),
+            WindowRefreshReason::Lifecycle
+        );
+    }
+
     #[test]
     fn a_policy_invalidation_leaves_the_delivered_result_to_its_callback() {
         use super::{
@@ -1592,6 +1676,34 @@ mod tests {
             bounds: (0.0, 0.0, 100.0, 100.0),
             state: Default::default(),
         }
+    }
+
+    #[test]
+    fn a_reordered_card_with_a_hidden_flip_is_still_a_state_change() {
+        let mut a = window(1, 10);
+        let mut b = window(2, 20);
+        let old = vec![a.clone(), b.clone()];
+        // B moves to the front and becomes hidden; a positional zip would pair A with B and miss it.
+        b.app_hidden = true;
+        let new = vec![b, a.clone()];
+        assert_eq!(state_changed_card_indices(&old, &new), vec![0]);
+
+        // The same cards in a different order with no flag change are not a state change.
+        let reordered = vec![window(2, 20), window(1, 10)];
+        assert!(state_changed_card_indices(&old, &reordered).is_empty());
+
+        a.minimized = true;
+        assert_eq!(
+            state_changed_card_indices(&old, &[a, window(2, 20)]),
+            vec![0]
+        );
+
+        // The rebuild consumes the FINAL display order, not the MRU order: with the old order
+        // preserved, B's hidden flip is index 1 even though B was index 0 in the sorted list.
+        let mut b_hidden = window(2, 20);
+        b_hidden.app_hidden = true;
+        let final_order = preserve_existing_window_order(&old, vec![b_hidden, window(1, 10)]);
+        assert_eq!(state_changed_card_indices(&old, &final_order), vec![1]);
     }
 
     #[test]
