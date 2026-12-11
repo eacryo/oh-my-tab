@@ -430,6 +430,35 @@ pub(super) extern "C" fn html_action_button_mouse_entered(
     });
 }
 
+/// Remove only the tracking areas this module attached to `view`, leaving every foreign area alone.
+///
+/// A geometry change (a page scroll calls `updateTrackingAreas`) rebuilds the hover zone from the
+/// live bounds. Removing *every* area also removed the disabled-hint zone `SettingsTooltip` owns and
+/// keeps in an address-keyed registry: the view released that zone, the registry kept its address,
+/// and the next mapping-row rebuild messaged freed memory (2026-12-11 EXC_BAD_ACCESS). The owner is
+/// the object the area was created with, so only our hover zone names the button itself.
+unsafe fn remove_own_tracking_areas(view: *mut AnyObject) {
+    if view.is_null() {
+        return;
+    }
+    let areas: *mut AnyObject = msg_send![view, trackingAreas];
+    if areas.is_null() {
+        return;
+    }
+    let count: usize = msg_send![areas, count];
+    // Backwards, like the pre-fix loop: removal mutates the view, and the array is a snapshot.
+    for index in (0..count).rev() {
+        let area: *mut AnyObject = msg_send![areas, objectAtIndex: index as isize];
+        if area.is_null() {
+            continue;
+        }
+        let owner: *mut AnyObject = msg_send![area, owner];
+        if owner == view {
+            let _: () = msg_send![view, removeTrackingArea: area];
+        }
+    }
+}
+
 /// Rebuild the button's tracking area from its CURRENT bounds.
 ///
 /// The tracking area used to be installed once, at construction, over the frame the button was
@@ -442,16 +471,7 @@ pub(super) extern "C" fn html_action_button_mouse_entered(
 pub(super) extern "C" fn html_action_button_update_tracking_areas(this: *mut AnyObject, _cmd: Sel) {
     callback_guard::void("html_action_button_update_tracking_areas", || unsafe {
         let button = this;
-        let existing: *mut AnyObject = msg_send![button, trackingAreas];
-        if !existing.is_null() {
-            let count: usize = msg_send![existing, count];
-            for index in 0..count {
-                let area: *mut AnyObject = msg_send![existing, objectAtIndex: index];
-                if !area.is_null() {
-                    let _: () = msg_send![button, removeTrackingArea: area];
-                }
-            }
-        }
+        remove_own_tracking_areas(button);
         let bounds: NSRect = msg_send![button, bounds];
         let tracking: *mut AnyObject = msg_send![class!(NSTrackingArea), alloc];
         let tracking: *mut AnyObject = msg_send![
@@ -721,14 +741,7 @@ pub(crate) unsafe fn refresh_settings_button_tracking(button: *mut AnyObject) {
     if button.is_null() {
         return;
     }
-    let areas: *mut AnyObject = msg_send![button, trackingAreas];
-    if !areas.is_null() {
-        let count: usize = msg_send![areas, count];
-        for index in (0..count).rev() {
-            let area: *mut AnyObject = msg_send![areas, objectAtIndex: index as isize];
-            let _: () = msg_send![button, removeTrackingArea: area];
-        }
-    }
+    remove_own_tracking_areas(button);
     let bounds: NSRect = msg_send![button, bounds];
     let tracking: *mut AnyObject = msg_send![class!(NSTrackingArea), alloc];
     let tracking: *mut AnyObject = msg_send![
@@ -5266,6 +5279,42 @@ mod tests {
             crate::theme::ui_palette_for_mode(true),
         ] {
             assert_eq!(sidebar_hover_fill(palette), palette.hover_bg);
+        }
+    }
+
+    /// The hover zone is not the only tracking area a settings view can carry: `SettingsTooltip`
+    /// attaches a disabled-hint area with its own owner and keeps the address in a registry. A
+    /// geometry change (a page scroll calls `updateTrackingAreas`) used to remove *every* area and
+    /// rebuild only the hover one -- the hint area was released while the registry still named it,
+    /// and the next mapping-row rebuild messaged freed memory (2026-12-11 EXC_BAD_ACCESS). The
+    /// rebuild may remove only areas whose owner is the view itself.
+    #[test]
+    fn a_hover_rebuild_keeps_foreign_tracking_areas() {
+        let source = include_str!("widgets.rs");
+        let helper = source
+            .find("unsafe fn remove_own_tracking_areas(")
+            .expect("the owned-area filter exists");
+        let helper = &source[helper..];
+        let helper = &helper[..helper.find("\n}\n").unwrap_or(helper.len())];
+        assert!(
+            helper.contains("if owner == view"),
+            "the filter must compare the area's owner with the view: {helper}"
+        );
+        for caller in [
+            "fn html_action_button_update_tracking_areas(",
+            "fn refresh_settings_button_tracking(",
+        ] {
+            let start = source.find(caller).expect("the rebuild exists");
+            let body = &source[start..];
+            let body = &body[..body.find("\n}\n").unwrap_or(body.len())];
+            assert!(
+                body.contains("remove_own_tracking_areas("),
+                "{caller} must go through the owned-area filter"
+            );
+            assert!(
+                !body.contains("removeTrackingArea: area]"),
+                "{caller} must not remove every tracking area in a loop"
+            );
         }
     }
 }

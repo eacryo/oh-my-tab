@@ -22,7 +22,7 @@
 //! A miss submits one coalesced recovery request (admission in [`miss_recovery_is_due`]) and falls
 //! back to last_active (which resolves the "All Mice" profile).
 
-use crate::ffi::{make_nsstring, nsstring_to_rust, CFRelease};
+use crate::ffi::{make_nsstring, nsstring_to_rust, CFRelease, CFRetain};
 use crate::mouse::ffi::*;
 use crate::{log_debug, log_info};
 use objc2::runtime::AnyObject;
@@ -2379,19 +2379,88 @@ fn skip_device_enumeration_in_smoke() -> bool {
     crate::dev_flags::any_prefix("--smoke")
 }
 
-/// IOHIDManager instance (kept alive: releasing it would invalidate the callbacks). Created by
-/// start_plug_monitor, once. Wrapped Mutex with Send+Sync (same pattern as DeviceRegistry;
-/// statics need Send+Sync).
-struct ManagerMutex(Mutex<*mut c_void>);
+/// The IOHIDManager and the run loop it is currently scheduled on. Created by start_plug_monitor
+/// once per process and then moved between tap generations; the manager itself is never released
+/// (releasing it would invalidate its callbacks).
+struct PlugMonitor {
+    manager: *mut c_void,
+    /// The loop `manager` is scheduled on, +1, or null before the first start. A tap restart brings
+    /// a new loop, and IOKit aborts a manager that is scheduled while still scheduled ("Schedule
+    /// failed queue: %p runLoop: %p"), so the move has to unschedule from this loop first. The
+    /// reference is ours because the loop's thread exits when the tap stops: without it the
+    /// unschedule would name a freed run loop (the 2026-12-11 crash report).
+    run_loop: crate::event_tap::CFRunLoopRef,
+}
+
+impl PlugMonitor {
+    const fn new() -> Self {
+        Self {
+            manager: std::ptr::null_mut(),
+            run_loop: std::ptr::null_mut(),
+        }
+    }
+
+    fn has_manager(&self) -> bool {
+        !self.manager.is_null()
+    }
+}
+
+/// Wrapped Mutex with Send+Sync (same pattern as DeviceRegistry; statics need Send+Sync).
+struct ManagerMutex(Mutex<PlugMonitor>);
 unsafe impl Send for ManagerMutex {}
 unsafe impl Sync for ManagerMutex {}
 
 static MANAGER: OnceLock<ManagerMutex> = OnceLock::new();
 
-fn manager_static() -> &'static Mutex<*mut c_void> {
+fn manager_static() -> &'static Mutex<PlugMonitor> {
     &MANAGER
-        .get_or_init(|| ManagerMutex(Mutex::new(std::ptr::null_mut())))
+        .get_or_init(|| ManagerMutex(Mutex::new(PlugMonitor::new())))
         .0
+}
+
+/// How `start_plug_monitor` reaches "the manager is scheduled on `next`".
+///
+/// IOKit aborts a manager that is scheduled while it is still scheduled, so the only safe
+/// transitions are: create and schedule, leave a manager that is already on this loop alone, and
+/// unschedule before moving to another loop. Pure, so this rule is pinned by a test instead of by
+/// the next crash report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlugSchedule {
+    Create,
+    Keep,
+    Move,
+}
+
+fn plug_schedule_plan(
+    has_manager: bool,
+    scheduled_on: crate::event_tap::CFRunLoopRef,
+    next: crate::event_tap::CFRunLoopRef,
+) -> PlugSchedule {
+    if !has_manager {
+        return PlugSchedule::Create;
+    }
+    // A second start on the same loop must not reschedule: IOKit treats that as a duplicate too.
+    if !scheduled_on.is_null() && scheduled_on == next {
+        return PlugSchedule::Keep;
+    }
+    PlugSchedule::Move
+}
+
+/// Put the process-wide manager on `runloop`, unscheduling from the loop it was left on.
+unsafe fn schedule_plug_monitor(
+    monitor: &mut PlugMonitor,
+    runloop: crate::event_tap::CFRunLoopRef,
+) {
+    let mode = crate::event_tap::kCFRunLoopDefaultMode;
+    if !monitor.run_loop.is_null() && monitor.run_loop != runloop {
+        // The previous tap thread has exited; our retained reference keeps the run loop object
+        // alive for this call. Skipping the unschedule is what crashed with "Schedule failed".
+        IOHIDManagerUnscheduleFromRunLoop(monitor.manager, monitor.run_loop, mode);
+        CFRelease(monitor.run_loop as *const c_void);
+    }
+    IOHIDManagerScheduleWithRunLoop(monitor.manager, runloop, mode);
+    CFRetain(runloop as *const c_void);
+    monitor.run_loop = runloop;
 }
 
 /// Plug-callback debounce: at startup IOHIDManager fires a burst of matching callbacks for
@@ -2647,62 +2716,70 @@ unsafe extern "C" fn device_removal_callback(
     });
 }
 
-/// Start device plug/unplug monitoring: create an IOHIDManager, register attach/detach callbacks,
-/// and schedule it on the given RunLoop (the mouse thread's). Callbacks then run on that thread,
-/// same as the event tap, so locking REGISTRY is safe. Matching mirrors enumeration: pointer/mouse/
-/// trackpad on the Generic Desktop page.
+/// Start or take over device plug/unplug monitoring: create the IOHIDManager on first use (it then
+/// lives for the process), and schedule it on the given RunLoop -- the tap thread's, which is new
+/// with every tap restart. Callbacks then run on that thread, same as the event tap, so locking
+/// REGISTRY is safe. Matching mirrors enumeration: pointer/mouse/trackpad on the Generic Desktop
+/// page.
 pub(crate) unsafe fn start_plug_monitor(runloop: crate::event_tap::CFRunLoopRef) {
-    let m = manager_static();
-    let mut m = m.lock().unwrap();
-    if !m.is_null() {
-        // A restarted tap brings a NEW RunLoop. The manager lives for the process (releasing it would
-        // invalidate its callbacks), so re-schedule it on the new loop: plug events left on the
-        // previous, exited thread's run loop are never delivered, and a Bluetooth reconnect would
-        // then not re-apply that device's settings.
-        IOHIDManagerScheduleWithRunLoop(*m, runloop, crate::event_tap::kCFRunLoopDefaultMode);
-        drop(m);
-        submit(LaneRequest::EnsureEnumerated);
-        return;
-    }
-    let manager_obj = IOHIDManagerCreate(std::ptr::null(), 0);
-    if manager_obj.is_null() {
-        log_info!("[device] failed to create IOHIDManager");
-        return;
-    }
-    // Matching: PrimaryUsagePage = Generic Desktop + PrimaryUsage in {Pointer, Mouse, Trackpad},
-    // mirroring enumerate_locked's filter.
-    let page_key = make_nsstring(KEY_PRIMARY_USAGE_PAGE);
-    let page_val: *mut AnyObject =
-        msg_send![class!(NSNumber), numberWithInt: USAGE_PAGE_GENERIC_DESKTOP as i32];
-    let dict: *mut AnyObject =
-        msg_send![class!(NSDictionary), dictionaryWithObject: page_val, forKey: page_key];
-    let arr: *mut AnyObject = msg_send![class!(NSArray), arrayWithObject: dict];
-    IOHIDManagerSetDeviceMatchingMultiple(manager_obj, arr as *const c_void);
-    CFRelease(page_key as *const c_void);
+    let monitor = manager_static();
+    let mut monitor = monitor.lock().unwrap();
+    match plug_schedule_plan(monitor.has_manager(), monitor.run_loop, runloop) {
+        PlugSchedule::Keep => {}
+        PlugSchedule::Move => {
+            schedule_plug_monitor(&mut monitor, runloop);
+            log_debug!("[device] plug/unplug monitor moved to the new tap run loop.");
+        }
+        PlugSchedule::Create => {
+            let manager_obj = IOHIDManagerCreate(std::ptr::null(), 0);
+            if manager_obj.is_null() {
+                log_info!("[device] failed to create IOHIDManager");
+                return;
+            }
+            // Matching: PrimaryUsagePage = Generic Desktop + PrimaryUsage in {Pointer, Mouse,
+            // Trackpad}, mirroring enumerate_locked's filter.
+            let page_key = make_nsstring(KEY_PRIMARY_USAGE_PAGE);
+            let page_val: *mut AnyObject =
+                msg_send![class!(NSNumber), numberWithInt: USAGE_PAGE_GENERIC_DESKTOP as i32];
+            let dict: *mut AnyObject =
+                msg_send![class!(NSDictionary), dictionaryWithObject: page_val, forKey: page_key];
+            let arr: *mut AnyObject = msg_send![class!(NSArray), arrayWithObject: dict];
+            IOHIDManagerSetDeviceMatchingMultiple(manager_obj, arr as *const c_void);
+            CFRelease(page_key as *const c_void);
 
-    // Register attach and removal separately so the event direction is known (a matching
-    // event right after a removal is a BLE reconnect; if debounced it forces a full
-    // rebuild, see LAST_PROCESSED_REMOVAL and schedule_recheck).
-    let matching_cb: Option<unsafe extern "C" fn(*mut c_void, i32, *mut c_void, *mut c_void)> =
-        Some(
-            device_matching_callback
-                as unsafe extern "C" fn(*mut c_void, i32, *mut c_void, *mut c_void),
-        );
-    let removal_cb: Option<unsafe extern "C" fn(*mut c_void, i32, *mut c_void, *mut c_void)> = Some(
-        device_removal_callback as unsafe extern "C" fn(*mut c_void, i32, *mut c_void, *mut c_void),
-    );
-    IOHIDManagerRegisterDeviceMatchingCallback(manager_obj, matching_cb, std::ptr::null_mut());
-    IOHIDManagerRegisterDeviceRemovalCallback(manager_obj, removal_cb, std::ptr::null_mut());
-    IOHIDManagerScheduleWithRunLoop(
-        manager_obj,
-        runloop,
-        crate::event_tap::kCFRunLoopDefaultMode,
-    );
-    *m = manager_obj;
-    log_debug!("[device] plug/unplug monitor started.");
+            // Register attach and removal separately so the event direction is known (a matching
+            // event right after a removal is a BLE reconnect; if debounced it forces a full
+            // rebuild, see LAST_PROCESSED_REMOVAL and schedule_recheck).
+            let matching_cb: Option<
+                unsafe extern "C" fn(*mut c_void, i32, *mut c_void, *mut c_void),
+            > = Some(
+                device_matching_callback
+                    as unsafe extern "C" fn(*mut c_void, i32, *mut c_void, *mut c_void),
+            );
+            let removal_cb: Option<
+                unsafe extern "C" fn(*mut c_void, i32, *mut c_void, *mut c_void),
+            > = Some(
+                device_removal_callback
+                    as unsafe extern "C" fn(*mut c_void, i32, *mut c_void, *mut c_void),
+            );
+            IOHIDManagerRegisterDeviceMatchingCallback(
+                manager_obj,
+                matching_cb,
+                std::ptr::null_mut(),
+            );
+            IOHIDManagerRegisterDeviceRemovalCallback(
+                manager_obj,
+                removal_cb,
+                std::ptr::null_mut(),
+            );
+            monitor.manager = manager_obj;
+            schedule_plug_monitor(&mut monitor, runloop);
+            log_debug!("[device] plug/unplug monitor started.");
+        }
+    }
     // Drop the manager lock first: a submit may spawn the lane thread, and this lock guards the
     // monitor object, not the request queue.
-    drop(m);
+    drop(monitor);
     // The monitor is the app's first device entry point: ask the lane for the initial enumeration
     // here so the snapshot is warm before the settings page and the first attribution need it.
     submit(LaneRequest::EnsureEnumerated);
@@ -2884,6 +2961,37 @@ mod lane_harness {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A restarted tap brings a new RunLoop, and IOKit aborts ("Schedule failed") when a manager
+    /// that is still scheduled is scheduled again. The move must therefore be an explicit
+    /// unschedule followed by a schedule; only a first start may create, and a duplicate start on
+    /// the same loop must be left alone. The 2026-12-11 crash report is this rule being violated.
+    #[test]
+    fn a_restarted_tap_never_reschedules_a_scheduled_plug_monitor() {
+        let loop_a = 0xA as crate::event_tap::CFRunLoopRef;
+        let loop_b = 0xB as crate::event_tap::CFRunLoopRef;
+        let none: crate::event_tap::CFRunLoopRef = std::ptr::null_mut();
+        assert_eq!(
+            plug_schedule_plan(false, none, loop_a),
+            PlugSchedule::Create,
+            "the first start creates and schedules"
+        );
+        assert_eq!(
+            plug_schedule_plan(true, loop_a, loop_a),
+            PlugSchedule::Keep,
+            "a duplicate start on the same loop must not reschedule"
+        );
+        assert_eq!(
+            plug_schedule_plan(true, loop_a, loop_b),
+            PlugSchedule::Move,
+            "a new tap run loop must unschedule the old one first"
+        );
+        assert_eq!(
+            plug_schedule_plan(true, none, loop_b),
+            PlugSchedule::Move,
+            "a manager with no recorded loop can only be scheduled, never kept"
+        );
+    }
 
     // TLV helper: tag, len, payload.
     fn tlv(tag: u8, payload: &[u8]) -> Vec<u8> {
