@@ -828,3 +828,7 @@ Gate: `scripts/gate.sh --offline` -> 75 (INCOMPLETE), six headless tiers PASSED.
 - **归档录制脚本仍把受 Git 跟踪的配置直接交给 `--config-file`**（font-native-typography 代码审查 round 1，LOW，**延后**：归档工具，非现行录制链路）。`docs/videos/promo/tools/v6/record_overlay.sh` 与 `docs/videos/promo/tools/v5/record_demo_scene.sh` 仍直接传 `docs/videos/promo/assets/*/config.toml`；本轮的默认值迁移会在启动时把样本里的 15/15/0.3/0.3 改写成 13/13/0.0/0.0 并写回，导致工作树出现意外差异，录制观感也和样本写明的字号不再一致。现行链路（`tools/promo-video/record_features.sh`、`record_keybindings.sh`）已在同一次改动里改为每次录制复制到临时文件，并把样本固定到新默认值。
   **为什么延后：** 这两个脚本是已发布视频（v5-demo、v6-overlay）的归档录制工具，不属于当前录制链路；改动它们要么改写归档样本的观感，要么给迁移加一个仅开发用的开关，两者都超出本次“只改浮窗默认值”的范围。
   **重新审视的触发条件：** 需要重录 v5-demo / v6-overlay 时；或下一次改动录制工具、或配置迁移机制（`migrate_card_text_style`）时。
+
+- **`bt-power.py` 的 `--settle` 只有语义断言，没有时长断言**（bt-power-helper 代码审查 round 1/3，2026-12-12，MEDIUM，**延后**：测试仪器精度）。`scripts/bt-power.py` 的 `--settle` 与确认上限（`CONFIRM_TIMEOUT`）现在在帮助、头部注释和实现三处一致，"请求未被确认"也会以 exit 1 失败（`BT_POWER_STUB_IGNORE` + `BT_POWER_STUB_TIMEOUT` 用例覆盖）。未断言的是"确认之后确实等待了 N 秒"：真实的 `time.sleep` 需要一个可注入的时钟才能在 M1 离线断言，否则就是一条 flaky 的计时测试。
+  **为什么延后：** 缺的是计时断言而不是行为本身；M1 里真实计时不可靠，而为此在“会关掉蓝牙”的工具上再加一个时钟注入开关，等于给打扰类工具多开一个可被误用的缝。
+  **重新审视的触发条件：** 下一次改动 `scripts/bt-power.py` 的等待语义（`--settle`、`CONFIRM_TIMEOUT`）；或某个消费者要求 `--settle` 精确到秒时。
