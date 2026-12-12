@@ -257,7 +257,7 @@ measured values); raise any that do not.
 | P3-2 | About page uses the product name as its title; version appears once, as the page subtitle | `settings/page_builder.rs:1784–1808` |
 | P3-3 | Sentence-length row labels move their parenthetical to the caption line (e.g. the clipboard "delete after paste" row) | `settings/page_builder.rs`, `locales/*.toml` |
 | P3-4 | Device dropdown shows a short display name; VID/PID moves to the caption | `settings/page_builder.rs`, `mouse/device.rs` |
-| P3-5 | Overlay text roles: card title and app name scale with `layout.card_text_size`; footer uses `fonts.status_bar_size` directly; the card `13…20pt` clamp applies after scaling; every caption row's line height ≤ 1/3 of its card; derived radii follow the effective card radius | `theme.rs`, `overlay/cards.rs` |
+| P3-5 | Overlay text roles: card title and app name scale with `layout.card_text_size`; footer uses `fonts.status_bar_size` directly; the title's `13…20pt` and the app name's `12…20pt` clamps apply after scaling; every caption row's line height ≤ 1/3 of its card; derived radii follow the effective card radius | `theme.rs`, `overlay/cards.rs` |
 | P3-6 | Empty states and the About subtitle use `text_muted` at the new contrast | `settings/page_builder.rs` |
 
 Each P3 item is independent and can ship on its own.

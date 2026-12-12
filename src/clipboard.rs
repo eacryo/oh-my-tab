@@ -404,8 +404,8 @@ const DETAIL_IMAGE_PREVIEW_MAX_H: f64 = 300.0;
 /// The mock's `.code-line` grid: a 26px line-number gutter, a 6px gap, then the code.
 const DETAIL_CODE_GUTTER_W: f64 = 26.0;
 const DETAIL_CODE_GUTTER_GAP: f64 = 6.0;
-/// The right-aligned line numbers: mono 11.5px (the mock's `.code-line` font size).
-const DETAIL_GUTTER_FONT: f64 = 11.5;
+/// The right-aligned line numbers: mono 12px, matching the code text's CJK-floor size.
+const DETAIL_GUTTER_FONT: f64 = 12.0;
 /// Space the gutter keeps from the first code glyph, on the mock's `.ln { padding-right: 4px }`.
 const DETAIL_CODE_GUTTER_PAD: f64 = 4.0;
 // The gutter's ink on the mock is rgba(48,48,56,.36) over a light material. This panel draws its

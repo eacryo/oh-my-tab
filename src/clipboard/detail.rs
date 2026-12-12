@@ -167,11 +167,11 @@ pub(super) unsafe fn add_detail_text(
     let _: () = msg_send![tv, setSelectable: true];
     let _: () = msg_send![tv, setDrawsBackground: false];
     // Plain detail text uses FONT_CONTROL; code uses the monospaced FONT_CONTROL for stable
-    // columns/breaks. The mock sets 13px/1.75 plain and 11.5px/1.7 mono; this panel keeps the
-    // shared reading size (the 14/12 scale step) and takes the mock's line-height ratio for
-    // plain text below, so the density matches while its type stays on the app's scale.
+    // columns/breaks. The mock sets 13px/1.75 plain and 11.5px/1.7 mono, but 11.5 is below the
+    // style document's 12pt CJK floor (code snippets carry Chinese comments too), so both roles
+    // keep the shared reading size and only the mock's line-height ratio survives.
     let font: *mut AnyObject = if is_code {
-        msg_send![class!(NSFont), monospacedSystemFontOfSize: 11.5f64, weight: crate::theme::FONT_WEIGHT_REGULAR]
+        msg_send![class!(NSFont), monospacedSystemFontOfSize: 12.0f64, weight: crate::theme::FONT_WEIGHT_REGULAR]
     } else {
         msg_send![class!(NSFont), systemFontOfSize: 13.0f64]
     };

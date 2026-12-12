@@ -926,11 +926,14 @@ pub(crate) fn text_scale(input: &ThemeInput) -> f64 {
 }
 
 pub(crate) fn card_title_font_size(input: &ThemeInput) -> f64 {
-    overlay_text_size_for(input.title_font_size, input.card_text_size)
+    overlay_text_size_for(input.title_font_size, input.card_text_size, 13.0)
 }
 
 pub(crate) fn card_app_name_font_size(input: &ThemeInput) -> f64 {
-    overlay_text_size_for(input.app_name_font_size, input.card_text_size)
+    // 12 rather than the shared 13: the app-name base is 10pt, so at the shipped 13pt card text
+    // size it computes 10.83 and a 13pt floor would render it at the title's own size, collapsing
+    // the two-line hierarchy. 12 is the style document's CJK floor (design-style §4).
+    overlay_text_size_for(input.app_name_font_size, input.card_text_size, 12.0)
 }
 
 /// Bottom title-bar text size, exposed through the switcher settings page.
@@ -967,7 +970,7 @@ fn status_bar_text_size_for(configured_size: f64) -> f64 {
     }
 }
 
-fn overlay_text_size_for(base_size: f64, card_text_size: f64) -> f64 {
+fn overlay_text_size_for(base_size: f64, card_text_size: f64, min_size: f64) -> f64 {
     let base_size = if base_size.is_finite() && base_size > 0.0 {
         base_size
     } else {
@@ -978,7 +981,7 @@ fn overlay_text_size_for(base_size: f64, card_text_size: f64) -> f64 {
     } else {
         CARD_TEXT_BASE_SIZE
     };
-    (base_size * card_text_size / CARD_TEXT_BASE_SIZE).clamp(13.0, 20.0)
+    (base_size * card_text_size / CARD_TEXT_BASE_SIZE).clamp(min_size, 20.0)
 }
 
 /// The corner-safe inset for a control in the footer band's trailing corner.
@@ -2798,16 +2801,16 @@ mod tests {
         input.status_bar_font_size = 15.0;
 
         assert_eq!(card_w(), 140.0);
-        // 110pt icon + 4 + 4.5 + title line (15 * 1.2) + 2 + app-name line (13 * 1.35) + 4:
+        // 110pt icon + 4 + 4.5 + title line (15 * 1.2) + 2 + app-name line (12.5 * 1.35) + 4:
         // the caption lines are the *clamped* card font sizes, not the configured ones.
-        assert_eq!(card_h(&input), 160.05);
+        assert_eq!(card_h(&input), 159.375);
         // Footer text 15 -> 36pt status bar, minus the card viewport's 8pt bottom inset, floor 36.
         assert_eq!(status_bar_text_size(&input), 15.0);
         assert_eq!(footer_band_h(&input), 36.0);
         // The title scales with the card text size: 12 * 15 / 12, inside the 13..=20 clamp.
         assert_eq!(card_title_font_size(&input), 15.0);
-        // The app name scales the same way but the clamp lifts it: 10 * 15 / 12 = 12.5 -> 13.
-        assert_eq!(card_app_name_font_size(&input), 13.0);
+        // The app name scales the same way with its own 12pt floor: 10 * 15 / 12 = 12.5.
+        assert_eq!(card_app_name_font_size(&input), 12.5);
 
         // And the same values through the transition entry point, which is what the callers use:
         // its snapshot must agree with a snapshot built by hand from the same fields.
@@ -2999,13 +3002,12 @@ mod tests {
         let other_mode = colors_from(&base, false).icon_text;
         assert_eq!(other_mode, colors_from(&base, false).icon_text);
     }
-    /// A snapshot whose footer band exists, at the shipped typography the pre-migration tests
-    /// measured through the global.
+    /// A snapshot whose footer band exists, at the typography the pre-migration tests measured
+    /// through the global (the old 15pt pair; the shipped default is 13pt regular now).
     ///
-    /// The shipped config is a 15pt card text size and a 15pt footer text (a 36pt band): the base
-    /// 12pt faces come out as 12 * 15 / 12 = 15 for the title and 10 * 15 / 12 = 12.5, clamped to
-    /// 13, for the app name. `CONFIG`'s built-in defaults are exactly those values, and the
-    /// before/after baseline test below pins the resulting card height.
+    /// The base 12pt faces come out as 12 * 15 / 12 = 15 for the title and 10 * 15 / 12 = 12.5,
+    /// with the app name's own 12pt floor, for the app name. The before/after baseline test below
+    /// pins the resulting card height.
     pub(crate) fn band_present_input() -> ThemeInput {
         let mut input = fixed_input();
         input.card_text_size = 15.0;
@@ -3909,12 +3911,18 @@ mod tests {
 
     #[test]
     fn overlay_roles_share_the_multiplier_and_clamp_the_result() {
-        assert_eq!(overlay_text_size_for(12.0, 15.0), 15.0);
-        assert_eq!(overlay_text_size_for(10.0, 15.0), 13.0);
-        assert_eq!(overlay_text_size_for(30.0, 15.0), 20.0);
-        assert_eq!(overlay_text_size_for(10.0, 25.0), 20.0);
-        assert_eq!(overlay_text_size_for(10.0, 5.0), 13.0);
-        assert_eq!(overlay_text_size_for(f64::NAN, f64::NAN), 13.0);
+        // Card title: the 13pt floor.
+        assert_eq!(overlay_text_size_for(12.0, 15.0, 13.0), 15.0);
+        assert_eq!(overlay_text_size_for(12.0, 13.0, 13.0), 13.0);
+        assert_eq!(overlay_text_size_for(30.0, 15.0, 13.0), 20.0);
+        assert_eq!(overlay_text_size_for(12.0, 5.0, 13.0), 13.0);
+        assert_eq!(overlay_text_size_for(f64::NAN, f64::NAN, 13.0), 13.0);
+        // Card app name: the 12pt floor, so at the 13pt default it stays below the title instead
+        // of being lifted to the same size.
+        assert_eq!(overlay_text_size_for(10.0, 15.0, 12.0), 12.5);
+        assert_eq!(overlay_text_size_for(10.0, 13.0, 12.0), 12.0);
+        assert_eq!(overlay_text_size_for(10.0, 25.0, 12.0), 20.0);
+        assert_eq!(overlay_text_size_for(10.0, 5.0, 12.0), 12.0);
     }
 
     #[test]

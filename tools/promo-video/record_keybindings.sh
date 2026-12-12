@@ -41,7 +41,23 @@ restore_finder_prefs() {
 
 recording_started=0
 restored=0
+config_copy=""
+app_pid=""
+launch_attempted=0
 cleanup() {
+  # The demo instance reads this path and may still be running when the script aborts; deleting it
+  # would break a later reload (or let a settings write recreate it). Keep it and say where it is.
+  if [ -n "$config_copy" ]; then
+    if [ -n "$app_pid" ] && kill -0 "$app_pid" 2>/dev/null; then
+      echo "[record] config copy kept for pid $app_pid: $config_copy" >&2
+    elif [ "$launch_attempted" = "1" ] && [ -z "$app_pid" ]; then
+      # A launch was attempted but its pid was never confirmed: keep the copy rather than break a
+      # possibly running instance.
+      echo "[record] launch attempted, pid unconfirmed; keeping config copy: $config_copy" >&2
+    else
+      rm -f "$config_copy"
+    fi
+  fi
   restore_finder_prefs
   if [ "$backdrop_pid" != "0" ]; then
     kill "$backdrop_pid" >/dev/null 2>&1 || true
@@ -143,11 +159,21 @@ if [ -f "$log_path" ]; then
 fi
 
 echo "[record] launching dev build with the v6 key-binding config"
-restart_out="$(cd "$ROOT" && scripts/dev-restart.sh --no-onboarding \
-  --config-file="$ROOT/tools/promo-video/assets/v6-features/config.toml" 2>&1)"
+# The app persists config migrations back to the file it loads, so never hand it a tracked asset:
+# copy the sample per run and let the disposable copy absorb any rewrite.
+config_copy="$(mktemp -t omt-v6-keybind-config)"
+cp "$ROOT/tools/promo-video/assets/v6-features/config.toml" "$config_copy"
+launch_attempted=1
+if ! restart_out="$(cd "$ROOT" && scripts/dev-restart.sh --no-onboarding \
+  --config-file="$config_copy" 2>&1)"; then
+  echo "[record] launch failed" >&2
+  exit 1
+fi
+# Parse the pid before writing the log: if the log write itself fails, the cleanup must already know
+# whether an instance may be reading the copy.
+app_pid="$(printf '%s\n' "$restart_out" | sed -n 's/^restart ok (app pid \([0-9][0-9]*\).*/\1/p' | head -1)"
 printf '%s\n' "$restart_out" >"$scene/restart.log"
 echo "$restart_out" | grep -q "^restart ok" || { echo "$restart_out" | tail -12 >&2; exit 1; }
-app_pid="$(printf '%s\n' "$restart_out" | sed -n 's/^restart ok (app pid \([0-9][0-9]*\).*/\1/p' | head -1)"
 echo "[record] app pid=$app_pid"
 if ! grep -q 'Finder restarted' "$scene/restart.log"; then
   # Normally dev-restart has already restarted Finder for the extension. If a future change makes

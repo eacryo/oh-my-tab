@@ -214,7 +214,7 @@
 | P3-2 | About 页标题使用产品名称；版本号只出现一次，作为页面副标题 | `settings/page_builder.rs:1784–1808` |
 | P3-3 | 句子型行标签的括号内容下沉到 caption 行（如剪贴板「粘贴后删除条目」一行） | `settings/page_builder.rs`、`locales/*.toml` |
 | P3-4 | 设备下拉显示短名；VID/PID 下沉到 caption | `settings/page_builder.rs`、`mouse/device.rs` |
-| P3-5 | 浮窗文字角色：卡片标题和应用名随 `layout.card_text_size` 缩放；页脚直接使用 `fonts.status_bar_size`；卡片字号在缩放后钳制为 13…20pt；任一 caption 行的行高 ≤ 卡片高度 1/3；派生圆角跟随有效卡片圆角 | `theme.rs`、`overlay/cards.rs` |
+| P3-5 | 浮窗文字角色：卡片标题和应用名随 `layout.card_text_size` 缩放；页脚直接使用 `fonts.status_bar_size`；标题在缩放后钳制为 13…20pt、应用名为 12…20pt；任一 caption 行的行高 ≤ 卡片高度 1/3；派生圆角跟随有效卡片圆角 | `theme.rs`、`overlay/cards.rs` |
 | P3-6 | 空态与 About 副标题使用新对比度下的 `text_muted` | `settings/page_builder.rs` |
 
 每个 P3 条目互相独立，可以单独发布。

@@ -9,7 +9,7 @@ thumbnails_enabled = true
 focused_thumbnail_prewarm = true
 show_app_name_in_cards = false
 show_footer_title = true
-card_text_size = 15.0
+card_text_size = 13.0
 thumbnail_size = "auto"
 
 [colors.dark]
@@ -31,10 +31,10 @@ card_bg_sel = "FFFFFFE0"
 card_border_sel = "4B7BECC7"
 
 [fonts]
-status_bar_size = 15.0
-status_bar_weight = 0.3
+status_bar_size = 13.0
+status_bar_weight = 0.0
 title_size = 12.0
-title_weight = 0.3
+title_weight = 0.0
 app_name_size = 10.0
 app_name_weight = 0.0
 

@@ -824,3 +824,7 @@ Gate: `scripts/gate.sh --offline` -> 75 (INCOMPLETE), six headless tiers PASSED.
 - **隐藏状态变化时卡片证据来源的 Unknown 标注**（hidden-state-crash 代码审查 round 1/3，2026-12-10，MEDIUM，**延后**：诊断字段 + M2 验证）。采集缓存缺少某 pid 的 hidden 记录时，卡片仍把 `app_hidden_source` 标成 `AppKit`；行为本身按“未知不过滤”fail-open，过滤决策没有错。可见徽标的实际重绘已在 round 3 修复：`state_refresh_changed` 按窗口身份比较并触发 `overlay::rebuild_cards`，`CardSignature` 也纳入了 `app_hidden`；但“徽标像素确实变了”仍需要打开切换器的 M2 隐藏/取消隐藏场景。
   **为什么延后：** 这是诊断字段和可见 UI 的 M2 断言缺口，不是崩溃、数据丢失或过滤错误；M2 需要用户授权，且 `app_hidden_source` 的最便宜充分断言要等 M2 真正消费该字段。
   **重新审视的触发条件：** 用户授权 M2 隐藏/取消隐藏场景时；或下一次改动 `window_refresh` 的 state_refresh 发布路径、`overlay/cards.rs` 的 hidden 徽标，或 `card_state_evidence` 的 `app_hidden_source` 时。
+
+- **归档录制脚本仍把受 Git 跟踪的配置直接交给 `--config-file`**（font-native-typography 代码审查 round 1，LOW，**延后**：归档工具，非现行录制链路）。`docs/videos/promo/tools/v6/record_overlay.sh` 与 `docs/videos/promo/tools/v5/record_demo_scene.sh` 仍直接传 `docs/videos/promo/assets/*/config.toml`；本轮的默认值迁移会在启动时把样本里的 15/15/0.3/0.3 改写成 13/13/0.0/0.0 并写回，导致工作树出现意外差异，录制观感也和样本写明的字号不再一致。现行链路（`tools/promo-video/record_features.sh`、`record_keybindings.sh`）已在同一次改动里改为每次录制复制到临时文件，并把样本固定到新默认值。
+  **为什么延后：** 这两个脚本是已发布视频（v5-demo、v6-overlay）的归档录制工具，不属于当前录制链路；改动它们要么改写归档样本的观感，要么给迁移加一个仅开发用的开关，两者都超出本次“只改浮窗默认值”的范围。
+  **重新审视的触发条件：** 需要重录 v5-demo / v6-overlay 时；或下一次改动录制工具、或配置迁移机制（`migrate_card_text_style`）时。

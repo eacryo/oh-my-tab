@@ -630,7 +630,7 @@ screen width of 840pt or less, detail replaces the list. Height continues to fol
 580pt and the available screen height.
 
 To follow the V2 mock, clipboard typography has an explicit local exception: search 13pt, plain list
-text 12.5pt, code list text 11.5pt, and footer 10.5pt. These fixed roles are exceptions to the shared
+text 12.5pt, code list text 12pt, and footer 11pt. These fixed roles are exceptions to the shared
 sizes and minimum-size rule in §4. They do not change other surfaces' typography tokens or permit
 arbitrary shrinking to fit a container.
 
@@ -661,7 +661,7 @@ Shared typography uses the roles below; see §3.5.1 for the explicit clipboard V
 
 - Built-in weights use 400 / 600 / 700. Semibold is for section headers; bold is for titles.
   Explicit `fonts.*_weight` values are advanced overlay preferences and are preserved; legacy 500
-  defaults migrate to semibold.
+  defaults migrate on load (see the config migration for the exact rule).
 - Numeric readouts (slider values, counts, byte sizes) use tabular numerals so digits do not jitter.
 - Line height is font size multiplied by the ratio: 12pt × 1.35 = 16.2pt, 14pt × 1.4 = 19.6pt,
   and title size × 1.2. This rule applies only to text roles
@@ -685,19 +685,22 @@ Shared typography uses the roles below; see §3.5.1 for the explicit clipboard V
 
 The card title, card app name and footer are the only user-scalable type in the app. The two card
 caption roles share `layout.card_text_size`; the footer uses its dedicated `fonts.status_bar_size`
-setting directly.
+setting directly. The shipped default is the macOS body pair: 13pt regular for the card title and
+the footer, 12pt regular for the app name.
 
 | Role | Uses `layout.card_text_size` | Effective size |
 | --- | --- | --- |
 | Card title (`fonts.title_size`) | yes | 13…20pt after scaling |
-| Card app name (`fonts.app_name_size`) | yes | 13…20pt after scaling |
+| Card app name (`fonts.app_name_size`) | yes | 12…20pt after scaling |
 | Footer (`fonts.status_bar_size`) | no | configured 0…20pt; **0 = no footer** |
 
 - **Card captions share one multiplier.** Changing `layout.card_text_size` scales the title and app
   name together while preserving their relative sizes.
 - **The clamp applies to the result**, not to the multiplier and not to the configured base. A
   card-caption `fonts.*_size` value is a base, not a final size: with the 12pt title base the title
-  lands on `card_text_size`; the app-name base scales proportionally and both are clamped to 13…20pt.
+  lands on `card_text_size`; the app-name base scales proportionally. The title is clamped to
+  13…20pt and the app name to 12…20pt, so at the shipped 13pt default the app name stays below the
+  title instead of being lifted to the same size.
 - **The footer is independent.** Its size is `fonts.status_bar_size` after the 0…20pt
   validation clamp; card-caption scaling does not change it. The settings row is a **bottom title-bar
   text size** slider with nine discrete stops — 0 plus 13…20pt: 0 hides the footer band

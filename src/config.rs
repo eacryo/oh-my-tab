@@ -1636,7 +1636,9 @@ impl Default for Layout {
             focused_thumbnail_prewarm: true,
             show_app_name_in_cards: false,
             show_footer_title: true,
-            card_text_size: 15.0,
+            // 13pt is the macOS body size, and the closest match to the system switcher's
+            // labels; see docs/design-style-en.md §4.1.
+            card_text_size: 13.0,
             thumbnail_size: "auto".into(),
         }
     }
@@ -1697,13 +1699,15 @@ impl ThemeColors {
 
 impl Default for Fonts {
     fn default() -> Self {
-        // Built-in overlay typography follows the documented 400/600/700 ladder. Explicit
-        // config values remain advanced user overrides; legacy default weights migrate on load.
+        // Built-in overlay typography follows the documented 400/600/700 ladder, and the shipped
+        // default is the macOS-native pair: 13pt regular for the card captions and the footer.
+        // Explicit config values remain advanced user overrides; legacy default weights migrate on
+        // load.
         Fonts {
-            status_bar_size: 15.0,
-            status_bar_weight: crate::theme::FONT_WEIGHT_SEMIBOLD,
+            status_bar_size: 13.0,
+            status_bar_weight: crate::theme::FONT_WEIGHT_REGULAR,
             title_size: 12.0,
-            title_weight: crate::theme::FONT_WEIGHT_SEMIBOLD,
+            title_weight: crate::theme::FONT_WEIGHT_REGULAR,
             app_name_size: 10.0,
             app_name_weight: crate::theme::FONT_WEIGHT_REGULAR,
         }
@@ -3445,6 +3449,24 @@ impl Config {
             f.status_bar_weight = crate::theme::FONT_WEIGHT_SEMIBOLD;
             changed = true;
         }
+        // The previous shipped default was 15pt semibold for both the card captions and the footer.
+        // Those values are stored explicitly, so changing the defaults alone would leave every
+        // existing config on the old pair; migrate only the exact old-default combination (after
+        // the legacy weight migration above). A config that changed any one of the four values
+        // keeps its typography untouched -- we cannot tell an explicit choice of exactly the old
+        // defaults from an untouched file, and that is the one case this accepts.
+        let layout = &mut self.layout;
+        if layout.card_text_size == 15.0
+            && self.fonts.status_bar_size == 15.0
+            && self.fonts.title_weight == crate::theme::FONT_WEIGHT_SEMIBOLD
+            && self.fonts.status_bar_weight == crate::theme::FONT_WEIGHT_SEMIBOLD
+        {
+            layout.card_text_size = 13.0;
+            self.fonts.status_bar_size = 13.0;
+            self.fonts.title_weight = crate::theme::FONT_WEIGHT_REGULAR;
+            self.fonts.status_bar_weight = crate::theme::FONT_WEIGHT_REGULAR;
+            changed = true;
+        }
         // Colors migrate per theme section: each section's pair independently and
         // exactly matches the old dark (dddddd/888888) or old light (1a1a1a/333333)
         // defaults before being rewritten to its new same-family pair (D1/57 alpha).
@@ -4140,10 +4162,10 @@ mod tests {
     fn defaults_validate_clean() {
         let cfg = Config::default();
         assert_eq!(cfg.clipboard.shortcut, "option+v");
-        assert_eq!(cfg.fonts.title_weight, crate::theme::FONT_WEIGHT_SEMIBOLD);
+        assert_eq!(cfg.fonts.title_weight, crate::theme::FONT_WEIGHT_REGULAR);
         assert_eq!(
             cfg.fonts.status_bar_weight,
-            crate::theme::FONT_WEIGHT_SEMIBOLD
+            crate::theme::FONT_WEIGHT_REGULAR
         );
         assert_err_count(&cfg, 0);
         assert!(!cfg.windows.show_minimized);
@@ -4845,10 +4867,16 @@ hide_frontmost_on_icon_click = true
     }
 
     #[test]
-    fn switcher_text_defaults_to_fifteen_points() {
+    fn switcher_text_defaults_to_the_native_pair() {
+        // 13pt regular is the macOS body size and the system switcher's label size.
         let cfg = Config::default();
-        assert_eq!(cfg.layout.card_text_size, 15.0);
-        assert_eq!(cfg.fonts.status_bar_size, 15.0);
+        assert_eq!(cfg.layout.card_text_size, 13.0);
+        assert_eq!(cfg.fonts.status_bar_size, 13.0);
+        assert_eq!(cfg.fonts.title_weight, crate::theme::FONT_WEIGHT_REGULAR);
+        assert_eq!(
+            cfg.fonts.status_bar_weight,
+            crate::theme::FONT_WEIGHT_REGULAR
+        );
     }
 
     #[test]
@@ -5454,6 +5482,59 @@ hide_frontmost_on_icon_click = true
             crate::theme::FONT_WEIGHT_SEMIBOLD
         );
         assert!(!cfg.migrate_card_text_style());
+    }
+
+    #[test]
+    fn the_old_default_overlay_typography_migrates_to_the_native_pair() {
+        let mut cfg = Config::default();
+        // The shipped-until-now pair: 15pt captions and footer, both semibold.
+        cfg.layout.card_text_size = 15.0;
+        cfg.fonts.status_bar_size = 15.0;
+        cfg.fonts.title_weight = crate::theme::FONT_WEIGHT_SEMIBOLD;
+        cfg.fonts.status_bar_weight = crate::theme::FONT_WEIGHT_SEMIBOLD;
+        assert!(cfg.migrate_card_text_style());
+        assert_eq!(cfg.layout.card_text_size, 13.0);
+        assert_eq!(cfg.fonts.status_bar_size, 13.0);
+        assert_eq!(cfg.fonts.title_weight, crate::theme::FONT_WEIGHT_REGULAR);
+        assert_eq!(
+            cfg.fonts.status_bar_weight,
+            crate::theme::FONT_WEIGHT_REGULAR
+        );
+        // Idempotent: the new pair no longer matches the old combination.
+        assert!(!cfg.migrate_card_text_style());
+    }
+
+    #[test]
+    fn a_customized_size_keeps_its_typography() {
+        let mut cfg = Config::default();
+        // One value away from the old defaults means the user touched the typography, so the
+        // whole group stays exactly as stored.
+        cfg.layout.card_text_size = 16.0;
+        cfg.fonts.status_bar_size = 15.0;
+        cfg.fonts.title_weight = crate::theme::FONT_WEIGHT_SEMIBOLD;
+        cfg.fonts.status_bar_weight = crate::theme::FONT_WEIGHT_SEMIBOLD;
+        assert!(!cfg.migrate_card_text_style());
+        assert_eq!(cfg.layout.card_text_size, 16.0);
+        assert_eq!(cfg.fonts.status_bar_size, 15.0);
+        assert_eq!(cfg.fonts.title_weight, crate::theme::FONT_WEIGHT_SEMIBOLD);
+        assert_eq!(
+            cfg.fonts.status_bar_weight,
+            crate::theme::FONT_WEIGHT_SEMIBOLD
+        );
+    }
+
+    #[test]
+    fn a_legacy_medium_weight_still_reaches_the_native_pair() {
+        // 0.23 was the old default weight; the legacy migration turns it into semibold, and the
+        // old-default combination then migrates as a whole (the sizes were the old defaults too).
+        let mut cfg = Config::default();
+        cfg.layout.card_text_size = 15.0;
+        cfg.fonts.status_bar_size = 15.0;
+        cfg.fonts.title_weight = 0.23;
+        cfg.fonts.status_bar_weight = 0.23;
+        assert!(cfg.migrate_card_text_style());
+        assert_eq!(cfg.layout.card_text_size, 13.0);
+        assert_eq!(cfg.fonts.title_weight, crate::theme::FONT_WEIGHT_REGULAR);
     }
 
     #[test]
