@@ -109,6 +109,31 @@ fn disabled_cursor_target() -> *mut AnyObject {
         .0
 }
 
+/// Whether `view` still carries `area` in its tracking areas.
+///
+/// The registry holds bare pointers, and a view's tracking areas can be rebuilt behind our back:
+/// `OhMyTabHtmlActionButton`'s `updateTrackingAreas` recreates its hover zone from the live bounds on
+/// every geometry change (a page scroll calls it). The view then releases the area this registry
+/// names, and messaging it traps (2026-12-11 EXC_BAD_ACCESS in `removeTrackingArea:`). Only a
+/// pointer comparison is safe here: the candidate may already be dead.
+unsafe fn view_still_has_area(view: *mut AnyObject, area: *mut AnyObject) -> bool {
+    if view.is_null() || area.is_null() {
+        return false;
+    }
+    let areas: *mut AnyObject = objc2::msg_send![view, trackingAreas];
+    if areas.is_null() {
+        return false;
+    }
+    let count: usize = objc2::msg_send![areas, count];
+    for index in 0..count {
+        let candidate: *mut AnyObject = objc2::msg_send![areas, objectAtIndex: index as isize];
+        if candidate == area {
+            return true;
+        }
+    }
+    false
+}
+
 /// Shared disabled-setting hint behavior.
 pub(super) struct SettingsTooltip;
 
@@ -120,8 +145,14 @@ impl SettingsTooltip {
         let key = view as usize;
         if disabled {
             let mut areas = DISABLED_TRACKING_AREAS.lock().unwrap();
-            if areas.contains_key(&key) {
-                return;
+            if let Some(existing) = areas.get(&key).copied() {
+                if view_still_has_area(view, existing as *mut AnyObject) {
+                    return;
+                }
+                // The view lost that area without us, or this address now belongs to a new view:
+                // either way the stored pointer is dead. Drop it and install a fresh area instead
+                // of trusting an address the registry can no longer prove.
+                areas.remove(&key);
             }
             let bounds: NSRect = objc2::msg_send![view, bounds];
             let user_info: *mut AnyObject = objc2::msg_send![
@@ -140,7 +171,12 @@ impl SettingsTooltip {
             crate::ffi::release_obj(area);
             areas.insert(key, area as usize);
         } else if let Some(area) = DISABLED_TRACKING_AREAS.lock().unwrap().remove(&key) {
-            let _: () = objc2::msg_send![view, removeTrackingArea: area as *mut AnyObject];
+            // The view may already have dropped the area (see `view_still_has_area`). Removing it
+            // again through AppKit would message freed memory; dropping the registry entry is the
+            // only part of this call that is still ours to do.
+            if view_still_has_area(view, area as *mut AnyObject) {
+                let _: () = objc2::msg_send![view, removeTrackingArea: area as *mut AnyObject];
+            }
             let cursor: *mut AnyObject = objc2::msg_send![objc2::class!(NSCursor), arrowCursor];
             let _: () = objc2::msg_send![cursor, set];
         }
@@ -408,5 +444,30 @@ mod shared_toast_wiring_tests {
                 "{reason} must be shown as a refusal: {branch}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tracking_registry_contract_tests {
+    /// The disabled-hint area is one of several tracking areas a settings view can carry: the styled
+    /// action button rebuilds its own hover zone on every geometry change (a page scroll calls
+    /// `updateTrackingAreas`). The view can therefore release the area this registry names, so both
+    /// directions must verify the area is still attached before trusting the address -- messaging a
+    /// detached, freed area is the 2026-12-11 EXC_BAD_ACCESS in `removeTrackingArea:`.
+    #[test]
+    fn the_disabled_hint_only_messages_areas_the_view_still_carries() {
+        let source = include_str!("tooltip.rs");
+        assert!(
+            source.contains("unsafe fn view_still_has_area("),
+            "the liveness check must exist"
+        );
+        assert!(
+            source.contains("if view_still_has_area(view, area as *mut AnyObject)"),
+            "removing a hint area must check that the view still carries it"
+        );
+        assert!(
+            source.contains("if view_still_has_area(view, existing as *mut AnyObject)"),
+            "a registry entry that the view no longer carries must be replaced, not trusted"
+        );
     }
 }
