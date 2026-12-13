@@ -845,3 +845,19 @@ Gate: `scripts/gate.sh --offline` -> 75 (INCOMPLETE), six headless tiers PASSED.
 - **分组标题烟测在前景色已提供时仍要求 textColor 可读**（settings-type-native 代码审查 round 3，LOW，**延后**：测试仪器健壮性）。即使属性字符串已带可用前景色，检查仍先要求控件 `textColor` 非空且可转 sRGB，否则失败；仅通过属性设置颜色的合法标题会被误拒。应先确定实际生效的颜色，再只转换该颜色。
   **为什么延后：** 生产路径显式设置 `textColor`，当前不会触发；属于烟测对未来写入方式的假设过窄。
   **重新审视的触发条件：** 下一次改动 `add_header` 的颜色写入或该烟测，或出现只以属性设置颜色的标题时。
+
+- **e2e 的插拔断言只覆盖"回调送达"，不覆盖"lane 已完成重建"**（plug-monitor-lifecycle 代码审查 round 2，2026-12-13，MEDIUM，**延后**：测试仪器精度）。计数在 `device_change_callback_inner` 里递增，状态帧由 lane、监视器状态变更和 tap 启停发布，所以一帧能证明"回调到达 app"，不能证明"这次事件对应的重建已经处理完"。要证明后者需要在 lane 的批次结构里再加一个"已处理"计数并随批次发布。原故障（搬家后完全没有任何设备事件）用"送达"即可证伪，因此本轮不扩。
+  **为什么延后：** 增加的是断言强度而不是产品行为；改动会动到 lane 的批次结构，而本轮已经改了线程生命周期与发布路径，再叠加难以验证。
+  **重新审视的触发条件：** 下一次改动 `lane_loop`/`run_batch` 的批次结构时；或需要断言"重连后分设备配置已重新应用"时。
+
+- **e2e 的插拔计数是全局的，没有绑定到具体设备**（plug-monitor-lifecycle 代码审查 round 2，2026-12-13，MEDIUM，**延后**）。回调里的 `sender` 目前没有解析成 VID:PID，要做就得在回调路径上读设备属性——那正是这条 PR 想避免的延迟来源。场景用"pid 与 seq 作用域内删除计数递增"排除误判：监听死了就一个删除都不会有。
+  **为什么延后：** 会把属性读取放到投递路径上；最小充分断言已经能在原缺陷上失败。
+  **重新审视的触发条件：** 下一次改动 `device_change_callback_inner` 或 `device_instance_tag`；或需要断言"某一台设备重连后配置恢复"时。
+
+- **启动枚举与回调交错、快速拔插后的快照收敛没有场景覆盖**（plug-monitor-lifecycle 代码审查 round 2，2026-12-13，MEDIUM，**延后**：需要真机与毫秒级事件）。去抖（500ms）与延迟复查（700ms）有单测，但"启动枚举与回调交错"和"快速拔插后快照仍收敛到正确设备集"需要能稳定制造毫秒级插拔的手段，当前 e2e 做不到。
+  **为什么延后：** 属于额外覆盖而非回归断言；现有 M2 场景只证明"重启后事件仍到达"。
+  **重新审视的触发条件：** 有可编程的 HID 注入手段时；或下一次改动去抖/延迟复查逻辑时。
+
+- **完整并行测试套件偶发两条剪贴板 keychain 测试失败**（plug-monitor-lifecycle 期间发现，2026-12-13，LOW，**延后**：既有 flake，成因未定）。`clipboard::model::tests::a_new_payload_replaces_the_old_one_and_reclaims_it` 与 `our_own_writeback_keeps_the_rich_payload_and_only_moves_the_entry` 在完整并行套件里偶发以 `the test session can store a payload`（`src/clipboard/model.rs`）失败。实测：单跑通过、`--test-threads=1` 通过、`cargo test --lib clipboard::` 通过、完整并行 3 次里失败 1 次；把当轮改动 stash 回 master 跑一次通过（样本只有 1 次）。判断是并行负载下的 keychain 时序问题，与本轮改动无关。
+  **为什么延后：** 失败点不在本次改动范围，且成因需要单独调查（keychain 会话/ACL 与测试并行的时序），不属于这条 PR 的回归。
+  **重新审视的触发条件：** 门禁因这两条测试再次变红时；或改动 `clipboard::model` 的测试会话/keychain 辅助时，补一条能稳定复现的用例（如串行化这两条或隔离其 keychain 会话）。

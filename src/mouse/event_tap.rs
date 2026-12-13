@@ -54,6 +54,17 @@ pub(crate) fn tap_generation() -> u64 {
     TAP_GENERATION.load(Ordering::SeqCst)
 }
 
+/// Set only when this generation passed its final admission check and is about to run. "The port
+/// was stored" is not enough: a thread can store it and then bail out, and every publisher (lane,
+/// monitor state, tap) reads this one flag so the state file cannot report a tap that never ran.
+static TAP_ADMITTED: AtomicBool = AtomicBool::new(false);
+
+/// Whether a tap is admitted and not stopping. The e2e state reports it, because "the tap really
+/// stopped and started again" is the precondition an assertion about a restart needs.
+pub(crate) fn tap_is_running() -> bool {
+    TAP_ADMITTED.load(Ordering::SeqCst) && !STOP_REQUESTED.load(Ordering::SeqCst)
+}
+
 /// Escape's virtual keycode.
 pub(crate) const VK_ESCAPE: u16 = 53;
 /// kCGKeyboardEventKeycode.
@@ -442,6 +453,62 @@ pub(crate) fn tap_running() -> bool {
     }
 }
 
+/// Re-read the stop request from inside the run loop on its first pass.
+///
+/// `CFRunLoopStop()` is a no-op on a loop that is not running yet, so a stop issued between the last
+/// admission check and `CFRunLoopRun()` would be lost and the thread would block in a loop the
+/// stopper believes is gone. This one-shot timer fires on the first pass, where a stop is effective.
+unsafe fn arm_stop_check_on_entry() -> bool {
+    extern "C" fn on_entry(
+        timer: crate::event_tap::CFRunLoopTimerRef,
+        _info: *mut std::ffi::c_void,
+    ) {
+        // A C callback: a panic here would abort the process, so the whole body stays inside the
+        // guard like every other callback in this tree.
+        crate::callback_guard::void("stop_check_on_entry", || unsafe {
+            if STOP_REQUESTED.load(std::sync::atomic::Ordering::SeqCst) {
+                // A stop that landed before the loop started: consume it here, where it is effective.
+                event_tap::CFRunLoopStop(event_tap::CFRunLoopGetCurrent());
+            } else {
+                // Admission is published from inside the loop's first pass, not before it: a
+                // generation whose entry check is missing must never look like a running tap.
+                TAP_ADMITTED.store(true, std::sync::atomic::Ordering::SeqCst);
+                crate::e2e_state::publish_device_state();
+            }
+            event_tap::CFRunLoopTimerInvalidate(timer);
+        });
+    }
+
+    let context = crate::event_tap::CFRunLoopTimerContext {
+        version: 0,
+        info: std::ptr::null_mut(),
+        retain: None,
+        release: None,
+        copy_description: None,
+    };
+    let timer = event_tap::CFRunLoopTimerCreate(
+        std::ptr::null_mut(),
+        0.0, // fire on the next pass
+        0.0, // one shot
+        0,
+        0,
+        Some(on_entry),
+        &context as *const crate::event_tap::CFRunLoopTimerContext as *mut std::ffi::c_void,
+    );
+    if timer.is_null() {
+        return false;
+    }
+    event_tap::CFRunLoopAddTimer(
+        event_tap::CFRunLoopGetCurrent(),
+        timer,
+        event_tap::kCFRunLoopDefaultMode,
+    );
+    // The run loop holds its own reference from here; the create reference is ours to release, or
+    // every tap generation would leak one timer object.
+    crate::ffi::CFRelease(timer as *const std::ffi::c_void);
+    true
+}
+
 /// Stop the mouse event thread at runtime: set the cancel flag + CFRunLoopStop, the thread
 /// exits naturally. Idempotent: no-op when not running. Called by settings.rs when the
 /// "Enable mouse control" switch is turned off.
@@ -449,6 +516,7 @@ pub(crate) fn stop() {
     // Set the flag first, then stop the RunLoop: during the retry window the thread sees the
     // flag on wake-up (no RunLoop involved yet).
     STOP_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
+    TAP_ADMITTED.store(false, std::sync::atomic::Ordering::SeqCst);
     let control = tap_control().lock().unwrap();
     unsafe {
         // Disable the HID tap synchronously first, ensuring the next physical click cannot enter
@@ -460,6 +528,9 @@ pub(crate) fn stop() {
             event_tap::CFRunLoopStop(rl);
         }
     }
+    drop(control);
+    // The tap is stopping; the device state has to say so even though the lane may never run again.
+    crate::e2e_state::publish_device_state();
 }
 
 /// Start the mouse event listener thread. Called by main.rs / settings.rs when mouse control
@@ -540,8 +611,9 @@ pub(crate) fn start() -> thread::JoinHandle<()> {
 
         // Device plug/unplug monitor: event-driven registry rebuild on Bluetooth disconnect/
         // reconnect (avoids the stale-client attribution failure that breaks scroll direction
-        // / profile matching). Callbacks run on this same thread, safe.
-        device::start_plug_monitor(rl);
+        // / profile matching). It runs on its own long-lived thread, started here and then
+        // independent of this tap generation; callbacks never run on this thread.
+        device::start_plug_monitor();
 
         // Store the RunLoop for stop(); re-check the stop flag after storing to close the race
         // where the flag is set between the store and the run (stop() either reads Some and
@@ -560,8 +632,20 @@ pub(crate) fn start() -> thread::JoinHandle<()> {
             && crate::mouse::tap_wanted()
         {
             log_debug!("Mouse event tap started.");
-            // Block on the RunLoop until stop() fires CFRunLoopStop or the thread is killed.
-            event_tap::CFRunLoopRun();
+            // The entry check owns both duties: it consumes a stop that landed before the loop ran
+            // (CFRunLoopStop is a no-op on a loop that is not running yet) and it publishes the
+            // running state only from inside the loop's first pass. Without the timer the window
+            // cannot be closed, so a failed install does not enter the loop at all.
+            if arm_stop_check_on_entry() {
+                // Block on the RunLoop until stop() fires CFRunLoopStop or the thread is killed.
+                event_tap::CFRunLoopRun();
+            } else {
+                log_info!(
+                    "[mouse] could not install the tap's entry stop check; not running this generation"
+                );
+                TAP_ADMITTED.store(false, std::sync::atomic::Ordering::SeqCst);
+                crate::e2e_state::publish_device_state();
+            }
         }
         event_tap::stop_tap_watchdog(watchdog);
         smooth_transformer.shutdown();
@@ -575,6 +659,10 @@ pub(crate) fn start() -> thread::JoinHandle<()> {
                 control.run_loop = None;
             }
         }
+        // A tap that exits on its own (watchdog, permission loss) must not leave the state reporting
+        // it as running: the e2e assertion reads that field to know a restart really happened.
+        TAP_ADMITTED.store(false, std::sync::atomic::Ordering::SeqCst);
+        crate::e2e_state::publish_device_state();
         event_tap::teardown_event_tap(rl, created);
     })
 }

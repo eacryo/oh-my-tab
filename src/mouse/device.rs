@@ -22,7 +22,7 @@
 //! A miss submits one coalesced recovery request (admission in [`miss_recovery_is_due`]) and falls
 //! back to last_active (which resolves the "All Mice" profile).
 
-use crate::ffi::{make_nsstring, nsstring_to_rust, CFRelease, CFRetain};
+use crate::ffi::{make_nsstring, nsstring_to_rust, CFRelease};
 use crate::mouse::ffi::*;
 use crate::{log_debug, log_info};
 use objc2::runtime::AnyObject;
@@ -1733,6 +1733,7 @@ fn lane_loop(receiver: std::sync::mpsc::Receiver<()>) {
         // A panic here would end the lane thread and silently leave every device query unanswered;
         // contain it like any other callback boundary.
         crate::callback_guard::void("mouse_device_lane_batch", || unsafe { run_batch(pending) });
+        crate::e2e_state::publish_device_state();
         unsafe {
             let _: () = msg_send![pool, drain];
         }
@@ -2379,88 +2380,157 @@ fn skip_device_enumeration_in_smoke() -> bool {
     crate::dev_flags::any_prefix("--smoke")
 }
 
-/// The IOHIDManager and the run loop it is currently scheduled on. Created by start_plug_monitor
-/// once per process and then moved between tap generations; the manager itself is never released
-/// (releasing it would invalidate its callbacks).
-struct PlugMonitor {
-    manager: *mut c_void,
-    /// The loop `manager` is scheduled on, +1, or null before the first start. A tap restart brings
-    /// a new loop, and IOKit aborts a manager that is scheduled while still scheduled ("Schedule
-    /// failed queue: %p runLoop: %p"), so the move has to unschedule from this loop first. The
-    /// reference is ours because the loop's thread exits when the tap stops: without it the
-    /// unschedule would name a freed run loop (the 2026-12-11 crash report).
-    run_loop: crate::event_tap::CFRunLoopRef,
+/// What the device plug/unplug monitor is doing. The monitor is one long-lived thread that owns the
+/// `IOHIDManager` and the run loop it is scheduled on: it is started once, and nothing a tap restart
+/// does reaches it. `Failed` carries the reason so the next tap start can try again -- a monitor that
+/// died silently is exactly the state the 2026-12-11 "moved to the new tap run loop" fix left behind
+/// (no callbacks ever again, and only `attribution-miss` noticed).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PlugMonitorState {
+    NotStarted,
+    Starting,
+    Running,
+    Failed(String),
 }
 
-impl PlugMonitor {
-    const fn new() -> Self {
-        Self {
-            manager: std::ptr::null_mut(),
-            run_loop: std::ptr::null_mut(),
+static PLUG_MONITOR: Mutex<PlugMonitorState> = Mutex::new(PlugMonitorState::NotStarted);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlugMonitorAction {
+    Spawn,
+    Leave,
+}
+
+/// Only a monitor that is neither starting nor running may be started; a failure stays retryable.
+/// Pure, so this rule is pinned by a test rather than by the next silent failure.
+fn plug_monitor_action(state: &PlugMonitorState) -> PlugMonitorAction {
+    match state {
+        PlugMonitorState::NotStarted | PlugMonitorState::Failed(_) => PlugMonitorAction::Spawn,
+        PlugMonitorState::Starting | PlugMonitorState::Running => PlugMonitorAction::Leave,
+    }
+}
+
+/// Write the monitor state, tolerating a poisoned lock: this also runs from a Drop, and a panic
+/// that poisoned the lock must not turn into a second panic while unwinding.
+fn set_monitor_state(state: PlugMonitorState) {
+    {
+        let mut slot = match PLUG_MONITOR.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *slot = state;
+    }
+    // Publish after releasing the state lock (the publisher reads it back): a monitor that starts or
+    // fails must say so in the state file without waiting for a tap event or a lane batch.
+    crate::e2e_state::publish_device_state();
+}
+
+/// Settles the monitor state when the thread leaves, however it leaves: a panic contained by
+/// `callback_guard`, an early return, or the run loop returning. Without it a thread that died would
+/// leave `Starting`/`Running` behind and every later start would skip, which is exactly the silent
+/// failure this thread exists to remove.
+struct MonitorExitGuard {
+    /// A specific reason for this exit, if the body knows one.
+    reason: Option<String>,
+    /// Set when the process is shutting down and no state change or retry is wanted.
+    settled: bool,
+}
+
+impl Drop for MonitorExitGuard {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        let reason = self
+            .reason
+            .take()
+            .unwrap_or_else(|| "the monitor thread exited unexpectedly".to_string());
+        log_info!("[device] plug/unplug monitor stopped: {reason}");
+        set_monitor_state(PlugMonitorState::Failed(reason));
+        if !SHUTTING_DOWN.load(Ordering::SeqCst) {
+            schedule_monitor_retry();
         }
     }
+}
 
-    fn has_manager(&self) -> bool {
-        !self.manager.is_null()
+/// A failed monitor is retried on a timer as well as on the next tap start: a tap can run for days,
+/// and "retried only when the user toggles the switch" would leave the monitor dead for that whole
+/// session. Bounded, so a permanently failing environment cannot spawn threads forever.
+const MONITOR_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(10);
+const MONITOR_RETRY_LIMIT: u32 = 5;
+/// A monitor has to stay up this long before its delivery counts as "stable": the startup matching
+/// burst arrives immediately, and letting it reset the budget would make a start/die loop retry
+/// forever.
+const MONITOR_STABLE_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
+static MONITOR_RETRIES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// One pending retry at a time: rapid tap restarts must not leave several timers that all fire.
+static MONITOR_RETRY_ARMED: AtomicBool = AtomicBool::new(false);
+/// When the running monitor started, on the monotonic clock (`Instant`), so a wall-clock jump
+/// cannot change whether a delivery counts as "stable".
+static MONITOR_RUNNING_SINCE: std::sync::LazyLock<Mutex<Option<std::time::Instant>>> =
+    std::sync::LazyLock::new(|| Mutex::new(None));
+
+fn schedule_monitor_retry() {
+    if MONITOR_RETRY_ARMED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("device-plug-monitor-retry".into())
+        .spawn(|| {
+            std::thread::sleep(MONITOR_RETRY_DELAY);
+            MONITOR_RETRY_ARMED.store(false, Ordering::SeqCst);
+            // Conditions are re-checked when the retry runs, not when it is scheduled: the first
+            // start happens before the tap registers its port, so at scheduling time "the tap is
+            // not running yet" is the normal state, not a reason to give up.
+            if SHUTTING_DOWN.load(Ordering::SeqCst) {
+                return;
+            }
+            if !crate::mouse::event_tap::tap_is_running() {
+                // The next tap start retries by itself; spending a retry now would only burn budget.
+                return;
+            }
+            // The budget is spent inside the same critical section that decides to start: if the
+            // monitor recovered while this timer slept, the retry disappears without spending the
+            // budget a real failure will need later.
+            unsafe { start_plug_monitor_from_retry() };
+        });
+    if let Err(error) = spawned {
+        MONITOR_RETRY_ARMED.store(false, Ordering::SeqCst);
+        log_info!("[device] could not schedule a plug/unplug monitor retry: {error}");
     }
 }
 
-/// Wrapped Mutex with Send+Sync (same pattern as DeviceRegistry; statics need Send+Sync).
-struct ManagerMutex(Mutex<PlugMonitor>);
-unsafe impl Send for ManagerMutex {}
-unsafe impl Sync for ManagerMutex {}
-
-static MANAGER: OnceLock<ManagerMutex> = OnceLock::new();
-
-fn manager_static() -> &'static Mutex<PlugMonitor> {
-    &MANAGER
-        .get_or_init(|| ManagerMutex(Mutex::new(PlugMonitor::new())))
-        .0
+/// A delivered callback resets the retry budget, but only once the monitor has been up long enough
+/// to be considered stable.
+fn note_monitor_delivery() {
+    let since = *match MONITOR_RUNNING_SINCE.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let Some(since) = since else {
+        return;
+    };
+    if since.elapsed() >= MONITOR_STABLE_AFTER {
+        MONITOR_RETRIES.store(0, Ordering::SeqCst);
+    }
 }
 
-/// How `start_plug_monitor` reaches "the manager is scheduled on `next`".
-///
-/// IOKit aborts a manager that is scheduled while it is still scheduled, so the only safe
-/// transitions are: create and schedule, leave a manager that is already on this loop alone, and
-/// unschedule before moving to another loop. Pure, so this rule is pinned by a test instead of by
-/// the next crash report.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PlugSchedule {
-    Create,
-    Keep,
-    Move,
+fn mark_monitor_running() {
+    let mut slot = match MONITOR_RUNNING_SINCE.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    *slot = Some(std::time::Instant::now());
 }
 
-fn plug_schedule_plan(
-    has_manager: bool,
-    scheduled_on: crate::event_tap::CFRunLoopRef,
-    next: crate::event_tap::CFRunLoopRef,
-) -> PlugSchedule {
-    if !has_manager {
-        return PlugSchedule::Create;
+/// The state as the e2e state file reports it.
+pub(crate) fn plug_monitor_status() -> &'static str {
+    match &*PLUG_MONITOR.lock().unwrap() {
+        PlugMonitorState::NotStarted => "not-started",
+        PlugMonitorState::Starting => "starting",
+        PlugMonitorState::Running => "running",
+        PlugMonitorState::Failed(_) => "failed",
     }
-    // A second start on the same loop must not reschedule: IOKit treats that as a duplicate too.
-    if !scheduled_on.is_null() && scheduled_on == next {
-        return PlugSchedule::Keep;
-    }
-    PlugSchedule::Move
-}
-
-/// Put the process-wide manager on `runloop`, unscheduling from the loop it was left on.
-unsafe fn schedule_plug_monitor(
-    monitor: &mut PlugMonitor,
-    runloop: crate::event_tap::CFRunLoopRef,
-) {
-    let mode = crate::event_tap::kCFRunLoopDefaultMode;
-    if !monitor.run_loop.is_null() && monitor.run_loop != runloop {
-        // The previous tap thread has exited; our retained reference keeps the run loop object
-        // alive for this call. Skipping the unschedule is what crashed with "Schedule failed".
-        IOHIDManagerUnscheduleFromRunLoop(monitor.manager, monitor.run_loop, mode);
-        CFRelease(monitor.run_loop as *const c_void);
-    }
-    IOHIDManagerScheduleWithRunLoop(monitor.manager, runloop, mode);
-    CFRetain(runloop as *const c_void);
-    monitor.run_loop = runloop;
 }
 
 /// Plug-callback debounce: at startup IOHIDManager fires a burst of matching callbacks for
@@ -2679,9 +2749,13 @@ unsafe fn device_change_callback_inner(
         return;
     }
     *LAST_PROCESSED_REMOVAL.lock().unwrap() = is_removal;
-    // This callback runs on the mouse thread, which is also the HID tap's thread: everything slow
-    // (client rebuild, the 30ms matching settle, pointer re-apply, the settings notification) is the
-    // lane's job. Submitting is a mutex plus a try_send.
+    // A delivered callback resets the retry budget once the monitor has proven itself stable; the
+    // startup burst arrives immediately and must not count as proof.
+    note_monitor_delivery();
+    crate::e2e_state::record_plug_callback(is_removal);
+    // This callback runs on the monitor thread (device-plug-monitor), never on the tap thread:
+    // everything slow (client rebuild, the 30ms matching settle, pointer re-apply, the settings
+    // notification) is the lane's job. Submitting is a mutex plus a try_send.
     submit(LaneRequest::DeviceChanged { is_removal });
     // Also schedule a delayed recheck after processed events: the 30ms settle after a
     // rebuild can miss a just-reconnected device (async-matching race, see enumerate_locked);
@@ -2716,73 +2790,201 @@ unsafe extern "C" fn device_removal_callback(
     });
 }
 
-/// Start or take over device plug/unplug monitoring: create the IOHIDManager on first use (it then
-/// lives for the process), and schedule it on the given RunLoop -- the tap thread's, which is new
-/// with every tap restart. Callbacks then run on that thread, same as the event tap, so locking
-/// REGISTRY is safe. Matching mirrors enumeration: pointer/mouse/trackpad on the Generic Desktop
-/// page.
-pub(crate) unsafe fn start_plug_monitor(runloop: crate::event_tap::CFRunLoopRef) {
-    let monitor = manager_static();
-    let mut monitor = monitor.lock().unwrap();
-    match plug_schedule_plan(monitor.has_manager(), monitor.run_loop, runloop) {
-        PlugSchedule::Keep => {}
-        PlugSchedule::Move => {
-            schedule_plug_monitor(&mut monitor, runloop);
-            log_debug!("[device] plug/unplug monitor moved to the new tap run loop.");
-        }
-        PlugSchedule::Create => {
-            let manager_obj = IOHIDManagerCreate(std::ptr::null(), 0);
-            if manager_obj.is_null() {
-                log_info!("[device] failed to create IOHIDManager");
-                return;
-            }
-            // Matching: PrimaryUsagePage = Generic Desktop + PrimaryUsage in {Pointer, Mouse,
-            // Trackpad}, mirroring enumerate_locked's filter.
-            let page_key = make_nsstring(KEY_PRIMARY_USAGE_PAGE);
-            let page_val: *mut AnyObject =
-                msg_send![class!(NSNumber), numberWithInt: USAGE_PAGE_GENERIC_DESKTOP as i32];
-            let dict: *mut AnyObject =
-                msg_send![class!(NSDictionary), dictionaryWithObject: page_val, forKey: page_key];
-            let arr: *mut AnyObject = msg_send![class!(NSArray), arrayWithObject: dict];
-            IOHIDManagerSetDeviceMatchingMultiple(manager_obj, arr as *const c_void);
-            CFRelease(page_key as *const c_void);
+/// Ensure the device plug/unplug monitor is running. Called when a tap starts; the monitor then
+/// lives for the process, independent of the tap generation that started it. A monitor that failed
+/// is retried on the next tap start instead of staying silently dead.
+pub(crate) unsafe fn start_plug_monitor() {
+    start_plug_monitor_inner(false)
+}
 
-            // Register attach and removal separately so the event direction is known (a matching
-            // event right after a removal is a BLE reconnect; if debounced it forces a full
-            // rebuild, see LAST_PROCESSED_REMOVAL and schedule_recheck).
-            let matching_cb: Option<
-                unsafe extern "C" fn(*mut c_void, i32, *mut c_void, *mut c_void),
-            > = Some(
-                device_matching_callback
-                    as unsafe extern "C" fn(*mut c_void, i32, *mut c_void, *mut c_void),
-            );
-            let removal_cb: Option<
-                unsafe extern "C" fn(*mut c_void, i32, *mut c_void, *mut c_void),
-            > = Some(
-                device_removal_callback
-                    as unsafe extern "C" fn(*mut c_void, i32, *mut c_void, *mut c_void),
-            );
-            IOHIDManagerRegisterDeviceMatchingCallback(
-                manager_obj,
-                matching_cb,
-                std::ptr::null_mut(),
-            );
-            IOHIDManagerRegisterDeviceRemovalCallback(
-                manager_obj,
-                removal_cb,
-                std::ptr::null_mut(),
-            );
-            monitor.manager = manager_obj;
-            schedule_plug_monitor(&mut monitor, runloop);
-            log_debug!("[device] plug/unplug monitor started.");
+/// The retry path: identical, except that it may consume one retry from the budget, and it does so
+/// under the same lock that decides whether a start is needed at all. A retry that finds the monitor
+/// already running therefore costs nothing.
+unsafe fn start_plug_monitor_from_retry() {
+    start_plug_monitor_inner(true)
+}
+
+unsafe fn start_plug_monitor_inner(spend_retry: bool) {
+    // Same argv-only smoke policy as every other device-enumeration entry point: a smoke process
+    // must not create a real HID manager that then reacts to this machine's hardware.
+    if skip_device_enumeration_in_smoke() {
+        return;
+    }
+    let spawn = {
+        let mut state = match PLUG_MONITOR.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        match plug_monitor_action(&state) {
+            PlugMonitorAction::Leave => false,
+            PlugMonitorAction::Spawn => {
+                if spend_retry
+                    && MONITOR_RETRIES.fetch_add(1, Ordering::SeqCst) >= MONITOR_RETRY_LIMIT
+                {
+                    false
+                } else {
+                    if let PlugMonitorState::Failed(reason) = &*state {
+                        log_info!(
+                            "[device] retrying the plug/unplug monitor after a failure: {reason}"
+                        );
+                    }
+                    *state = PlugMonitorState::Starting;
+                    true
+                }
+            }
+        }
+    };
+    if spawn {
+        let spawned = std::thread::Builder::new()
+            .name("device-plug-monitor".into())
+            .spawn(|| {
+                crate::callback_guard::void("device_plug_monitor_thread", || unsafe {
+                    run_plug_monitor_thread();
+                });
+            });
+        if let Err(error) = spawned {
+            log_info!("[device] could not start the plug/unplug monitor: {error}");
+            set_monitor_state(PlugMonitorState::Failed(format!(
+                "the monitor thread could not start: {error}"
+            )));
+            schedule_monitor_retry();
         }
     }
-    // Drop the manager lock first: a submit may spawn the lane thread, and this lock guards the
-    // monitor object, not the request queue.
-    drop(monitor);
     // The monitor is the app's first device entry point: ask the lane for the initial enumeration
     // here so the snapshot is warm before the settings page and the first attribution need it.
     submit(LaneRequest::EnsureEnumerated);
+}
+
+/// Owns the pool and the manager for the thread's lifetime. Drop runs on this thread -- the only
+/// one allowed to unschedule -- so a panic during initialization, an early return and a normal exit
+/// all release what was created instead of leaking it into the next generation.
+/// A CoreFoundation reference this code owns: released when it goes out of scope, however that
+/// happens. Used for short-lived keys built during monitor initialization.
+struct CfOwned(*mut AnyObject);
+
+impl Drop for CfOwned {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { CFRelease(self.0 as *const c_void) };
+        }
+    }
+}
+
+struct MonitorResources {
+    pool: *mut AnyObject,
+    manager: *mut c_void,
+}
+
+impl MonitorResources {
+    unsafe fn new() -> Self {
+        Self {
+            pool: msg_send![class!(NSAutoreleasePool), new],
+            manager: std::ptr::null_mut(),
+        }
+    }
+
+    unsafe fn drain_pool(&mut self) {
+        if !self.pool.is_null() {
+            let _: () = msg_send![self.pool, drain];
+            self.pool = std::ptr::null_mut();
+        }
+    }
+}
+
+impl Drop for MonitorResources {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.manager.is_null() {
+                IOHIDManagerUnscheduleFromRunLoop(
+                    self.manager,
+                    crate::event_tap::CFRunLoopGetCurrent(),
+                    crate::event_tap::kCFRunLoopDefaultMode,
+                );
+                CFRelease(self.manager as *const c_void);
+                self.manager = std::ptr::null_mut();
+            }
+            self.drain_pool();
+        }
+    }
+}
+
+/// The monitor's own thread. Everything here runs on this run loop's own thread: the manager is
+/// created, scheduled and (if the loop ever returns) unscheduled here, so no CoreFoundation call
+/// crosses threads and the manager is never moved -- the two failure modes of the previous
+/// implementation, the "Schedule failed" abort and the monitor that silently stops delivering.
+unsafe fn run_plug_monitor_thread() {
+    let mut exit = MonitorExitGuard {
+        reason: None,
+        settled: false,
+    };
+    crate::performance::set_current_thread_qos(crate::performance::ThreadQos::Utility);
+    // Initialization below creates autoreleased NSNumber/NSDictionary/NSArray objects. The guard
+    // owns the pool and the manager, so every exit path (including a panic inside this body) releases
+    // them on this thread.
+    let mut resources = MonitorResources::new();
+
+    let manager_obj = IOHIDManagerCreate(std::ptr::null(), 0);
+    if manager_obj.is_null() {
+        log_info!("[device] failed to create IOHIDManager");
+        exit.reason = Some("IOHIDManagerCreate returned null".into());
+        return;
+    }
+    resources.manager = manager_obj;
+
+    // Matching: PrimaryUsagePage = Generic Desktop + PrimaryUsage in {Pointer, Mouse, Trackpad},
+    // mirroring enumerate_locked's filter.
+    // A guard, not a bare pointer: a panic between creating this string and releasing it would leak
+    // it past the manager/pool cleanup.
+    let page_key = CfOwned(make_nsstring(KEY_PRIMARY_USAGE_PAGE));
+    let page_val: *mut AnyObject =
+        msg_send![class!(NSNumber), numberWithInt: USAGE_PAGE_GENERIC_DESKTOP as i32];
+    let dict: *mut AnyObject =
+        msg_send![class!(NSDictionary), dictionaryWithObject: page_val, forKey: page_key.0];
+    let arr: *mut AnyObject = msg_send![class!(NSArray), arrayWithObject: dict];
+    IOHIDManagerSetDeviceMatchingMultiple(manager_obj, arr as *const c_void);
+
+    // Register attach and removal separately so the event direction is known (a matching event
+    // right after a removal is a BLE reconnect; if debounced it forces a full rebuild, see
+    // LAST_PROCESSED_REMOVAL and schedule_recheck).
+    let matching_cb: Option<unsafe extern "C" fn(*mut c_void, i32, *mut c_void, *mut c_void)> =
+        Some(
+            device_matching_callback
+                as unsafe extern "C" fn(*mut c_void, i32, *mut c_void, *mut c_void),
+        );
+    let removal_cb: Option<unsafe extern "C" fn(*mut c_void, i32, *mut c_void, *mut c_void)> = Some(
+        device_removal_callback as unsafe extern "C" fn(*mut c_void, i32, *mut c_void, *mut c_void),
+    );
+    IOHIDManagerRegisterDeviceMatchingCallback(manager_obj, matching_cb, std::ptr::null_mut());
+    IOHIDManagerRegisterDeviceRemovalCallback(manager_obj, removal_cb, std::ptr::null_mut());
+
+    let runloop = crate::event_tap::CFRunLoopGetCurrent();
+    IOHIDManagerScheduleWithRunLoop(
+        manager_obj,
+        runloop,
+        crate::event_tap::kCFRunLoopDefaultMode,
+    );
+    mark_monitor_running();
+    set_monitor_state(PlugMonitorState::Running);
+    log_debug!("[device] plug/unplug monitor started on its own run loop.");
+    resources.drain_pool();
+
+    crate::event_tap::CFRunLoopRun();
+
+    // The loop returned: the process is exiting, or something stopped it. The guard unschedules and
+    // releases the manager on this thread; the state is left retryable so a later tap start (or the
+    // retry timer) installs a fresh monitor instead of keeping a dead one.
+    {
+        let mut slot = match MONITOR_RUNNING_SINCE.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *slot = None;
+    }
+    if SHUTTING_DOWN.load(Ordering::SeqCst) {
+        exit.settled = true;
+    } else {
+        exit.reason = Some("the monitor's run loop returned".into());
+    }
 }
 
 /// Find the device that produced a CGEvent.
@@ -2962,34 +3164,115 @@ mod lane_harness {
 mod tests {
     use super::*;
 
-    /// A restarted tap brings a new RunLoop, and IOKit aborts ("Schedule failed") when a manager
-    /// that is still scheduled is scheduled again. The move must therefore be an explicit
-    /// unschedule followed by a schedule; only a first start may create, and a duplicate start on
-    /// the same loop must be left alone. The 2026-12-11 crash report is this rule being violated.
+    /// However the monitor thread leaves -- a contained panic, an early return, the run loop
+    /// returning -- the state must become a *retryable* failure. A thread that died silently while
+    /// the state said `Starting` or `Running` would make every later start skip, which is the
+    /// failure mode this thread exists to remove. One test, so the shared static is not mutated by
+    /// two test threads at once.
     #[test]
-    fn a_restarted_tap_never_reschedules_a_scheduled_plug_monitor() {
-        let loop_a = 0xA as crate::event_tap::CFRunLoopRef;
-        let loop_b = 0xB as crate::event_tap::CFRunLoopRef;
-        let none: crate::event_tap::CFRunLoopRef = std::ptr::null_mut();
+    fn the_exit_guard_settles_the_monitor_state() {
+        set_monitor_state(PlugMonitorState::Starting);
+        {
+            let _guard = MonitorExitGuard {
+                reason: None,
+                settled: false,
+            };
+        }
+        match &*PLUG_MONITOR.lock().unwrap() {
+            PlugMonitorState::Failed(reason) => assert!(
+                reason.contains("unexpectedly"),
+                "an exit with no stated reason must say so, got {reason}"
+            ),
+            other => panic!("an unexpected exit left {other:?}, not a retryable failure"),
+        }
+
+        set_monitor_state(PlugMonitorState::Running);
+        {
+            let _guard = MonitorExitGuard {
+                reason: None,
+                settled: true,
+            };
+        }
         assert_eq!(
-            plug_schedule_plan(false, none, loop_a),
-            PlugSchedule::Create,
-            "the first start creates and schedules"
+            *PLUG_MONITOR.lock().unwrap(),
+            PlugMonitorState::Running,
+            "a shutdown exit must not report a failure"
+        );
+        set_monitor_state(PlugMonitorState::NotStarted);
+    }
+
+    /// The retry budget may only reset once the monitor has proven stable: the startup matching
+    /// burst arrives immediately, and letting it reset the budget would make a start/die loop retry
+    /// forever. One test, so the shared atomics are not raced by two test threads.
+    #[test]
+    fn only_a_stable_monitor_resets_the_retry_budget() {
+        let set_since = |age: Option<std::time::Duration>| {
+            *MONITOR_RUNNING_SINCE.lock().unwrap() = age.map(|age| {
+                std::time::Instant::now()
+                    .checked_sub(age)
+                    .expect("the monotonic clock can look back")
+            });
+        };
+
+        // Never ran (or already exited): a delivery says nothing about stability.
+        MONITOR_RETRIES.store(2, Ordering::SeqCst);
+        set_since(None);
+        note_monitor_delivery();
+        assert_eq!(
+            MONITOR_RETRIES.load(Ordering::SeqCst),
+            2,
+            "no start time, no reset"
+        );
+
+        // Just started: the startup burst must not reset it.
+        set_since(Some(std::time::Duration::from_secs(0)));
+        note_monitor_delivery();
+        assert_eq!(
+            MONITOR_RETRIES.load(Ordering::SeqCst),
+            2,
+            "a fresh monitor is not stable yet"
+        );
+
+        // Up for longer than the stable window: a delivery is proof of health.
+        set_since(Some(
+            MONITOR_STABLE_AFTER + std::time::Duration::from_millis(1),
+        ));
+        note_monitor_delivery();
+        assert_eq!(
+            MONITOR_RETRIES.load(Ordering::SeqCst),
+            0,
+            "a stable monitor resets the budget"
+        );
+
+        set_since(None);
+        MONITOR_RETRIES.store(0, Ordering::SeqCst);
+    }
+
+    /// The monitor is one thread for the whole process, so a second start -- every tap restart is
+    /// one -- must not spawn another, and a failed monitor must stay retryable. That pair is the
+    /// whole rule: the previous implementation instead moved the manager between run loops, which
+    /// aborted ("Schedule failed") and, once fixed, left a monitor that delivered nothing.
+    #[test]
+    fn only_a_monitor_that_is_not_running_is_started() {
+        assert_eq!(
+            plug_monitor_action(&PlugMonitorState::NotStarted),
+            PlugMonitorAction::Spawn,
+            "the first start spawns the monitor thread"
         );
         assert_eq!(
-            plug_schedule_plan(true, loop_a, loop_a),
-            PlugSchedule::Keep,
-            "a duplicate start on the same loop must not reschedule"
+            plug_monitor_action(&PlugMonitorState::Starting),
+            PlugMonitorAction::Leave,
+            "a start already in progress must not spawn a second thread"
         );
         assert_eq!(
-            plug_schedule_plan(true, loop_a, loop_b),
-            PlugSchedule::Move,
-            "a new tap run loop must unschedule the old one first"
+            plug_monitor_action(&PlugMonitorState::Running),
+            PlugMonitorAction::Leave,
+            "a tap restart must leave a running monitor alone"
         );
         assert_eq!(
-            plug_schedule_plan(true, none, loop_b),
-            PlugSchedule::Move,
-            "a manager with no recorded loop can only be scheduled, never kept"
+            plug_monitor_action(&PlugMonitorState::Failed("the run loop returned".into())),
+            PlugMonitorAction::Spawn,
+            "a failed monitor is retried, not kept dead"
         );
     }
 

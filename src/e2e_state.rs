@@ -533,6 +533,116 @@ pub(crate) fn set_space_transition(in_transition: bool, deadline_unix_ms: u64) {
     }
 }
 
+// --- device plug/unplug facts ---------------------------------------------------------------------
+//
+// These counters are produced by the monitor thread and the device lane, not by the main thread, and
+// they have to advance while the settings window is closed, the tap is stopped and no input arrives.
+// The main snapshot cannot carry them (it borrows AppState and is main-thread only), so they are
+// published beside it, through the same tmp+rename rule, as `<path>.devices`.
+
+static PLUG_MATCHING: AtomicU64 = AtomicU64::new(0);
+static PLUG_REMOVAL: AtomicU64 = AtomicU64::new(0);
+static DEVICE_SEQ: AtomicU64 = AtomicU64::new(0);
+/// What the last published device frame said. Compared before publishing so an unchanged frame is
+/// not rewritten; a struct rather than a five-tuple, which clippy rightly calls unreadable.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DeviceFrame {
+    matching: u64,
+    removal: u64,
+    generation: u64,
+    running: bool,
+    monitor: &'static str,
+}
+
+static DEVICES_PUBLISHED: std::sync::LazyLock<Mutex<DeviceFrame>> =
+    std::sync::LazyLock::new(|| {
+        Mutex::new(DeviceFrame {
+            matching: 0,
+            removal: 0,
+            generation: 0,
+            running: false,
+            monitor: "not-started",
+        })
+    });
+
+/// Count one delivered plug/unplug callback. Called from the monitor thread.
+pub(crate) fn record_plug_callback(is_removal: bool) {
+    if !is_enabled() {
+        return;
+    }
+    if is_removal {
+        PLUG_REMOVAL.fetch_add(1, Ordering::Relaxed);
+    } else {
+        PLUG_MATCHING.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Publish the device counters and the tap/monitor state. The counters are **delivery** counts: they
+/// say a callback reached the app, which is exactly what the regression lost, but they do not say the
+/// device lane finished the rebuild for it. Called from the lane after a batch, from monitor state
+/// changes and from the tap admission/teardown points, because a stopped tap may never run the lane
+/// again. Skipped when nothing moved.
+static DEVICE_PUBLISH_LOCK: Mutex<()> = Mutex::new(());
+
+pub(crate) fn publish_device_state() {
+    let Some(path) = state_path() else {
+        return;
+    };
+    // One writer at a time, and the dedupe key is updated only after the rename succeeded: the
+    // sample, the sequence number, the temp file and the replacement have to be one transaction, or
+    // an older frame can land after a newer one and a failed write can never be retried.
+    let _writer = match DEVICE_PUBLISH_LOCK.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let matching = PLUG_MATCHING.load(Ordering::Relaxed);
+    let removal = PLUG_REMOVAL.load(Ordering::Relaxed);
+    let generation = crate::mouse::event_tap::tap_generation();
+    let running = crate::mouse::event_tap::tap_is_running();
+    let monitor = crate::mouse::device::plug_monitor_status();
+    {
+        let published = match DEVICES_PUBLISHED.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let frame = DeviceFrame {
+            matching,
+            removal,
+            generation,
+            running,
+            monitor,
+        };
+        if *published == frame {
+            return;
+        }
+    }
+    let seq = DEVICE_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+    let body = format!(
+        "{{\"seq\": {seq}, \"pid\": {}, \"tap_generation\": {generation}, \"tap_running\": {running}, \"matching\": {matching}, \"removal\": {removal}, \"monitor\": {}}}\n",
+        std::process::id(),
+        json_string(monitor),
+    );
+    let devices = PathBuf::from(format!("{}.devices", path.display()));
+    let tmp = PathBuf::from(format!("{}.devices.tmp", path.display()));
+    if std::fs::write(&tmp, body).is_err() {
+        return;
+    }
+    if std::fs::rename(&tmp, &devices).is_err() {
+        return;
+    }
+    let mut published = match DEVICES_PUBLISHED.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    *published = DeviceFrame {
+        matching,
+        removal,
+        generation,
+        running,
+        monitor,
+    };
+}
+
 /// Records one snapshot. Main thread only (it borrows AppState internally).
 pub(crate) fn record(event: &str) {
     write(event, None);

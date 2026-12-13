@@ -18,7 +18,7 @@ keyboard at all.
 Usage:
   scripts/bt-power.py status [--json]
   scripts/bt-power.py off    --yes [--force] [--settle=SECONDS] [--dry-run] [--devices-json=PATH]
-  scripts/bt-power.py on     [--settle=SECONDS] [--dry-run]
+  scripts/bt-power.py on     [--settle=SECONDS] [--dry-run] [--always-issue]
   scripts/bt-power.py cycle  --yes [--force] [--settle=SECONDS] [--dry-run] [--devices-json=PATH]
 
   --yes            consent to disconnecting every Bluetooth device (required by off and cycle)
@@ -336,7 +336,7 @@ def power_on(backend, args):
         warn("no IOBluetooth power API here; nothing was switched")
         return EXIT_INCOMPLETE
 
-    if backend.state() == 1:
+    if backend.state() == 1 and not args.always_issue:
         print("Bluetooth is already on")
         return EXIT_OK
 
@@ -453,6 +453,12 @@ def main(argv):
     parser.add_argument("--dry-run", action="store_true", help="print the plan and change nothing")
     parser.add_argument("--devices-json", default=None,
                         help="read the device list from this file (dry run or test backend only)")
+    parser.add_argument(
+        "--always-issue",
+        action="store_true",
+        help="on only: send the power-on request even if the controller already reads on, for a "
+        "switch-off whose confirmation timed out and may land late",
+    )
     parser.add_argument("--json", action="store_true", help="status only: print one JSON object")
     args = parser.parse_args(argv)
 

@@ -286,6 +286,15 @@ else
 fi
 
 reset_stub
+run on --always-issue --settle=0 >/dev/null 2>&1
+code=$?
+if [ "$code" -eq 0 ] && [ "$(calls)" = "set 1" ]; then
+    pass "on --always-issue re-sends the request even when the controller reads on"
+else
+    fail "on --always-issue did not re-send the request (exit $code, calls $(calls))"
+fi
+
+reset_stub
 out=$(run on --dry-run 2>&1)
 code=$?
 if [ "$code" -eq 0 ] && [ "$(call_count)" -eq 0 ]; then
