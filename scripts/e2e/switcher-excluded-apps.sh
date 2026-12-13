@@ -357,6 +357,15 @@ def cua(tool, args):
         return None
 
 
+def launched_pid(reply, fallback):
+    """The pid that actually runs now: the launch reply's, not the snapshot's possibly stale one."""
+    if isinstance(reply, dict):
+        pid = reply.get("pid")
+        if isinstance(pid, int) and pid > 0:
+            return pid
+    return fallback
+
+
 def frontmost_pid():
     reply = cua("list_apps", {})
     if not isinstance(reply, dict):
@@ -412,31 +421,33 @@ if other is not None:
     check(parked is not None, "parking on the other application succeeded", "launch_app failed")
     # `launch_app` leaves the target in the background (the driver's own contract), so a launch cannot
     # be the focus change this phase needs: ask for that exact pid to be brought forward.
+    other_pid = launched_pid(parked, other["pid"])
     check(
-        cua("bring_to_front", {"pid": other["pid"]}) is not None,
+        cua("bring_to_front", {"pid": other_pid}) is not None,
         "the other application could be brought to the front",
         "bring_to_front failed",
     )
     check(
-        wait_frontmost(other["pid"]),
+        wait_frontmost(other_pid),
         "the other application is frontmost before the target is focused",
-        f"frontmost={frontmost_pid()} expected={other['pid']}",
+        f"frontmost={frontmost_pid()} expected={other_pid}",
     )
     latest = wait_frame(lambda s: True, deadline=2.0) or snapshot
     seq_before = latest.get("seq") or seq_before
 launched = cua("launch_app", {"bundle_id": target["bundle"]})
 check(launched is not None, "focusing the excluded application succeeded", "launch_app failed")
 if launched is not None:
+    target_now = launched_pid(launched, target_pid)
     check(
-        cua("bring_to_front", {"pid": target_pid}) is not None,
+        cua("bring_to_front", {"pid": target_now}) is not None,
         "the excluded application could be brought to the front",
         "bring_to_front failed",
     )
 if launched is not None:
     check(
-        wait_frontmost(target_pid),
+        wait_frontmost(target_now),
         "the excluded application is frontmost",
-        f"frontmost={frontmost_pid()} expected={target_pid}",
+        f"frontmost={frontmost_pid()} expected={target_now}",
     )
     directed = wait_frame(
         lambda s: (s.get("seq") or 0) > seq_before
@@ -463,13 +474,14 @@ if other is not None:
     activated = cua("launch_app", {"bundle_id": other["bundle"]})
     check(activated is not None, "activating the other application succeeded", "launch_app failed")
     if activated is not None:
+        other_now = launched_pid(activated, other["pid"])
         check(
-            cua("bring_to_front", {"pid": other["pid"]}) is not None,
+            cua("bring_to_front", {"pid": other_now}) is not None,
             "the other application could be brought to the front before the chord",
             "bring_to_front failed",
         )
     check(
-        wait_frontmost(other["pid"]),
+        wait_frontmost(other_now),
         "the other application is frontmost before the chord",
         f"frontmost={frontmost_pid()} expected={other['pid']}",
     )
