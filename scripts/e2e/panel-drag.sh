@@ -304,7 +304,13 @@ echo "  gesture in desktop pixels: from (${from_x},${from_y}) by (${delta_x},${d
 # The panel measures its travel from each EVENT's own position (see `drag_event_screen_point`), so
 # a gesture delivered faster than the app drains its queue still lands where it was aimed; the
 # pacing here only keeps the path a realistic one.
-cua drag "{\"scope\": \"desktop\", \"from_x\": $from_x, \"from_y\": $from_y, \"to_x\": $to_x, \"to_y\": $to_y, \"duration_ms\": 1000, \"steps\": 30, \"delivery_mode\": \"background\"}" >/dev/null
+# A driver-level refusal means no input was delivered at all, so no assertion was exercised: that is
+# NOT RUN, not a failed drag. It happens while the person is using the pointer, which is exactly when
+# this scenario must not claim the product broke.
+if ! drag_reply="$(cua drag "{\"scope\": \"desktop\", \"from_x\": $from_x, \"from_y\": $from_y, \"to_x\": $to_x, \"to_y\": $to_y, \"duration_ms\": 1000, \"steps\": 30, \"delivery_mode\": \"background\"}" 2>&1)"; then
+    echo "NOT RUN: the drag could not be delivered (${drag_reply#cua-driver drag failed: })"
+    exit 0
+fi
 
 # The WindowServer is read through a poll, not once: the gesture's release applies a cursor correction after
 # the last drag step, so a single read can catch the window one correction short (observed: 100pt of a
