@@ -690,6 +690,10 @@ Gate: `scripts/gate.sh --offline` -> 75 (INCOMPLETE), six headless tiers PASSED.
   **重新审视的触发条件：** 下一次改动鼠标设备 lane 或 tap 生命周期，或收到「切换开关后重连鼠标，配置不再生效」的报告时处理，并补一条重启后重连的断言。
   **回归与修复（2026-12-11）：** 上面这次「重新调度到新 RunLoop」本身违反 IOKit 的约定：对一个仍被调度的 manager 再次调用 `IOHIDManagerScheduleWithRunLoop` 会以内部断言 `Schedule failed queue: %p runLoop: %p` abort（2026-12-11 12:38 的崩溃报告，鼠标控制关→开即可复现）。现在 `start_plug_monitor` 记录 manager 当前所在的 RunLoop 并自己持有一份引用（+1：tap 线程退出后循环对象只由这份引用保活），换循环前先 `IOHIDManagerUnscheduleFromRunLoop`，再调度到新循环；同一循环上的重复启动直接跳过（IOKit 同样不接受重复调度）。决策抽成纯函数 `plug_schedule_plan`，由 `a_restarted_tap_never_reschedules_a_scheduled_plug_monitor` 钉住；跨线程「旧循环所在线程已退出后再 unschedule」的行为已在独立 IOKit 探针里验证。真机重连的 M2 验证仍然缺（需要真实设备）。
 
+  **M2 实测（2026-12-13，PR #12 合并后）：** 崩溃已修——连续三代 tap 重启不再 abort；但**搬家之后监听不再投递设备事件**，所以本条目并未闭环。新进程里设备关/开分别产生 `reason=plug-removal` / `reason=plug-matching`；做一次「鼠标控制」关→开之后再关/开设备，两者都没有，只有 `reason=attribution-miss` 兜底。报告者在自己的机器上复现到：首次 miss 在 17:24:54（devices=0），设备直到 17:25:07 才被恢复重试重新枚举出来（devices=1），这 13 秒里的事件解析不到设备、per-device 配置没有生效；在用期间 `misses_total` 从 12 涨到 34。
+  **根因判断：** `IOHIDManagerUnscheduleFromRunLoop` 是在新的 tap 线程上、对一个所属线程已经退出的 run loop 调用的，而 CFRunLoop 的调度不是跨线程安全的（只有 `CFRunLoopStop`/`WakeUp` 可以），于是 manager 既不处于已调度状态、也不投递事件。
+  **后续：** 崩溃修复已随 PR #12 合并；事件投递的修复（监听挪到独立长驻线程，或每代 tap 重建 manager）与对应的 M2 断言由维护者接手。复现可以脚本化：`scripts/bt-power.py cycle --yes`，然后看 `~/Library/Logs/oh-my-tab/oh-my-tab.log` 里的 `[device]` 行。
+
 - **手势录制状态机仍是若干独立原子量，检查与写入之间可被取消打断**（2026-11-19，手势开关独立性审查 R3 提出，MEDIUM——**延后**）。`recording.rs` 的 `STAGE`、`OWNING_BUTTON`、`OWNING_GENERATION`、`SESSION` 各是一个原子；`on_press` 与 `on_release` 现在会在写入后重读会话号并把结果退回 Idle（取消生效），但「重读通过 → 主线程取消 → 回调写入」这一小段仍然窗口存在，非空路径也会在发布结果前重新读会话号，理论上可能把旧笔画标成新会话的结果（消费端另有 `finished.session` 校验，实际提交会被拒绝）。
   **为什么延后：** 彻底修法是把这四个量收进一个 `Mutex` 保护的状态结构，让校验、阶段更新与结果发布在同一个临界区里完成；这是对录制路径的重构，本轮改动已经动过 tap 生命周期，再叠加会难以验证，而当前消费端校验已经把「错会话提交」挡住，剩下的窗口只影响录制面板的一个预览态。
   **重新审视的触发条件：** 下一次改动录制状态机、结果提交或录制面板刷新时，把状态收进一个受锁记录并补「取消恰好落在校验与提交之间」的交错测试。
