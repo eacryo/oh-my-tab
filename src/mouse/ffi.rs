@@ -106,6 +106,13 @@ extern "C" {
         runloop: *const c_void,
         mode: *const c_void,
     );
+    // Must precede a re-schedule onto another loop: IOKit aborts a manager that is scheduled
+    // while it is still scheduled ("Schedule failed queue: %p runLoop: %p").
+    pub(crate) fn IOHIDManagerUnscheduleFromRunLoop(
+        manager: *mut c_void,
+        runloop: *const c_void,
+        mode: *const c_void,
+    );
 }
 
 #[link(name = "IOKit", kind = "framework")]
