@@ -357,8 +357,27 @@ def cua(tool, args):
         return None
 
 
-def launched_pid(reply, fallback):
-    """The pid that actually runs now: the launch reply's, not the snapshot's possibly stale one."""
+def live_pid_for_bundle(bundle):
+    """The pid this bundle runs as right now, asked of the running applications.
+
+    A snapshot card and even a launch reply can name an older process (the person reopened the app,
+    or the system relaunched it), and `bring_to_front` on a dead pid cannot move anything.
+    """
+    reply = cua("list_apps", {})
+    if isinstance(reply, dict):
+        for app in reply.get("apps") or []:
+            if app.get("bundle_id") == bundle and app.get("running"):
+                pid = app.get("pid")
+                if isinstance(pid, int) and pid > 0:
+                    return pid
+    return None
+
+
+def launched_pid(reply, fallback, bundle=None):
+    """The pid that actually runs now: the live one for the bundle, else the reply, else the card."""
+    live = live_pid_for_bundle(bundle) if bundle else None
+    if live is not None:
+        return live
     if isinstance(reply, dict):
         pid = reply.get("pid")
         if isinstance(pid, int) and pid > 0:
@@ -421,7 +440,7 @@ if other is not None:
     check(parked is not None, "parking on the other application succeeded", "launch_app failed")
     # `launch_app` leaves the target in the background (the driver's own contract), so a launch cannot
     # be the focus change this phase needs: ask for that exact pid to be brought forward.
-    other_pid = launched_pid(parked, other["pid"])
+    other_pid = launched_pid(parked, other["pid"], other["bundle"])
     check(
         cua("bring_to_front", {"pid": other_pid}) is not None,
         "the other application could be brought to the front",
@@ -437,7 +456,7 @@ if other is not None:
 launched = cua("launch_app", {"bundle_id": target["bundle"]})
 check(launched is not None, "focusing the excluded application succeeded", "launch_app failed")
 if launched is not None:
-    target_now = launched_pid(launched, target_pid)
+    target_now = launched_pid(launched, target_pid, target["bundle"])
     check(
         cua("bring_to_front", {"pid": target_now}) is not None,
         "the excluded application could be brought to the front",
@@ -474,7 +493,7 @@ if other is not None:
     activated = cua("launch_app", {"bundle_id": other["bundle"]})
     check(activated is not None, "activating the other application succeeded", "launch_app failed")
     if activated is not None:
-        other_now = launched_pid(activated, other["pid"])
+        other_now = launched_pid(activated, other["pid"], other["bundle"])
         check(
             cua("bring_to_front", {"pid": other_now}) is not None,
             "the other application could be brought to the front before the chord",
