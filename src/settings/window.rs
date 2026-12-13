@@ -1592,6 +1592,103 @@ unsafe fn section_headings_hang_above_their_cards() -> bool {
     );
     true
 }
+/// The section headings' rendered ink and tracking.
+///
+/// The font-size whitelist cannot see either: the old defect (muted ink plus the mock's 0.44
+/// tracking) used the same 12pt semibold face and passed every size check. This reads the colour
+/// off the live label and the `NSKern` attribute off its attributed value; a value it cannot
+/// decide fails rather than passes.
+unsafe fn section_headers_carry_the_secondary_role() -> bool {
+    let pairs = match super::components::SECTION_PAIRS.lock() {
+        Ok(pairs) => pairs.clone(),
+        Err(_) => {
+            log_info!("[smoke-settings-layout] the section pair registry is already borrowed");
+            return false;
+        }
+    };
+    if pairs.is_empty() {
+        log_info!("[smoke-settings-layout] no section heading was registered to inspect");
+        return false;
+    }
+    let expected_color =
+        super::widgets::settings_text_color(super::widgets::SettingsTextRole::Secondary);
+    let Some(expected) = crate::ffi::ns_color_components(expected_color) else {
+        log_info!("[smoke-settings-layout] the secondary role colour has no sRGB components");
+        return false;
+    };
+    for (header, _) in pairs {
+        let header = header as *mut AnyObject;
+        if header.is_null() {
+            log_info!("[smoke-settings-layout] a registered section heading is gone");
+            return false;
+        }
+        let attributed: *mut AnyObject = msg_send![header, attributedStringValue];
+        if attributed.is_null() {
+            log_info!("[smoke-settings-layout] a section heading has no attributed value");
+            return false;
+        }
+        let length: usize = msg_send![attributed, length];
+        if length == 0 {
+            log_info!("[smoke-settings-layout] a section heading has no text to inspect");
+            return false;
+        }
+        // A heading is one uniform run. Mixed attributes would make a single attribute read
+        // misleading, so they are "cannot decide" (a failure), never a pass.
+        let mut range = objc2_foundation::NSRange {
+            location: 0,
+            length: 0,
+        };
+        let attributes: *mut AnyObject = msg_send![attributed,
+            attributesAtIndex: 0usize,
+            effectiveRange: &mut range as *mut objc2_foundation::NSRange];
+        if attributes.is_null() || range.location != 0 || range.length != length {
+            log_info!("[smoke-settings-layout] a section heading has mixed attributes");
+            return false;
+        }
+        let kern_value: *mut AnyObject =
+            msg_send![attributes, objectForKey: super::widgets::NSKernAttributeName];
+        let kern = if kern_value.is_null() {
+            None
+        } else {
+            Some(msg_send![kern_value, doubleValue])
+        };
+        // An attributed foreground overrides the control's textColor; when present it is the ink
+        // that actually renders, so it is what the role is compared against.
+        let foreground: *mut AnyObject =
+            msg_send![attributes, objectForKey: super::widgets::NSForegroundColorAttributeName];
+        let control_color: *mut AnyObject = msg_send![header, textColor];
+        if control_color.is_null() {
+            log_info!("[smoke-settings-layout] a section heading has no text colour");
+            return false;
+        }
+        let Some(control_ink) = crate::ffi::ns_color_components(control_color) else {
+            log_info!("[smoke-settings-layout] a section heading colour has no sRGB components");
+            return false;
+        };
+        let attributed_ink = if foreground.is_null() {
+            None
+        } else {
+            match crate::ffi::ns_color_components(foreground) {
+                Some(ink) => Some(ink),
+                None => {
+                    log_info!(
+                        "[smoke-settings-layout] a section heading foreground has no sRGB components"
+                    );
+                    return false;
+                }
+            }
+        };
+        let actual = super::widgets::rendered_header_ink(control_ink, attributed_ink);
+        if !super::widgets::section_header_style_matches(actual, expected, kern) {
+            log_info!(
+                "[smoke-settings-layout] a section heading does not carry the secondary role: colour={actual:?} kern={kern:?}"
+            );
+            return false;
+        }
+    }
+    log_info!("[smoke-settings-layout] section headings carry the secondary role");
+    true
+}
 /// Whether the expanded update card and its host sit inside the page document with the page's bottom
 /// padding, and the document covers the card's top edge (i.e. the whole card can be scrolled to).
 unsafe fn update_card_inside_document() -> bool {
@@ -2115,6 +2212,15 @@ pub(crate) fn settings_layout_smoke_runner() -> bool {
         // whether a reflow preserved it only shows on the built page.
         if !section_headings_hang_above_their_cards() {
             log_info!("[smoke-settings-layout] a section heading does not hang above its card");
+            hide_settings();
+            return false;
+        }
+        // The heading's ink and tracking are a rendered style, not a size: the old muted/0.44
+        // header passed the size whitelist, so the role is read off the live labels.
+        if !section_headers_carry_the_secondary_role() {
+            log_info!(
+                "[smoke-settings-layout] a section heading does not carry the secondary role"
+            );
             hide_settings();
             return false;
         }

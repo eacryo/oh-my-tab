@@ -109,13 +109,10 @@ mod line_height_tests {
 }
 pub(crate) const FONT_WEIGHT_REGULAR: f64 = 0.0;
 pub(crate) const FONT_WEIGHT_MEDIUM: f64 = 0.23;
-/// Settings row labels (`.setting-label` in the mock: CSS weight 520).
-///
-/// 520 sits just above SF's medium face, and at this UI's 14pt label size the semibold-leaning
-/// 0.25 drew labels visibly heavier than the rest of the row (measured stroke width 3.5-4.1px
-/// against 2.5px for the description beside them). SF medium (0.23) is the nearest face to 520
-/// that keeps the hierarchy by size and colour rather than by weight.
-pub(crate) const FONT_WEIGHT_SETTING_LABEL: f64 = 0.23;
+/// Settings row labels use the system's regular weight, like the system Settings app's rows;
+/// hierarchy comes from size and colour, not from a heavier face. The previous 0.23 (the mock's
+/// 520) read heavier than the native label beside it at the same row size.
+pub(crate) const FONT_WEIGHT_SETTING_LABEL: f64 = FONT_WEIGHT_REGULAR;
 pub(crate) const FONT_WEIGHT_SEMIBOLD: f64 = 0.3;
 /// Visual match for the page title on the native Chinese fallback face; semibold still looked too heavy.
 pub(crate) const FONT_WEIGHT_PAGE_TITLE: f64 = 0.23;

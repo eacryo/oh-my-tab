@@ -832,3 +832,11 @@ Gate: `scripts/gate.sh --offline` -> 75 (INCOMPLETE), six headless tiers PASSED.
 - **`bt-power.py` 的 `--settle` 只有语义断言，没有时长断言**（bt-power-helper 代码审查 round 1/3，2026-12-12，MEDIUM，**延后**：测试仪器精度）。`scripts/bt-power.py` 的 `--settle` 与确认上限（`CONFIRM_TIMEOUT`）现在在帮助、头部注释和实现三处一致，"请求未被确认"也会以 exit 1 失败（`BT_POWER_STUB_IGNORE` + `BT_POWER_STUB_TIMEOUT` 用例覆盖）。未断言的是"确认之后确实等待了 N 秒"：真实的 `time.sleep` 需要一个可注入的时钟才能在 M1 离线断言，否则就是一条 flaky 的计时测试。
   **为什么延后：** 缺的是计时断言而不是行为本身；M1 里真实计时不可靠，而为此在“会关掉蓝牙”的工具上再加一个时钟注入开关，等于给打扰类工具多开一个可被误用的缝。
   **重新审视的触发条件：** 下一次改动 `scripts/bt-power.py` 的等待语义（`--settle`、`CONFIRM_TIMEOUT`）；或某个消费者要求 `--settle` 精确到秒时。
+
+- **分组标题烟测的属性范围读取可能误报「混合属性」**（settings-type-native 代码审查 round 3，LOW，**延后**：测试仪器健壮性）。`section_headers_carry_the_secondary_role` 用 `attributesAtIndex:effectiveRange:` 并要求返回范围覆盖全文；Foundation 允许 `effectiveRange` 只返回连续同值范围的一部分，样式一致的标题也可能因此被判成混合属性而失败。建议改用 `longestEffectiveRange:inRange:` 并以全文为查询边界。
+  **为什么延后：** 当前所有标题都由 `add_header` 以单一属性写入，实际构建路径不会触发；这是 M2 仪器在将来样式组合下的误报风险，不影响产品行为。
+  **重新审视的触发条件：** 下一次改动分组标题的构建或该烟测，或 M2 报告「mixed attributes」但目视样式一致时。
+
+- **分组标题烟测在前景色已提供时仍要求 textColor 可读**（settings-type-native 代码审查 round 3，LOW，**延后**：测试仪器健壮性）。即使属性字符串已带可用前景色，检查仍先要求控件 `textColor` 非空且可转 sRGB，否则失败；仅通过属性设置颜色的合法标题会被误拒。应先确定实际生效的颜色，再只转换该颜色。
+  **为什么延后：** 生产路径显式设置 `textColor`，当前不会触发；属于烟测对未来写入方式的假设过窄。
+  **重新审视的触发条件：** 下一次改动 `add_header` 的颜色写入或该烟测，或出现只以属性设置颜色的标题时。

@@ -652,14 +652,15 @@ Shared typography uses the roles below; see §3.5.1 for the explicit clipboard V
 
 | Role | Size | Weight | Color | Notes |
 | --- | --- | --- | --- | --- |
-| `page-title` | 26 | 700 | primary | Settings page heading, one per page; tracking `-0.4` |
+| `page-title` | 26 | 500 | primary | Settings page heading, one per page; tracking `-0.4`. The CJK fallback measured 700 as too heavy, so the title ships the system medium face |
 | `settings-title` | 12 | 500 | muted | The settings window's title in its title bar band (the mock's `.settings-title`) |
 | `section-header` | 12 | 600 | secondary | Card group title above a card |
 | `row-label` | 14 | 400 | primary | Settings row label, list primary text |
 | `control` | 14 | 400 | primary | Select value, field text, button title, switch/row secondary value |
 | `caption` | 12 | 400 | muted | Row description, version, empty state, footnote |
 
-- Built-in weights use 400 / 600 / 700. Semibold is for section headers; bold is for titles.
+- Built-in weights use 400 / 500 / 600 / 700. Semibold is for section headers; the page title uses
+  the 500 medium face (700 read too heavy on the CJK fallback).
   Explicit `fonts.*_weight` values are advanced overlay preferences and are preserved; legacy 500
   defaults migrate on load (see the config migration for the exact rule).
 - Numeric readouts (slider values, counts, byte sizes) use tabular numerals so digits do not jitter.

@@ -857,64 +857,6 @@ pub(crate) unsafe fn set_text_field_line_height(field: *mut AnyObject, line_heig
     CFRelease(style as *const c_void);
 }
 
-/// Apply letter spacing (tracking) to a text field's rendered text, the mock's `letter-spacing`
-/// on `.section-title`. Same attributed-string approach as `set_text_field_line_height`: the
-/// field's font, colour, alignment and line-break mode are carried into the attributed value,
-/// which otherwise ignores the cell's own properties. No line-height forcing here -- callers that
-/// need it compose both helpers.
-pub(crate) unsafe fn set_text_field_kern(field: *mut AnyObject, kern: f64) {
-    if field.is_null() {
-        return;
-    }
-    let value: *mut AnyObject = msg_send![field, stringValue];
-    if value.is_null() {
-        return;
-    }
-    let length: usize = msg_send![value, length];
-    if length == 0 {
-        return;
-    }
-
-    let style: *mut AnyObject = msg_send![class!(NSMutableParagraphStyle), alloc];
-    let style: *mut AnyObject = msg_send![style, init];
-    let alignment: isize = msg_send![field, alignment];
-    let line_break_mode: isize = msg_send![field, lineBreakMode];
-    let _: () = msg_send![style, setAlignment: alignment];
-    let _: () = msg_send![style, setLineBreakMode: line_break_mode];
-
-    let attributes: *mut AnyObject = msg_send![class!(NSMutableDictionary), alloc];
-    let attributes: *mut AnyObject = msg_send![attributes, init];
-    let font: *mut AnyObject = msg_send![field, font];
-    let color: *mut AnyObject = msg_send![field, textColor];
-    let font_key = make_nsstring("NSFont");
-    let color_key = make_nsstring("NSColor");
-    let paragraph_key = make_nsstring("NSParagraphStyle");
-    let kern_key = make_nsstring("NSKern");
-    let kern_number: *mut AnyObject = msg_send![class!(NSNumber), numberWithDouble: kern];
-    if !font.is_null() {
-        let _: () = msg_send![attributes, setObject: font, forKey: font_key];
-    }
-    if !color.is_null() {
-        let _: () = msg_send![attributes, setObject: color, forKey: color_key];
-    }
-    let _: () = msg_send![attributes, setObject: style, forKey: paragraph_key];
-    if !kern_number.is_null() {
-        let _: () = msg_send![attributes, setObject: kern_number, forKey: kern_key];
-    }
-    let attributed: *mut AnyObject = msg_send![class!(NSAttributedString), alloc];
-    let attributed: *mut AnyObject =
-        msg_send![attributed, initWithString: value, attributes: attributes];
-    let _: () = msg_send![field, setAttributedStringValue: attributed];
-
-    CFRelease(font_key as *const c_void);
-    CFRelease(color_key as *const c_void);
-    CFRelease(paragraph_key as *const c_void);
-    CFRelease(kern_key as *const c_void);
-    CFRelease(attributed as *const c_void);
-    CFRelease(attributes as *const c_void);
-    CFRelease(style as *const c_void);
-}
-
 /// The line height a paragraph style forced onto a text field's attributed string, or 0.0 when
 /// the field carries none -- `set_text_field_line_height` is the only producer, and a plain field
 /// reads back a zero `maximumLineHeight`. Callers must not hardcode the token: the field's own

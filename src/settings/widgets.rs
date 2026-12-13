@@ -7,7 +7,8 @@ use objc2::runtime::Bool;
 #[link(name = "AppKit", kind = "framework")]
 extern "C" {
     pub(super) static NSFontAttributeName: *mut AnyObject;
-    static NSKernAttributeName: *mut AnyObject;
+    pub(super) static NSKernAttributeName: *mut AnyObject;
+    pub(super) static NSForegroundColorAttributeName: *mut AnyObject;
 }
 
 /// The rendered width of `text` in the shared control font, in points.
@@ -3421,11 +3422,8 @@ pub(super) const SECTION_HEADER_H: f64 = 15.0;
 /// sections and the search results' -- carries the same inset.
 pub(super) const SECTION_HEADER_X_INSET: f64 = 4.0;
 
-/// The mock's `.section-title { letter-spacing: 0.44px }`.
-const SECTION_HEADER_KERN: f64 = 0.44;
-
-/// Section header label in the mock's `.section-title` style (11pt semibold, tracked, muted);
-/// released after being added to the parent.
+/// Section header label: the style document's `section-header` role (12pt semibold, secondary,
+/// no extra tracking); released after being added to the parent.
 pub(super) unsafe fn add_header(
     parent: *mut AnyObject,
     text: &str,
@@ -3455,8 +3453,7 @@ pub(super) unsafe fn add_header(
         weight: crate::theme::FONT_WEIGHT_SEMIBOLD
     ];
     let _: () = msg_send![label, setFont: font];
-    apply_settings_text_role(label, SettingsTextRole::Muted);
-    crate::ffi::set_text_field_kern(label, SECTION_HEADER_KERN);
+    apply_settings_text_role(label, SettingsTextRole::Secondary);
     // Adaptive: stretch width with the parent, stay top-anchored (MinYMargin).
     // Vertical placement belongs to the page layout owner (no MinYMargin).
     let _: () = msg_send![label, setAutoresizingMask: 2u64];
@@ -3466,6 +3463,34 @@ pub(super) unsafe fn add_header(
     let handle = label;
     release_obj(label);
     handle
+}
+
+/// Whether a rendered section header carries the role's ink and no explicit tracking.
+///
+/// The layout smoke reads the live label's colour components and its `NSKern` attribute and hands
+/// them here; the unit tests below supply the old defect's values as counter-examples (the muted
+/// ink and the mock's 0.44 tracking), so the assertion is known to be able to fail.
+pub(crate) fn section_header_style_matches(
+    color: [f64; 4],
+    expected: [f64; 4],
+    kern: Option<f64>,
+) -> bool {
+    // One 8-bit channel: both colours resolve to sRGB, so a larger delta is a different colour
+    // rather than a rounding difference.
+    let ink = color
+        .iter()
+        .zip(expected.iter())
+        .all(|(actual, expected)| (actual - expected).abs() <= 1.0 / 255.0);
+    let tracking = kern.is_none_or(|kern| kern.abs() <= 1e-9);
+    ink && tracking
+}
+
+/// The ink that actually renders: an attributed foreground overrides the control's `textColor`.
+///
+/// The section-header smoke reads both and hands them here, so the override rule is one pure
+/// function the counter-example tests can also drive.
+pub(crate) fn rendered_header_ink(control: [f64; 4], attributed: Option<[f64; 4]>) -> [f64; 4] {
+    attributed.unwrap_or(control)
 }
 
 /// Add a page title matching the HTML redesign's large, tight heading and return its height.
@@ -4082,8 +4107,8 @@ pub(super) unsafe fn add_tall_row(
     let _: () = msg_send![label, setAlignment: -1isize]; // NSTextAlignmentNatural
     let label_color = settings_text_color(SettingsTextRole::Primary);
     let _: () = msg_send![label, setTextColor: label_color];
-    // Same weight as every other settings row title (§11 `.setting-label` = 520); the system's
-    // emphasis face made the popup rows read heavier than the switch rows beside them.
+    // Same regular weight as every other settings row title; the system's emphasis face made the
+    // popup rows read heavier than the switch rows beside them.
     let font: *mut AnyObject = msg_send![
         class!(NSFont),
         systemFontOfSize: crate::theme::FONT_CONTROL,
@@ -5267,5 +5292,39 @@ mod tests {
         ] {
             assert_eq!(sidebar_hover_fill(palette), palette.hover_bg);
         }
+    }
+    #[test]
+    fn a_section_header_must_use_the_secondary_ink_and_no_tracking() {
+        let secondary = [0.31, 0.30, 0.28, 1.0];
+        let muted = [0.42, 0.41, 0.38, 1.0];
+        assert!(super::section_header_style_matches(
+            secondary, secondary, None
+        ));
+        assert!(super::section_header_style_matches(
+            secondary,
+            secondary,
+            Some(0.0)
+        ));
+        // Counter-examples: each of the old implementation's two deviations fails on its own.
+        assert!(!super::section_header_style_matches(muted, secondary, None));
+        assert!(!super::section_header_style_matches(
+            secondary,
+            secondary,
+            Some(0.44)
+        ));
+    }
+
+    #[test]
+    fn an_attributed_foreground_overrides_the_control_ink() {
+        let secondary = [0.31, 0.30, 0.28, 1.0];
+        let muted = [0.42, 0.41, 0.38, 1.0];
+        // The control's textColor is right, but an attributed foreground is what renders; with
+        // the wrong one the header check must still fail.
+        assert_eq!(super::rendered_header_ink(secondary, Some(muted)), muted);
+        assert!(!super::section_header_style_matches(
+            super::rendered_header_ink(secondary, Some(muted)),
+            secondary,
+            None
+        ));
     }
 }
