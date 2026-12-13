@@ -46,6 +46,7 @@ restore() {
         echo "panel-edge: cannot return to $repo_dir to restore the app"
         exit 1
     }
+    cleanup_deco_config
     if ! scripts/dev-restart.sh --no-onboarding >/dev/null 2>&1; then
         echo "panel-edge: the clean relaunch FAILED; the app may still carry --panel-backdrop/--panel-outline/--panel-shadow" >&2
         [ "$status" -ne 0 ] || status=1
@@ -62,6 +63,18 @@ restore() {
     done
     exit "$status"
 }
+# The outline and shadow checks need a material the app itself strokes and that does not sample the
+# backdrop; `opaque` is both. The texture and translucency checks keep the real configuration.
+deco_config="$(mktemp -t panel-edge-deco-config).toml"
+cat >"$deco_config" <<'TOML'
+[appearance]
+panel_material = "opaque"
+
+[clipboard]
+enabled = true
+TOML
+cleanup_deco_config() { rm -f "$deco_config"; }
+
 trap restore EXIT
 trap 'exit 130' INT TERM
 
@@ -145,7 +158,17 @@ launch() {  # <label> <switches...>
     local log
     log="$(mktemp -t panel-edge-launch)"
     rm -f "$state"
-    if ! scripts/dev-restart.sh --no-onboarding --show-clipboard --e2e-state="$state" "$@" >"$log" 2>&1; then
+    # Bash 3.2 (macOS) treats an empty array as unset under `set -u`, so the config argument is added
+    # only when it exists rather than expanded unconditionally.
+    local launched=0
+    if [ -n "${LAUNCH_CONFIG:-}" ]; then
+        scripts/dev-restart.sh --no-onboarding --show-clipboard --e2e-state="$state" \
+            --config-file="$LAUNCH_CONFIG" "$@" >"$log" 2>&1 && launched=1
+    else
+        scripts/dev-restart.sh --no-onboarding --show-clipboard --e2e-state="$state" \
+            "$@" >"$log" 2>&1 && launched=1
+    fi
+    if [ "$launched" != "1" ]; then
         echo "panel-edge: dev-restart.sh failed for the $label launch:"
         tail -n 20 "$log"
         exit 1
@@ -243,6 +266,10 @@ capture() {  # <label> <yes|no>
         return 1
     fi
     read -r rect panel_w panel_h deco_outline deco_elev material padding <<<"$out"
+    if [ -n "${EXPECT_MATERIAL:-}" ] && [ "$material" != "$EXPECT_MATERIAL" ]; then
+        problem "$label: asked for material $EXPECT_MATERIAL but the launch reports $material"
+        return 1
+    fi
     before="$out"
     SHOT="$(mktemp -t "panel-edge-$label").png"
     shots+=("$SHOT")
@@ -346,6 +373,8 @@ hf_row() {  # <what>
 
 # ================= CHECK 1: the outline =================================================================
 echo "CHECK 1 -- outline: --panel-backdrop=white vs the same + --panel-outline=off"
+LAUNCH_CONFIG="$deco_config"
+EXPECT_MATERIAL=opaque
 launch "outline-on" --panel-backdrop=white
 capture "outline-on" yes || exit 1
 SHOT_ON="$SHOT"
@@ -420,6 +449,8 @@ echo
 # ================= CHECK 2: the elevation shadow ========================================================
 echo "CHECK 2 -- shadow: --panel-backdrop=white (outline on) vs the same + --panel-shadow=off"
 launch "shadow-off" --panel-backdrop=white --panel-shadow=off
+LAUNCH_CONFIG=""
+EXPECT_MATERIAL="" 
 capture "shadow-off" no || exit 1
 [ "$DECO_ELEV" = none ] || problem "check 2: --panel-shadow=off still reports panel_decorations.elevation=$DECO_ELEV"
 edge_header

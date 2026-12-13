@@ -861,3 +861,17 @@ Gate: `scripts/gate.sh --offline` -> 75 (INCOMPLETE), six headless tiers PASSED.
 - **完整并行测试套件偶发两条剪贴板 keychain 测试失败**（plug-monitor-lifecycle 期间发现，2026-12-13，LOW，**延后**：既有 flake，成因未定）。`clipboard::model::tests::a_new_payload_replaces_the_old_one_and_reclaims_it` 与 `our_own_writeback_keeps_the_rich_payload_and_only_moves_the_entry` 在完整并行套件里偶发以 `the test session can store a payload`（`src/clipboard/model.rs`）失败。实测：单跑通过、`--test-threads=1` 通过、`cargo test --lib clipboard::` 通过、完整并行 3 次里失败 1 次；把当轮改动 stash 回 master 跑一次通过（样本只有 1 次）。判断是并行负载下的 keychain 时序问题，与本轮改动无关。
   **为什么延后：** 失败点不在本次改动范围，且成因需要单独调查（keychain 会话/ACL 与测试并行的时序），不属于这条 PR 的回归。
   **重新审视的触发条件：** 门禁因这两条测试再次变红时；或改动 `clipboard::model` 的测试会话/keychain 辅助时，补一条能稳定复现的用例（如串行化这两条或隔离其 keychain 会话）。
+
+- **`finder-quick-actions.sh` 在本机整条失败，两种失败模式交替出现**（plug-monitor-lifecycle 收尾的 `--full` 全授权，2026-12-13，MEDIUM（门禁））。全量运行里报 `the window never reached its target frame`；把当前改动 stash 回 master 单跑同样报此行；再一次单跑则报 `could not establish a complete Finder baseline`。同一 HEAD 上两种模式交替，说明失败取决于 Finder 的 AX 窗口集状态，而不是被测代码。
+  **为什么不在本轮修：** 场景依赖 Finder 的真实窗口/AX 状态与注入的全局热键，本机正被其它任务频繁使用（同 #98 的 `switcher-excluded-apps`：真实用户活动与场景争前台）；把失败归因到产品需要一台空闲机器。诊断时也确认过：热键经 `global_input` 送达且 app 无 action 记录，是因为场景自己会先写 config 绑定，手工复现少了这一步，不能据此判定产品。
+  **重新审视的触发条件：** 有一台空闲机器可跑 `--full` 时；或下次改动 Finder 快捷操作（`finder_menu` / `small_window_frame`）或该场景的 baseline/wait 逻辑时。
+
+- **`panel-edge.sh` 的 outline/shadow 检查前提已过时（liquid glass 不画应用描边且是半透明的）**（2026-12-13，**已修**）。`glass.rs::install_panel_outline` 对 `liquid-glass` 直接返回 `None`：系统玻璃自带方向性边缘，应用不再叠 1pt 描边（注释写明这是为了让面板"像玻璃而不是画出来的矩形"）；同时 liquid-glass 半透明，阴影载体本来就会让面板内部一起变暗（实测 0.910 vs 1.000）。旧场景在 liquid-glass 上跑这两项，"开关不生效"与"内部不该变化"都是**仪器假设错**，不是渲染缺陷。现在这两项改用 `opaque` 材质单独启动（临时 `--config-file`，跑完删除）并在状态里断言材质确实生效；texture/translucency 两项仍用真实配置。修复后 `panel-edge` exit 0：check 1 描边对比 16.8 vs 0.0 tone units，check 2 内部 0.0 变化。
+
+- **两个 e2e 场景把 `launch_app` 当成"激活"，而驱动契约是后台启动**（2026-12-13，**已修**）。`switcher-excluded-apps.sh` 用 `cua launch_app` 之后等 `frontmost`，但 `launch_app` 明确不把目标带到前台，于是 phase 2/阶段 3 的"其他应用在前台"必然超时失败。改为在 `launch_app` 之后对确切 pid 调 `bring_to_front`（三处），场景 exit 0。
+
+- **`tab-repeat.sh` 启动的 TextEdit 未退出，污染后续场景**（2026-12-13，**已修**）。它 `launch_app` 一个 TextEdit 当后台目标窗口但不清理，于是同一轮里的 `panel-action-keys.sh` 以 `TextEdit is already running; quit it first` 失败。现在只记录并退出**本次**启动的实例（启动前已在运行的 TextEdit 不动），`panel-action-keys` 恢复通过。
+
+- **`finder-quick-actions.sh` 的最大化高度差 7pt**（2026-12-13，MEDIUM（门禁），**待查：平台约束 vs 产品 bug**）。实测 `window=52928 expected=(0.0, 33.0, 1470.0, 865.0) readings=[(0.0, 33.0, 1470.0, 858.0)]`：x/y/w 完全一致，**只有高度少 7pt**，两次读取稳定在 858，超过场景 2pt 容差。app 自己记录的目标等于它读到的 visibleFrame；macOS 27.2.1 给了 858。可能是平台对窗口 frame 的约束（菜单栏/Dock 留白或窗口最小尺寸），也可能是 app 的 `setFrame` 路径在这版系统上被裁剪。
+  **为什么未在本轮改：** 把它归因需要一次受控实验（读 `NSScreen.visibleFrame`、`constrainFrameRect:toScreen:` 与 AX frame 三者对比），而且放宽容差会掩盖真实回归——不能为了让门禁变绿而弱化断言。
+  **重新审视的触发条件：** 下次改动 Finder 快捷操作/最大化路径（`finder_menu`、`apply_snap`）时；或在一台 macOS 26 机器上跑该场景对照（若 26 上是 865 而 27 上是 858，即平台行为）。

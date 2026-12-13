@@ -410,6 +410,13 @@ seq_before = (snapshot.get("seq") or 0)
 if other is not None:
     parked = cua("launch_app", {"bundle_id": other["bundle"]})
     check(parked is not None, "parking on the other application succeeded", "launch_app failed")
+    # `launch_app` leaves the target in the background (the driver's own contract), so a launch cannot
+    # be the focus change this phase needs: ask for that exact pid to be brought forward.
+    check(
+        cua("bring_to_front", {"pid": other["pid"]}) is not None,
+        "the other application could be brought to the front",
+        "bring_to_front failed",
+    )
     check(
         wait_frontmost(other["pid"]),
         "the other application is frontmost before the target is focused",
@@ -419,6 +426,12 @@ if other is not None:
     seq_before = latest.get("seq") or seq_before
 launched = cua("launch_app", {"bundle_id": target["bundle"]})
 check(launched is not None, "focusing the excluded application succeeded", "launch_app failed")
+if launched is not None:
+    check(
+        cua("bring_to_front", {"pid": target_pid}) is not None,
+        "the excluded application could be brought to the front",
+        "bring_to_front failed",
+    )
 if launched is not None:
     check(
         wait_frontmost(target_pid),
@@ -449,6 +462,12 @@ if launched is not None:
 if other is not None:
     activated = cua("launch_app", {"bundle_id": other["bundle"]})
     check(activated is not None, "activating the other application succeeded", "launch_app failed")
+    if activated is not None:
+        check(
+            cua("bring_to_front", {"pid": other["pid"]}) is not None,
+            "the other application could be brought to the front before the chord",
+            "bring_to_front failed",
+        )
     check(
         wait_frontmost(other["pid"]),
         "the other application is frontmost before the chord",

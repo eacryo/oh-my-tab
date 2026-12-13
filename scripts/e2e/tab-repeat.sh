@@ -50,8 +50,31 @@ rm -f "$state_file" "${state_file%.json}.tmp"
 
 # 需要一个后台目标窗口,保证卡片数足够验证循环(≥3 张才会真的绕回)。
 echo "e2e: launching a background target window (TextEdit)"
-cua-driver call launch_app '{"name":"TextEdit"}' >/dev/null 2>&1 \
-    || fail "could not launch TextEdit as a target"
+# Only an instance this run starts is ours to stop: a TextEdit the person already had is left alone.
+textedit_preexisting=0
+pgrep -x TextEdit >/dev/null 2>&1 && textedit_preexisting=1
+textedit_pid="$(cua-driver call launch_app '{"name":"TextEdit"}' 2>/dev/null \
+    | python3 -c 'import json, sys
+try:
+    print(json.load(sys.stdin).get("pid") or "")
+except ValueError:
+    print("")')"
+[ -n "$textedit_pid" ] || fail "could not launch TextEdit as a target"
+cleanup_textedit() {
+    local status=$?
+    if [ "$textedit_preexisting" = "0" ] && [ -n "${textedit_pid:-}" ] \
+        && kill -0 "$textedit_pid" 2>/dev/null; then
+        ps -o command= -p "$textedit_pid" 2>/dev/null | grep -q "TextEdit" \
+            && kill -TERM "$textedit_pid" 2>/dev/null
+        # The next scenario checks that TextEdit is gone; give it a moment to exit.
+        for _ in 1 2 3 4 5 6 7 8 9 10; do
+            kill -0 "$textedit_pid" 2>/dev/null || break
+            sleep 0.2
+        done
+    fi
+    exit "$status"
+}
+trap cleanup_textedit EXIT
 sleep 1
 
 echo "e2e: starting the dev build with --e2e-state"
