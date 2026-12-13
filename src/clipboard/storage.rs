@@ -489,10 +489,187 @@ pub(super) fn process_pending_purge() -> PurgeProgress {
 /// Test-only: the single lock every test that touches the storage state OR the shared image
 /// cache takes. The state is process-global, so a test that parks it in `Unavailable` would
 /// otherwise make a parallel cache test's write fail.
+/// The test-only serialization lock, reentrant by thread.
+///
+/// A test takes the session at its entry, and clipboard helpers it calls (`guard()`,
+/// `clip_cache_dir_guard()`) also take it; with a plain mutex that composition deadlocks on the
+/// second acquisition in the same test. Reentrancy is the property that lets the session be taken
+/// both at the test entry and wherever a helper needs it, without every caller tracking who already
+/// holds it.
 #[cfg(test)]
-pub(super) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: Mutex<()> = Mutex::new(());
-    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+fn test_lock_state() -> &'static ReentrantTestLock {
+    static LOCK: std::sync::OnceLock<ReentrantTestLock> = std::sync::OnceLock::new();
+    LOCK.get_or_init(ReentrantTestLock::new)
+}
+
+#[cfg(test)]
+pub(super) fn test_lock() -> TestLockGuard {
+    test_lock_state().acquire()
+}
+
+#[cfg(test)]
+struct ReentrantTestLock {
+    held: Mutex<std::collections::HashMap<std::thread::ThreadId, usize>>,
+    released: std::sync::Condvar,
+}
+
+#[cfg(test)]
+impl ReentrantTestLock {
+    fn new() -> Self {
+        Self {
+            held: Mutex::new(std::collections::HashMap::new()),
+            released: std::sync::Condvar::new(),
+        }
+    }
+
+    fn try_acquire(&'static self) -> Option<TestLockGuard> {
+        let me = std::thread::current().id();
+        let mut held = match self.held.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(count) = held.get_mut(&me) {
+            *count += 1;
+            return Some(TestLockGuard {
+                lock: self,
+                _same_thread_only: std::marker::PhantomData,
+            });
+        }
+        if held.is_empty() {
+            held.insert(me, 1);
+            return Some(TestLockGuard {
+                lock: self,
+                _same_thread_only: std::marker::PhantomData,
+            });
+        }
+        None
+    }
+
+    fn acquire(&'static self) -> TestLockGuard {
+        let me = std::thread::current().id();
+        let mut held = match self.held.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        loop {
+            if let Some(count) = held.get_mut(&me) {
+                *count += 1;
+                return TestLockGuard {
+                    lock: self,
+                    _same_thread_only: std::marker::PhantomData,
+                };
+            }
+            if held.is_empty() {
+                held.insert(me, 1);
+                return TestLockGuard {
+                    lock: self,
+                    _same_thread_only: std::marker::PhantomData,
+                };
+            }
+            held = match self.released.wait(held) {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+        }
+    }
+}
+
+/// A saved session, opaque so a fixture outside this module can hold it without naming the key type.
+#[cfg(test)]
+pub(super) struct SessionSnapshot {
+    state: StorageState,
+    key: Option<MasterKey>,
+}
+
+#[cfg(test)]
+impl SessionSnapshot {
+    pub(super) fn state_for_tests(&self) -> &StorageState {
+        &self.state
+    }
+
+    pub(super) fn has_key_for_tests(&self) -> bool {
+        self.key.is_some()
+    }
+
+    /// A state the test affordance cannot produce (it answers `Ready` for `Uninitialized`).
+    pub(super) fn uninitialized_with(key: MasterKey) -> Self {
+        Self {
+            state: StorageState::Uninitialized,
+            key: Some(key),
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) fn session_snapshot_for_tests() -> SessionSnapshot {
+    let session = SESSION.lock().unwrap();
+    SessionSnapshot {
+        state: session.state.clone(),
+        key: session.key.clone(),
+    }
+}
+
+/// Put a saved session back. The generation is deliberately not restored: it only moves forward, and
+/// rewinding it would make an in-flight worker's outcome look current again.
+#[cfg(test)]
+pub(super) fn restore_session_for_tests(snapshot: SessionSnapshot) {
+    let mut session = SESSION.lock().unwrap();
+    session.state = snapshot.state;
+    session.key = snapshot.key;
+}
+
+#[cfg(test)]
+pub(super) fn purge_not_accepted_for_tests() -> bool {
+    PURGE_NOT_ACCEPTED.load(Ordering::SeqCst)
+}
+
+#[cfg(test)]
+pub(super) fn set_purge_not_accepted_for_tests(value: bool) {
+    PURGE_NOT_ACCEPTED.store(value, Ordering::SeqCst);
+}
+
+/// A non-blocking acquisition: `Some` when this thread may take it now (it already holds it, or
+/// nobody does), `None` while another thread holds it. Exists so a test can *observe* contention
+/// instead of inferring it from a timeout.
+#[cfg(test)]
+pub(super) fn try_test_lock() -> Option<TestLockGuard> {
+    test_lock_state().try_acquire()
+}
+
+/// One acquisition of the reentrant test lock; the outermost drop releases it.
+///
+/// The guard must be dropped on the thread that took it: the depth bookkeeping is per thread, so a
+/// guard moved to another thread would leave the owner's count behind and could keep every later test
+/// blocked. The marker makes the guard `!Send` (`MutexGuard` has the same constraint).
+#[cfg(test)]
+pub(super) struct TestLockGuard {
+    lock: &'static ReentrantTestLock,
+    _same_thread_only: std::marker::PhantomData<*const ()>,
+}
+
+#[cfg(test)]
+impl Drop for TestLockGuard {
+    fn drop(&mut self) {
+        let me = std::thread::current().id();
+        let mut held = match self.lock.held.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let released = match held.get_mut(&me) {
+            Some(count) if *count > 1 => {
+                *count -= 1;
+                false
+            }
+            _ => {
+                held.remove(&me);
+                true
+            }
+        };
+        drop(held);
+        if released {
+            self.lock.released.notify_one();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -501,7 +678,7 @@ mod tests {
 
     #[test]
     fn only_ready_is_writable_or_sweepable() {
-        let _guard = test_lock();
+        let _session = crate::clipboard::shared_storage_session();
         let saved = state();
         set_unavailable(KeyUnavailable::Missing);
         assert!(!writable() && !sweep_allowed());
@@ -525,7 +702,7 @@ mod tests {
     /// adopt a baseline instead, or the copy made in that window would be recorded afterwards.
     #[test]
     fn returning_from_unavailable_requests_a_recovery_baseline() {
-        let _guard = test_lock();
+        let _session = crate::clipboard::shared_storage_session();
         {
             let mut session = SESSION.lock().unwrap();
             session.state = StorageState::Uninitialized;
@@ -554,7 +731,7 @@ mod tests {
 
     #[test]
     fn state_labels_never_leak_key_material() {
-        let _guard = test_lock();
+        let _session = crate::clipboard::shared_storage_session();
         assert!(!state_label().is_empty());
         let labels = [state_label(), reason_label()];
         for label in labels {
@@ -567,7 +744,7 @@ mod tests {
 
     #[test]
     fn the_generation_only_moves_forward() {
-        let _guard = test_lock();
+        let _session = crate::clipboard::shared_storage_session();
         let before = generation();
         bump_generation();
         assert!(generation() > before);
@@ -575,7 +752,7 @@ mod tests {
 
     #[test]
     fn the_purge_intent_lives_outside_the_cache_directory() {
-        let _guard = test_lock();
+        let _session = crate::clipboard::shared_storage_session();
         // The fallback marker must survive the purge, so it may not sit inside the cache dir
         // that the purge wipes.
         let fallback = fallback_marker_path();

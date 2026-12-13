@@ -343,6 +343,7 @@ mod tests {
     /// must not depend on this machine's item being present, absent, or shaped a particular way.
     #[test]
     fn the_acl_identity_follows_the_entry_forms() {
+        let _session = crate::clipboard::shared_storage_session();
         use AclEntry::{Foreign, Opaque, Ours};
         assert_eq!(classify_entries(&[]), AclIdentity::None);
         assert_eq!(classify_entries(&[Opaque]), AclIdentity::Path);
@@ -373,6 +374,7 @@ mod tests {
     /// directions are asserted, so the check cannot pass by accepting everything.
     #[test]
     fn a_path_entry_is_not_mistaken_for_a_requirement() {
+        let _session = crate::clipboard::shared_storage_session();
         unsafe {
             let requirement = std::ffi::CString::new("identifier \"com.apple.finder\"").unwrap();
             let mut req: SecRequirementRef = std::ptr::null_mut();

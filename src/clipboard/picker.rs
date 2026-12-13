@@ -2543,6 +2543,7 @@ mod tests {
 
     #[test]
     fn ext_for_image_uti_maps_known_families_case_insensitively() {
+        let _session = crate::clipboard::shared_storage_session();
         assert_eq!(ext_for_image_uti("public.jpeg"), "jpg");
         assert_eq!(ext_for_image_uti("public.gif"), "gif");
         assert_eq!(ext_for_image_uti("public.heic"), "heic");
@@ -2562,6 +2563,7 @@ mod tests {
 
     #[test]
     fn save_as_resolves_the_rendered_image_after_a_copy_reorders_the_rows() {
+        let _session = crate::clipboard::shared_storage_session();
         let image = |hash| ClipEntry {
             text: String::new(),
             image: Some(ImageEntry {
@@ -2603,6 +2605,7 @@ mod tests {
     /// tooltip. A switch nobody can name without hovering is the regression this pins.
     #[test]
     fn the_soft_wrap_caption_sits_left_of_its_switch_inside_the_pane() {
+        let _session = crate::clipboard::shared_storage_session();
         for in_pane in [false, true] {
             let visible_h = 600.0;
             let document_h = 900.0;
@@ -2639,6 +2642,7 @@ mod tests {
     /// pushes the table below the fold, which is exactly what the long-body case below pins.
     #[test]
     fn detail_actions_share_the_size_row_without_covering_its_text() {
+        let _session = crate::clipboard::shared_storage_session();
         use crate::clipboard::detail_document_height;
         use crate::clipboard::detail_insets;
         use crate::clipboard::detail_pane_layout_with;
@@ -2725,6 +2729,7 @@ mod tests {
 
     #[test]
     fn detail_code_max_columns_reserves_safety_and_floors_at_24() {
+        let _session = crate::clipboard::shared_storage_session();
         // The code column is the content column minus the mock's gutter. The expected number is
         // derived from the same constants the function reads, so a padding or gutter change
         // updates both instead of leaving a hand-counted literal behind.
@@ -2757,6 +2762,7 @@ mod tests {
 
     #[test]
     fn detail_prepared_code_size_tracks_visual_lines_and_clamps() {
+        let _session = crate::clipboard::shared_storage_session();
         let cap = 2000.0;
         let columns = detail_code_max_columns(DETAIL_CODE_MAX_W);
 
@@ -2798,6 +2804,7 @@ mod tests {
 
     #[test]
     fn detail_unwrapped_code_size_counts_hard_lines_only() {
+        let _session = crate::clipboard::shared_storage_session();
         let cap = 2000.0;
         let (w, h) = detail_unwrapped_code_size("a\nb", cap);
         assert_eq!(w, DETAIL_CODE_MAX_W);
@@ -2813,6 +2820,7 @@ mod tests {
     /// column (inset by the pane padding) and the meta table at its bottom.
     #[test]
     fn detail_panel_is_a_padding_inset_column_with_a_bottom_meta_table() {
+        let _session = crate::clipboard::shared_storage_session();
         let cap = 900.0;
         let pane_min_h = detail_pane_min_height(DETAIL_MAX_W, meta_table_field_count());
         // A one-line body still sizes the panel to at least the table plus a minimum body.

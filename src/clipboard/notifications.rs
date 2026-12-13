@@ -2490,6 +2490,7 @@ mod tests {
 
     #[test]
     fn unavailable_states_offer_the_keychain_grant() {
+        let _session = crate::clipboard::shared_storage_session();
         for reason in [
             KeyUnavailable::Simulated,
             KeyUnavailable::Missing,
@@ -2505,6 +2506,7 @@ mod tests {
 
     #[test]
     fn clearable_blocked_states_offer_clear_and_restart() {
+        let _session = crate::clipboard::shared_storage_session();
         for reason in [
             BlockedReason::Damaged,
             BlockedReason::ForeignKey,
@@ -2520,6 +2522,7 @@ mod tests {
 
     #[test]
     fn a_pending_purge_and_the_healthy_states_offer_no_action() {
+        let _session = crate::clipboard::shared_storage_session();
         assert_eq!(
             storage_action_key(&StorageState::Blocked(BlockedReason::PurgePending)),
             StorageAction::None
@@ -2536,6 +2539,7 @@ mod tests {
 
     #[test]
     fn a_held_key_reports_granted_for_every_state() {
+        let _session = crate::clipboard::shared_storage_session();
         for state in [
             StorageState::Uninitialized,
             StorageState::Ready,
@@ -2553,6 +2557,7 @@ mod tests {
 
     #[test]
     fn a_missing_key_is_the_only_status_that_offers_the_action() {
+        let _session = crate::clipboard::shared_storage_session();
         assert_eq!(
             keychain_row_status_key(
                 &StorageState::Unavailable(KeyUnavailable::AccessDenied),
@@ -2564,6 +2569,7 @@ mod tests {
 
     #[test]
     fn a_pending_purge_reports_cleanup_without_the_action() {
+        let _session = crate::clipboard::shared_storage_session();
         assert_eq!(
             keychain_row_status_key(&StorageState::Blocked(BlockedReason::PurgePending), false),
             ("settings.keychain_status_cleanup", false)
@@ -2572,6 +2578,7 @@ mod tests {
 
     #[test]
     fn other_blocked_states_report_unreadable_without_the_action() {
+        let _session = crate::clipboard::shared_storage_session();
         for reason in [
             BlockedReason::Damaged,
             BlockedReason::ForeignKey,
@@ -2587,6 +2594,7 @@ mod tests {
 
     #[test]
     fn uninitialized_and_ready_report_not_read() {
+        let _session = crate::clipboard::shared_storage_session();
         assert_eq!(
             keychain_row_status_key(&StorageState::Uninitialized, false),
             ("settings.keychain_status_not_read", false)
@@ -2599,6 +2607,7 @@ mod tests {
 
     #[test]
     fn applied_action_labels_are_stable() {
+        let _session = crate::clipboard::shared_storage_session();
         assert_eq!(AppliedAction::Absent.label(), "absent");
         assert_eq!(AppliedAction::Hidden.label(), "hidden");
         assert_eq!(AppliedAction::Grant.label(), "grant");
@@ -2607,6 +2616,7 @@ mod tests {
 
     #[test]
     fn applied_notice_labels_start_unset() {
+        let _session = crate::clipboard::shared_storage_session();
         let _guard = lock_and_reset_applied_notice();
         assert_eq!(
             applied_notice_labels(),
@@ -2616,6 +2626,7 @@ mod tests {
 
     #[test]
     fn recording_a_surface_updates_only_its_own_slot() {
+        let _session = crate::clipboard::shared_storage_session();
         let _guard = lock_and_reset_applied_notice();
         record_applied_action(NoticeSurface::SettingsBanner, AppliedAction::Grant);
         assert_eq!(
@@ -2636,6 +2647,7 @@ mod tests {
 
     #[test]
     fn the_about_status_is_recorded_separately_from_the_about_action() {
+        let _session = crate::clipboard::shared_storage_session();
         let _guard = lock_and_reset_applied_notice();
         record_applied_about_status("unreadable");
         assert_eq!(
@@ -2651,6 +2663,7 @@ mod tests {
 
     #[test]
     fn unset_is_not_the_absent_label() {
+        let _session = crate::clipboard::shared_storage_session();
         let _guard = lock_and_reset_applied_notice();
         assert_eq!(applied_notice_labels().0, "unset");
         record_applied_action(NoticeSurface::SettingsBanner, AppliedAction::Absent);
@@ -2659,6 +2672,7 @@ mod tests {
 
     #[test]
     fn unavailable_copy_key_classifies_every_storage_state() {
+        let _session = crate::clipboard::shared_storage_session();
         for reason in [
             KeyUnavailable::Simulated,
             KeyUnavailable::Missing,

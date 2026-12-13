@@ -792,6 +792,7 @@ mod tests {
     /// concatenates every item's text, so a multi-item copy has no single counterpart.
     #[test]
     fn only_a_single_item_copy_pairs_its_rich_payload() {
+        let _session = crate::clipboard::shared_storage_session();
         assert!(pairs_rich_with_text(1));
         assert!(!pairs_rich_with_text(0));
         assert!(!pairs_rich_with_text(2));
@@ -823,6 +824,7 @@ mod tests {
     /// allocator slack and the other tests running in this process.
     #[test]
     fn scaled_png_releases_the_source_image() {
+        let _session = crate::clipboard::shared_storage_session();
         let footprint = || {
             crate::ffi::task_vm_info()
                 .expect("task_vm_info")

@@ -414,6 +414,7 @@ mod tests {
 
     #[test]
     fn pinned_click_keeps_the_pre_panel_external_target() {
+        let _session = crate::clipboard::shared_storage_session();
         let own = std::process::id() as i32;
         assert_eq!(preferred_target_pid(Some(42), own, own), 42);
         assert_eq!(preferred_target_pid(None, 42, own), 42);
@@ -449,6 +450,7 @@ mod tests {
     /// The wrong-app-paste regression: the user switched to another app after choosing the target.
     #[test]
     fn a_target_that_lost_frontmost_to_another_app_is_refused() {
+        let _session = crate::clipboard::shared_storage_session();
         assert!(
             !send_target_still_matches(1000, 2000, 3000),
             "the current frontmost process is not the request's target: sending would paste into the wrong app"
@@ -458,6 +460,7 @@ mod tests {
     /// The happy path: the target is still frontmost when the send is decided.
     #[test]
     fn the_target_still_frontmost_allows_the_send() {
+        let _session = crate::clipboard::shared_storage_session();
         assert!(send_target_still_matches(1000, 1000, 3000));
         assert!(send_target_still_matches(1000, 3000, 3000));
     }
@@ -465,6 +468,7 @@ mod tests {
     /// An unresolvable frontmost process (pid <= 0) is never a match, mirroring begin()'s refusal.
     #[test]
     fn an_unresolvable_frontmost_process_never_matches() {
+        let _session = crate::clipboard::shared_storage_session();
         assert!(!send_target_still_matches(1000, -1, 3000));
         assert!(!send_target_still_matches(1000, 0, 3000));
     }

@@ -6179,6 +6179,7 @@ mod tests {
     /// plus its own bottom padding is what pins a short body's table to the pane's bottom.
     #[test]
     fn last_meta_row_sits_on_the_document_bottom_edge() {
+        let _session = crate::clipboard::shared_storage_session();
         let pane = detail_pane_layout(DETAIL_MAX_W, 520.0, meta_table_field_count());
         let doc_h = detail_document_height(pane.scroll.size.height, pane.body_h, pane.meta.height);
         assert_eq!(doc_h, pane.scroll.size.height);
@@ -6194,6 +6195,7 @@ mod tests {
     /// icon key at all, so a hidden source cannot leak through its icon.
     #[test]
     fn meta_source_icon_key_follows_the_show_source_switch() {
+        let _session = crate::clipboard::shared_storage_session();
         let mut entry = text_entry("x");
         entry.source_key = "com.example.app".to_string();
         assert_eq!(meta_source_icon_key(&entry, true), Some("com.example.app"));
@@ -6206,6 +6208,7 @@ mod tests {
     /// squeezing the second column into a zero-width value.
     #[test]
     fn meta_table_falls_back_to_one_column_when_narrow() {
+        let _session = crate::clipboard::shared_storage_session();
         let fields = meta_table_field_count();
         let wide = meta_table_frames(DETAIL_META_TWO_COL_MIN + 100.0, fields);
         assert!(wide.two_col);
@@ -6260,7 +6263,7 @@ mod tests {
     /// filtered list now points at C, but the selection target must still be row A's identity.
     #[test]
     fn scan_refresh_selection_target_uses_the_filtered_row_identity() {
-        let _lock = storage::test_lock();
+        let _session = crate::clipboard::shared_storage_session();
         let saved_history = CLIP_HISTORY.lock().unwrap().clone();
         let saved_selection = picker_selection();
         let saved_filtered = with_clipboard_ui(|ui| ui.filtered.clone());
@@ -6316,7 +6319,7 @@ mod tests {
     /// its entry is presentation state and must not resurrect the highlight during a search rebuild.
     #[test]
     fn search_focus_no_selection_is_not_resurrected_by_an_open_detail() {
-        let _lock = storage::test_lock();
+        let _session = crate::clipboard::shared_storage_session();
         let saved_history = CLIP_HISTORY.lock().unwrap().clone();
         let saved_selection = picker_selection();
         let saved_filtered = with_clipboard_ui(|ui| ui.filtered.clone());
@@ -6366,7 +6369,7 @@ mod tests {
     /// in that case would resurrect the original wrong-row paste/delete race.
     #[test]
     fn filtered_row_resolution_refuses_a_missing_entry_instead_of_falling_back_to_the_index() {
-        let _lock = storage::test_lock();
+        let _session = crate::clipboard::shared_storage_session();
         let saved_history = CLIP_HISTORY.lock().unwrap().clone();
         let saved_filtered = with_clipboard_ui(|ui| ui.filtered.clone());
         let saved_filtered_entries = with_clipboard_ui(|ui| ui.filtered_row_entries.clone());
@@ -6393,7 +6396,7 @@ mod tests {
     /// history index. This is the chain the repaint-gap regression broke: click A, then Enter/B.
     #[test]
     fn detail_click_logical_position_and_keyboard_resolution_follow_the_same_identity() {
-        let _lock = storage::test_lock();
+        let _session = crate::clipboard::shared_storage_session();
         let saved_history = CLIP_HISTORY.lock().unwrap().clone();
         let saved_filtered = with_clipboard_ui(|ui| ui.filtered.clone());
         let saved_filtered_entries = with_clipboard_ui(|ui| ui.filtered_row_entries.clone());
@@ -6436,6 +6439,7 @@ mod tests {
     /// logical selection for the same entry is row 1. Identity positions still compare equal.
     #[test]
     fn delete_selection_comparison_uses_logical_identity_positions_not_button_tags() {
+        let _session = crate::clipboard::shared_storage_session();
         let y = text_entry("y");
         let a = text_entry("a");
         let d = text_entry("d");
@@ -6455,6 +6459,7 @@ mod tests {
     /// even though the logical list has already removed X and row 1 would numerically mean A.
     #[test]
     fn visible_row_resolution_uses_the_displayed_entry_identity() {
+        let _session = crate::clipboard::shared_storage_session();
         let expired_x = text_entry("expired x");
         let visible_y = text_entry("visible y");
         let other_a = text_entry("other a");
@@ -6477,6 +6482,7 @@ mod tests {
     /// post-delete logical list plus the removed row. Any newer copy/trim state forces a rebuild.
     #[test]
     fn incremental_delete_requires_the_visible_rows_to_match_the_logical_list() {
+        let _session = crate::clipboard::shared_storage_session();
         let x = text_entry("x");
         let y = text_entry("y");
         let a = text_entry("a");
@@ -6510,6 +6516,7 @@ mod tests {
 
     #[test]
     fn scroll_materialization_rejects_a_stale_render_key() {
+        let _session = crate::clipboard::shared_storage_session();
         let key = PickerRowsKey {
             history_signature: 7,
             filter: ClipFilter::All,
@@ -6532,6 +6539,7 @@ mod tests {
 
     #[test]
     fn incremental_delete_restores_a_surviving_selection_by_identity() {
+        let _session = crate::clipboard::shared_storage_session();
         let x = text_entry("x");
         let y = text_entry("y");
         let a = text_entry("a");
@@ -6568,6 +6576,7 @@ mod tests {
 
     #[test]
     fn the_row_qr_badge_shares_the_action_buttons_vertical_center() {
+        let _session = crate::clipboard::shared_storage_session();
         for row_h in [40.0, 56.0, 76.0] {
             let content_y = 113.0;
             let badge_h = 18.0;
@@ -6584,6 +6593,7 @@ mod tests {
 
     #[test]
     fn barcode_action_lookup_uses_entry_identity_not_the_numeric_row() {
+        let _session = crate::clipboard::shared_storage_session();
         let target = qr_entry(7, &["https://a.example"]);
         let other = qr_entry(8, &["https://b.example"]);
         let history = vec![other.clone(), target.clone()];
@@ -6600,6 +6610,7 @@ mod tests {
 
     #[test]
     fn detail_copy_restores_the_source_row_by_entry_identity() {
+        let _session = crate::clipboard::shared_storage_session();
         let source = qr_entry(7, &["https://example.com"]);
         let copied_payload = text_entry("https://example.com");
         let reordered = vec![copied_payload, source.clone()];
@@ -6622,6 +6633,7 @@ mod tests {
 
     #[test]
     fn qr_section_reserves_space_between_the_last_card_and_the_preview() {
+        let _session = crate::clipboard::shared_storage_session();
         let pane = detail_pane_layout(520.0, 520.0, meta_table_field_count());
         let payload_w = (pane.content_w - QR_CARD_PAD * 2.0).max(1.0);
 
@@ -6648,6 +6660,7 @@ mod tests {
 
     #[test]
     fn one_short_qr_card_borrows_height_from_the_preview_instead_of_adding_scroll() {
+        let _session = crate::clipboard::shared_storage_session();
         let pane = detail_pane_layout(520.0, 520.0, meta_table_field_count());
         let entry = qr_entry(7, &["https://example.com"]);
         let barcode_h = barcode_section_height(&entry, pane.content_w);
@@ -6668,6 +6681,7 @@ mod tests {
 
     #[test]
     fn long_and_multiple_qr_payloads_stay_in_the_outer_document_height() {
+        let _session = crate::clipboard::shared_storage_session();
         let pane = detail_pane_layout(520.0, 520.0, meta_table_field_count());
         let long_payload = format!("https://example.com/{}", "segment/".repeat(160));
         let one_long = qr_entry(7, &[long_payload.as_str()]);
@@ -6702,6 +6716,7 @@ mod tests {
 
     #[test]
     fn an_image_without_qr_codes_keeps_the_original_short_pane_budget() {
+        let _session = crate::clipboard::shared_storage_session();
         let pane = detail_pane_layout_with(
             detail_insets(true, 420.0),
             420.0,
@@ -6724,6 +6739,7 @@ mod tests {
 
     #[test]
     fn a_compact_short_qr_detail_keeps_a_usable_preview_instead_of_a_sliver() {
+        let _session = crate::clipboard::shared_storage_session();
         let entry = qr_entry(7, &["https://example.com"]);
         let mut compact = None;
         for h_tenth in 180..520 {
@@ -6759,6 +6775,7 @@ mod tests {
 
     #[test]
     fn preview_budget_is_continuous_enough_across_the_usable_height_threshold() {
+        let _session = crate::clipboard::shared_storage_session();
         let pane_body_h = 300.0;
         let content_w = 500.0;
         for (remaining, expected) in [
@@ -6783,7 +6800,7 @@ mod tests {
 
     #[test]
     fn picker_inactive_compensation_alpha_follows_the_static() {
-        let _lock = storage::test_lock();
+        let _session = crate::clipboard::shared_storage_session();
         PICKER_GLASS_INACTIVE.store(false, Ordering::SeqCst);
         assert_eq!(picker_inactive_compensation_alpha(), 0);
         PICKER_GLASS_INACTIVE.store(true, Ordering::SeqCst);
@@ -6796,7 +6813,7 @@ mod tests {
 
     #[test]
     fn selection_after_pin_follows_the_setting_and_the_filtered_list() {
-        let _lock = storage::test_lock();
+        let _session = crate::clipboard::shared_storage_session();
         let saved_config = CONFIG.read().unwrap().clone();
         let saved_selection = picker_selection();
         let saved_filtered = with_clipboard_ui(|ui| ui.filtered.clone());
@@ -6836,7 +6853,7 @@ mod tests {
 
     #[test]
     fn empty_state_hint_prioritizes_storage_then_empty_then_no_match() {
-        let _lock = storage::test_lock();
+        let _session = crate::clipboard::shared_storage_session();
         let saved_state = storage::state();
         let saved_history = CLIP_HISTORY.lock().unwrap().clone();
         let saved_filtered = with_clipboard_ui(|ui| ui.filtered.clone());

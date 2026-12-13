@@ -334,6 +334,7 @@ mod tests {
 
     #[test]
     fn the_identity_binds_the_format_and_the_bytes() {
+        let _session = crate::clipboard::shared_storage_session();
         let rtf = payload_identity(RichFormat::Rtf, b"{\\rtf1 hi}");
         let html = payload_identity(RichFormat::Html, b"{\\rtf1 hi}");
         assert_ne!(rtf, html, "the same bytes in two formats are two objects");
@@ -344,6 +345,7 @@ mod tests {
 
     #[test]
     fn a_payload_round_trips_through_the_sealed_object() {
+        let _session = crate::clipboard::shared_storage_session();
         let payload = b"{\\rtf1\\b hello}";
         let stored = store(RichFormat::Rtf, payload).expect("a writable session stores it");
         assert_eq!(stored.len, payload.len() as u64);
@@ -355,6 +357,7 @@ mod tests {
 
     #[test]
     fn an_oversized_payload_is_not_stored() {
+        let _session = crate::clipboard::shared_storage_session();
         let oversized = vec![b'x'; MAX_RICH_PAYLOAD_BYTES + 1];
         assert!(store(RichFormat::Html, &oversized).is_none());
         let at_the_bound = vec![b'x'; MAX_RICH_PAYLOAD_BYTES];
@@ -364,6 +367,7 @@ mod tests {
 
     #[test]
     fn a_missing_object_is_missing_and_a_foreign_one_is_damaged() {
+        let _session = crate::clipboard::shared_storage_session();
         let hash = "0".repeat(64);
         assert!(matches!(
             open_with_key(&keyring::test_key(), &hash),
@@ -381,6 +385,7 @@ mod tests {
 
     #[test]
     fn a_reference_that_is_not_an_identity_is_damage() {
+        let _session = crate::clipboard::shared_storage_session();
         assert!(matches!(
             open_with_key(&keyring::test_key(), "nope"),
             RichObject::Damaged
@@ -389,6 +394,7 @@ mod tests {
 
     #[test]
     fn a_shared_payload_survives_until_its_last_reference_is_gone() {
+        let _session = crate::clipboard::shared_storage_session();
         let stored = store(RichFormat::Rtf, b"shared bytes").expect("stores");
         let two_references = vec![entry(&stored.hash), entry(&stored.hash)];
         delete_if_unreferenced(&two_references, &stored.hash);
@@ -420,6 +426,7 @@ mod tests {
     /// names, and deleting it would leave the on-disk index pointing at nothing.
     #[test]
     fn the_release_rule_respects_the_committed_index_the_history_and_in_flight_stores() {
+        let _session = crate::clipboard::shared_storage_session();
         let committed: HashSet<String> = ["committed".to_string()].into_iter().collect();
         let live: HashSet<String> = ["live".to_string()].into_iter().collect();
         let in_flight: HashSet<String> = ["pending".to_string()].into_iter().collect();
@@ -450,6 +457,7 @@ mod tests {
     /// slot names.
     #[test]
     fn the_undo_slot_alone_retains_a_payload() {
+        let _session = crate::clipboard::shared_storage_session();
         // The undo slot and the storage state are process-wide, so this takes the same lock the other
         // tests that manipulate them take, and releases the slot again before it returns.
         let _guard = super::super::storage::test_lock();
@@ -498,6 +506,7 @@ mod tests {
 
     #[test]
     fn the_reference_set_is_what_the_sweep_keeps() {
+        let _session = crate::clipboard::shared_storage_session();
         let history = vec![entry("aaa"), entry("bbb")];
         let referenced = referenced_hashes(&history);
         assert!(referenced.contains("aaa") && referenced.contains("bbb"));

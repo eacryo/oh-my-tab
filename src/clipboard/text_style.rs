@@ -1965,6 +1965,7 @@ mod tests {
 
     #[test]
     fn only_the_two_history_clear_selectors_are_destructive() {
+        let _session = crate::clipboard::shared_storage_session();
         assert!(is_clear_history_destructive_action(
             sel!(clearClipboardHistory:)
         ));
@@ -1981,6 +1982,7 @@ mod tests {
 
     #[test]
     fn the_panel_hover_wash_keeps_the_palette_rgb_and_picks_alpha_by_theme() {
+        let _session = crate::clipboard::shared_storage_session();
         // Both palettes are supplied directly, so neither branch depends on (or flips) the global
         // theme that other tests read.
         for dark in [false, true] {
@@ -1993,6 +1995,7 @@ mod tests {
 
     #[test]
     fn a_row_preview_uses_the_content_width_not_a_fixed_thumb_box() {
+        let _session = crate::clipboard::shared_storage_session();
         // The fix for the squeezed-thumbnail report: the drawn preview is fit-contained into
         // the caller's content width, so a wide column yields a wide preview. A regression
         // back to the fixed 30pt well would return its constant width and fail the bounds.
@@ -2011,6 +2014,7 @@ mod tests {
 
     #[test]
     fn qr_rows_reserve_the_text_column_instead_of_letting_the_preview_span_it() {
+        let _session = crate::clipboard::shared_storage_session();
         for thumb_h in [30.0, 70.0, 110.0] {
             assert_eq!(row_image_media_width(480.0, thumb_h, false), 480.0);
             assert_eq!(row_image_media_width(480.0, thumb_h, true), thumb_h);
@@ -2020,6 +2024,7 @@ mod tests {
 
     #[test]
     fn the_clear_all_button_follows_the_separate_clear_all_setting() {
+        let _session = crate::clipboard::shared_storage_session();
         // CONFIG is process-global; the shared clipboard test lock keeps this in step with the
         // other tests that save and restore it.
         let _guard = crate::clipboard::storage::test_lock();

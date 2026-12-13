@@ -459,14 +459,25 @@ fn persist_worker(receiver: Receiver<()>) {
 /// clobber it with stale content (the former flake: left:3, right:1).
 #[cfg(test)]
 pub(super) fn flush_persist_worker_for_tests() {
+    assert!(
+        try_flush_persist_worker_for_tests(std::time::Duration::from_secs(10)),
+        "clipboard persist worker did not drain within 10s"
+    );
+}
+
+/// The same wait without the panic, for a destructor: a second panic during unwinding aborts the
+/// whole test process.
+#[cfg(test)]
+pub(super) fn try_flush_persist_worker_for_tests(timeout: std::time::Duration) -> bool {
     let target = PERSIST_GENERATION.load(Ordering::Acquire);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + timeout;
     while PERSIST_DONE_GENERATION.load(Ordering::Acquire) < target {
         if std::time::Instant::now() > deadline {
-            panic!("clipboard persist worker did not drain within 10s");
+            return false;
         }
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
+    true
 }
 
 fn write_history_snapshot(job: PersistJob) {
@@ -2347,10 +2358,10 @@ mod encryption_tests {
 
     /// The tests here touch the shared cache/history directories and the process-global storage
     /// state, so they take the same lock as the rest of the clipboard suite.
-    fn guard() -> std::sync::MutexGuard<'static, ()> {
-        let guard = storage::test_lock();
+    fn guard() -> crate::clipboard::SharedStorageSession {
+        let session = crate::clipboard::shared_storage_session();
         storage::set_ready(keyring::test_key());
-        guard
+        session
     }
 
     /// Both save paths must hit the fixture suppression while a demo fixture is installed:
@@ -2359,7 +2370,7 @@ mod encryption_tests {
     /// a concurrent test's own save activity can never fail it in either direction.
     #[test]
     fn both_save_paths_are_suppressed_while_a_demo_fixture_is_installed() {
-        let _guard = storage::test_lock();
+        let _session = crate::clipboard::shared_storage_session();
         struct Reset;
         impl Drop for Reset {
             fn drop(&mut self) {
@@ -2381,6 +2392,7 @@ mod encryption_tests {
 
     #[test]
     fn restored_barcode_payloads_fill_only_an_unscanned_duplicate() {
+        let _session = crate::clipboard::shared_storage_session();
         let mut existing = image_entry(7);
         let mut restored = image_entry(7);
         let payloads = vec!["https://example.com".to_string()];
@@ -2414,6 +2426,12 @@ mod encryption_tests {
     }
 
     fn clean_disk() {
+        // A load or migration that committed a save must not recreate the file after this clears it;
+        // the shared fixture would otherwise only drain the worker at the end of the test. There is no
+        // pause escape hatch: `try_lock` on the consumer pause cannot tell a test's deliberate pause
+        // from the worker briefly holding it while taking a job, and skipping the drain then races.
+        // Every test that pauses flushes after releasing it.
+        flush_persist_worker_for_tests();
         let _ = std::fs::remove_file(history_file_path());
         let _ = std::fs::remove_file(legacy_history_file_path());
         let dir = history_dir();
@@ -2725,6 +2743,9 @@ mod encryption_tests {
         assert!(cache_read_image(hash).is_some());
         assert_eq!(CLIP_HISTORY.lock().unwrap().len(), 2);
         assert!(matches!(storage::state(), StorageState::Ready));
+        // Applying the migration queued a save; drain it before clearing the disk, or the worker
+        // recreates the sealed history after the cleanup.
+        flush_persist_worker_for_tests();
         clean_disk();
     }
 
@@ -3149,7 +3170,15 @@ mod encryption_tests {
         assert!(!crate::clipboard::handle_recovery_baseline());
         crate::clipboard::set_test_change_count(None);
         storage::set_ready(keyring::test_key());
+        // The applied outcome queued a save. It must be drained *before* the disk is cleared: the
+        // worker would otherwise recreate the history file after the cleanup, and the next test would
+        // start from a file this one created.
+        flush_persist_worker_for_tests();
         clean_disk();
+        assert!(
+            !history_file_path().exists(),
+            "a save queued before the cleanup must not recreate the history file"
+        );
     }
 
     /// The counter-example for a defect found in review: an unavailable session must leave the stored
@@ -3518,18 +3547,68 @@ mod encryption_tests {
         let data = b"image-half-isolated";
         let hash = fnv1a64(data);
         assert!(cache_write_image(hash, data));
+        // The sealed index as it was before the isolation, to prove the copy kept it unchanged.
+        let sealed_before =
+            test_support::read_history_bytes().expect("the sealed history was written just above");
         // What a crash mid-isolation leaves: the marker, with everything still in place.
         let marker = isolation_marker_path();
         std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
         std::fs::write(&marker, b"isolating\n").unwrap();
 
         load_history();
+        // The completed isolation leaves an empty session, whose own save may create a fresh index.
+        flush_persist_worker_for_tests();
 
+        // The old record must not have been loaded into the session ...
         assert!(
-            !history_file_path().exists(),
-            "the set must have moved aside"
+            !CLIP_HISTORY
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|entry| entry.text == "half isolated"),
+            "the interrupted isolation's record must not come back as active history"
         );
-        assert!(!clip_image_cache_dir().exists());
+        // ... and the whole set must exist in THIS run's aside copy: a path that cleared the marker
+        // and reloaded the old index would also hide the image, because the orphan sweep would then
+        // delete it from the active cache.
+        let cache_dir = clip_image_cache_dir();
+        let parent = cache_dir
+            .parent()
+            .expect("the test cache directory has a parent");
+        let cache_name = cache_dir
+            .file_name()
+            .expect("the test cache directory has a name")
+            .to_string_lossy()
+            .into_owned();
+        let aside = std::fs::read_dir(parent)
+            .expect("the temp directory is readable")
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| {
+                path.file_name()
+                    .is_some_and(|name| is_kept_aside_name(&cache_name, &name.to_string_lossy()))
+            })
+            .expect("this run's storage set must be kept aside");
+        let image_relative = clip_image_path(hash)
+            .strip_prefix(&cache_dir)
+            .expect("the image lives under the cache directory")
+            .to_path_buf();
+        assert!(
+            aside.join(&image_relative).exists(),
+            "the original image must still exist in this run's aside copy ({})",
+            aside.display()
+        );
+        // The sealed index itself is kept byte-for-byte: the interrupted isolation must move the set
+        // aside, not rebuild or re-seal it.
+        let index_relative = history_file_path()
+            .strip_prefix(&cache_dir)
+            .expect("the history lives under the test cache directory")
+            .to_path_buf();
+        assert_eq!(
+            std::fs::read(aside.join(&index_relative)).ok(),
+            Some(sealed_before),
+            "the aside copy must carry the original sealed index unchanged"
+        );
         assert!(
             !matches!(storage::path_present(&marker), Some(true)),
             "the marker must be gone once the isolation completed"
@@ -4025,6 +4104,7 @@ mod encryption_tests {
     /// on a machine holding 979 stale copies).
     #[test]
     fn a_kept_aside_copy_is_scoped_to_its_own_storage_set() {
+        let _session = crate::clipboard::shared_storage_session();
         let ours = "oh-my-tab-clip-images-test-4242-ThreadId(7)";
         // The copy this app writes for that set, with and without the collision suffix.
         assert!(is_kept_aside_name(
@@ -4053,6 +4133,7 @@ mod encryption_tests {
 
     #[test]
     fn the_temp_file_predicate_covers_both_history_names() {
+        let _session = crate::clipboard::shared_storage_session();
         assert!(is_history_temp_file_name("clipboard-history.enc.tmp1234-7"));
         assert!(is_history_temp_file_name(
             "clipboard-history.toml.tmp1234-7"
@@ -4085,6 +4166,7 @@ mod encryption_tests {
     /// every later write in the process failing.
     #[test]
     fn the_temp_name_is_sweepable_and_unique() {
+        let _session = crate::clipboard::shared_storage_session();
         let first = temp_file_name("clipboard-history.enc");
         let second = temp_file_name("clipboard-history.enc");
         for name in [&first, &second] {
@@ -4103,6 +4185,7 @@ mod encryption_tests {
     /// Both fields of the temp name's shape are digits, which is what the predicate reads.
     #[test]
     fn the_temp_name_shape_survives_a_large_serial() {
+        let _session = crate::clipboard::shared_storage_session();
         let name = format!(
             "clipboard-history.enc.tmp{}-{}",
             std::process::id(),

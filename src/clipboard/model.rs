@@ -1617,6 +1617,7 @@ mod tests {
     /// paste restore formatting from a copy the user has moved on from.
     #[test]
     fn a_copy_without_rich_text_clears_the_stored_payload() {
+        let _session = crate::clipboard::shared_storage_session();
         let stored = rich_entry(RichFormat::Rtf, b"{\\rtf1 a}");
         let path = stored.data_path.clone();
         let hash = stored.hash.clone();
@@ -1654,6 +1655,7 @@ mod tests {
     /// plain copy would drop the formatting written beside it.
     #[test]
     fn our_own_writeback_keeps_the_rich_payload_and_only_moves_the_entry() {
+        let _session = crate::clipboard::shared_storage_session();
         let stored = rich_entry(RichFormat::Html, b"<b>a</b>");
         let path = stored.data_path.clone();
         let mut history = Vec::new();
@@ -1698,6 +1700,7 @@ mod tests {
     /// in place (the other order would leave the entry pointing at nothing).
     #[test]
     fn a_new_payload_replaces_the_old_one_and_reclaims_it() {
+        let _session = crate::clipboard::shared_storage_session();
         let first = rich_entry(RichFormat::Rtf, b"{\\rtf1 first}");
         let first_path = first.data_path.clone();
         let first_hash = first.hash.clone();
@@ -1726,6 +1729,7 @@ mod tests {
     /// reference must round-trip with its runtime path rebuilt rather than persisted.
     #[test]
     fn a_history_entry_without_the_rich_field_loads_as_a_plain_text_entry() {
+        let _session = crate::clipboard::shared_storage_session();
         let plain: ClipEntry = toml::from_str(
             "text = \"hello\"\npinned = false\nsource_app = \"App\"\nsource_key = \"k\"\ncopied_at = 1\n",
         )
@@ -1788,6 +1792,7 @@ mod tests {
 
     #[test]
     fn the_filter_cache_rebuilds_for_the_switch_and_history_revision() {
+        let _session = crate::clipboard::shared_storage_session();
         let mut history = vec![
             qr_image(Some(vec!["https://qr.example/late".to_string()])),
             entry("qr notes"),

@@ -255,6 +255,7 @@ mod tests {
 
     #[test]
     fn round_trips_every_kind() {
+        let _session = crate::clipboard::shared_storage_session();
         let key = key();
         for kind in [
             ObjectKind::History,
@@ -274,6 +275,7 @@ mod tests {
 
     #[test]
     fn every_write_uses_a_fresh_nonce() {
+        let _session = crate::clipboard::shared_storage_session();
         let key = key();
         let first = seal(&key, ObjectKind::History, &history_id(), b"x").expect("seal");
         let second = seal(&key, ObjectKind::History, &history_id(), b"x").expect("seal");
@@ -285,6 +287,7 @@ mod tests {
 
     #[test]
     fn plaintext_is_not_detectable_in_the_envelope() {
+        let _session = crate::clipboard::shared_storage_session();
         let key = key();
         let secret = b"hunter2-copied-secret";
         let sealed = seal(&key, ObjectKind::History, &history_id(), secret).expect("seal");
@@ -296,6 +299,7 @@ mod tests {
 
     #[test]
     fn a_foreign_key_is_reported_as_such_and_never_as_damage() {
+        let _session = crate::clipboard::shared_storage_session();
         let creator = key();
         let sealed = seal(&creator, ObjectKind::History, &history_id(), b"x").expect("seal");
         let other = key();
@@ -307,6 +311,7 @@ mod tests {
 
     #[test]
     fn a_wrong_key_with_the_same_id_is_damage() {
+        let _session = crate::clipboard::shared_storage_session();
         let creator = key();
         let sealed = seal(&creator, ObjectKind::History, &history_id(), b"x").expect("seal");
         let impostor = key_with_same_id(&creator);
@@ -318,6 +323,7 @@ mod tests {
 
     #[test]
     fn swapping_the_kind_is_rejected() {
+        let _session = crate::clipboard::shared_storage_session();
         let key = key();
         let sealed = seal(&key, ObjectKind::Thumbnail, &history_id(), b"x").expect("seal");
         assert_eq!(
@@ -328,6 +334,7 @@ mod tests {
 
     #[test]
     fn swapping_the_object_id_is_rejected() {
+        let _session = crate::clipboard::shared_storage_session();
         let key = key();
         let sealed = seal(&key, ObjectKind::ImageData, &object_id_for("aaaa"), b"x").expect("seal");
         // A complete, self-consistent file moved to another object's name must not open: the
@@ -340,6 +347,7 @@ mod tests {
 
     #[test]
     fn tampering_with_any_header_field_is_rejected() {
+        let _session = crate::clipboard::shared_storage_session();
         let key = key();
         let sealed = seal(&key, ObjectKind::History, &history_id(), b"x").expect("seal");
         for index in 0..HEADER_LEN {
@@ -363,6 +371,7 @@ mod tests {
 
     #[test]
     fn tampering_with_the_ciphertext_or_the_tag_is_rejected() {
+        let _session = crate::clipboard::shared_storage_session();
         let key = key();
         let sealed = seal(&key, ObjectKind::History, &history_id(), b"payload").expect("seal");
         for index in [HEADER_LEN, sealed.len() - 1] {
@@ -378,6 +387,7 @@ mod tests {
 
     #[test]
     fn truncation_is_damage_and_plaintext_is_not_an_envelope() {
+        let _session = crate::clipboard::shared_storage_session();
         let key = key();
         let sealed = seal(&key, ObjectKind::History, &history_id(), b"payload").expect("seal");
         assert_eq!(
@@ -398,6 +408,7 @@ mod tests {
 
     #[test]
     fn the_item_value_round_trips_and_rejects_a_wrong_length() {
+        let _session = crate::clipboard::shared_storage_session();
         let key = key();
         let value = key.to_item_value();
         assert_eq!(value.len(), KEY_ID_LEN + KEY_LEN);
@@ -414,6 +425,7 @@ mod tests {
 
     #[test]
     fn object_ids_are_stable_and_name_dependent() {
+        let _session = crate::clipboard::shared_storage_session();
         assert_eq!(object_id_for("history"), object_id_for("history"));
         assert_ne!(object_id_for("history"), object_id_for("history2"));
         assert_ne!(

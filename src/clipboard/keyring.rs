@@ -205,6 +205,7 @@ mod tests {
 
     #[test]
     fn keychain_errors_map_to_the_failure_classification() {
+        let _session = crate::clipboard::shared_storage_session();
         assert_eq!(
             classify_keychain_error(errSecItemNotFound),
             KeyUnavailable::Missing
@@ -230,6 +231,7 @@ mod tests {
 
     #[test]
     fn the_test_key_has_the_envelope_shape() {
+        let _session = crate::clipboard::shared_storage_session();
         let key = test_key();
         assert_eq!(key.to_item_value().len(), KEY_ID_LEN + KEY_LEN);
         assert_eq!(key.key_id(), &TEST_KEY_ID);
@@ -237,6 +239,7 @@ mod tests {
 
     #[test]
     fn the_test_backend_is_selected_under_cfg_test() {
+        let _session = crate::clipboard::shared_storage_session();
         // Guards the injection: a test run must never reach the real keychain.
         assert_eq!(current_backend(), KeyBackend::TestKey);
         assert!(acquire(false).is_ok());
@@ -244,6 +247,7 @@ mod tests {
 
     #[test]
     fn the_test_key_is_bound_to_test_storage() {
+        let _session = crate::clipboard::shared_storage_session();
         // The test key must only ever protect temporary storage: the history path in a test
         // build lives under the temp root, never in the user's config directory.
         let path = super::super::persist::history_file_path();

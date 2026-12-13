@@ -984,6 +984,85 @@ pub(super) fn last_change_count_for_test() -> i64 {
     *LAST_CHANGE_COUNT.lock().unwrap()
 }
 
+/// A test that touches the shared storage session: it takes the reentrant test lock and restores
+/// the session (state, key, purge flag and recovery-baseline flag) on drop.
+///
+/// Every clipboard test takes this at its entry, readers included: a test that parks the session in
+/// `Unavailable` for its body would otherwise make a concurrent payload test fail in `rich::store`.
+/// Helpers a test calls may take it again; the lock is reentrant, so the outermost drop is what
+/// releases it and the innermost save is what the outermost restore puts back.
+#[cfg(test)]
+pub(super) struct SharedStorageSession {
+    _lock: crate::clipboard::storage::TestLockGuard,
+    snapshot: Option<crate::clipboard::storage::SessionSnapshot>,
+    purge_not_accepted: bool,
+    recovery_baseline: bool,
+}
+
+/// Set when a test could not drain its queued save before the session was restored. The save may
+/// still run with the next test's key or rebuild a file that test just cleared, so later tests refuse
+/// to run rather than produce a random failure somewhere else.
+#[cfg(test)]
+static SESSION_UNSAFE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+pub(super) fn shared_storage_session() -> SharedStorageSession {
+    // Checked *after* taking the lock: a test that queued while another held it must see a poisoning
+    // that happened in between, or it would start with a session a pending save is still using.
+    let lock = crate::clipboard::storage::test_lock();
+    assert!(
+        !SESSION_UNSAFE.load(std::sync::atomic::Ordering::SeqCst),
+        "a previous clipboard test left a persistence save in flight; the shared session is unsafe"
+    );
+    let snapshot = crate::clipboard::storage::session_snapshot_for_tests();
+    let purge_not_accepted = crate::clipboard::storage::purge_not_accepted_for_tests();
+    let recovery_baseline = recovery_baseline_for_tests();
+    SharedStorageSession {
+        _lock: lock,
+        snapshot: Some(snapshot),
+        purge_not_accepted,
+        recovery_baseline,
+    }
+}
+
+#[cfg(test)]
+impl Drop for SharedStorageSession {
+    fn drop(&mut self) {
+        // A save the test enqueued must not outlive the session it used: the worker reads the key and
+        // the storage generation when it runs, so a task still in flight after the state is restored
+        // could write with the next test's session or rebuild a file this test just cleared. The
+        // non-panicking variant is required here: this runs during unwinding, and a panic in a
+        // destructor aborts the whole test process.
+        if !crate::clipboard::persist::try_flush_persist_worker_for_tests(
+            std::time::Duration::from_secs(10),
+        ) {
+            SESSION_UNSAFE.store(true, std::sync::atomic::Ordering::SeqCst);
+            if !std::thread::panicking() {
+                // A normal return: fail this test rather than restore a session a save may still use.
+                panic!("a queued clipboard save did not drain before the session was restored");
+            }
+            crate::log_info!(
+                "[test] the persist worker did not drain while unwinding; the shared session is now unsafe"
+            );
+        }
+        if let Some(snapshot) = self.snapshot.take() {
+            crate::clipboard::storage::restore_session_for_tests(snapshot);
+        }
+        crate::clipboard::storage::set_purge_not_accepted_for_tests(self.purge_not_accepted);
+        set_recovery_baseline_for_tests(self.recovery_baseline);
+    }
+}
+
+#[cfg(test)]
+fn recovery_baseline_for_tests() -> bool {
+    RECOVERY_BASELINE_PENDING.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(test)]
+fn set_recovery_baseline_for_tests(value: bool) {
+    RECOVERY_BASELINE_PENDING.store(value, std::sync::atomic::Ordering::SeqCst);
+}
+
 #[cfg(test)]
 pub(super) fn take_recovery_baseline_for_test() -> bool {
     RECOVERY_BASELINE_PENDING.swap(false, Ordering::SeqCst)
@@ -2588,6 +2667,7 @@ mod tests {
     /// silently dropped and overwritten by the next save.
     #[test]
     fn a_missing_rich_payload_keeps_the_text_and_a_damaged_one_blocks_the_load() {
+        let _session = crate::clipboard::shared_storage_session();
         let key = super::keyring::test_key();
         let stored = super::rich::store(super::RichFormat::Rtf, b"{\\rtf1 gone}").expect("stores");
         super::rich::delete(&stored.hash); // simulate a purged or cleaned cache
@@ -2631,6 +2711,7 @@ mod tests {
     /// The cache sweep keeps a payload exactly while a text entry references its identity.
     #[test]
     fn the_cache_sweep_keeps_referenced_payloads_and_removes_orphans() {
+        let _session = crate::clipboard::shared_storage_session();
         let referenced =
             super::rich::store(super::RichFormat::Html, b"<b>keep</b>").expect("stores");
         let orphan_hash = "ef".repeat(32);
@@ -2665,6 +2746,7 @@ mod tests {
     /// not: that combination is the contract the poll depends on.
     #[test]
     fn sensitive_markers_cover_the_vendor_types_and_exclude_handoff() {
+        let _session = crate::clipboard::shared_storage_session();
         let markers = super::pasteboard::SENSITIVE_PASTEBOARD_TYPES;
         for expected in [
             "org.nspasteboard.TransientType",
@@ -2688,6 +2770,7 @@ mod tests {
     /// it mid-playback, and rows are text-only with no icon identity.
     #[test]
     fn demo_fixture_entries_hoist_pinned_rows_stably() {
+        let _session = crate::clipboard::shared_storage_session();
         let specs = vec![
             super::DemoFixtureEntry {
                 text: "first plain".to_string(),
@@ -2728,6 +2811,7 @@ mod tests {
     /// let a stale baseline record the copy made while nothing could be kept.
     #[test]
     fn a_recovery_request_waits_for_a_baseline_that_succeeds() {
+        let _session = crate::clipboard::shared_storage_session();
         let _guard = gate_lock();
         super::request_recovery_baseline_for_test();
         super::set_test_pasteboard_unavailable(true);
@@ -2749,6 +2833,7 @@ mod tests {
     /// the stale request would eat the first normal copy after the resume.
     #[test]
     fn a_successful_resume_satisfies_the_recovery_request() {
+        let _session = crate::clipboard::shared_storage_session();
         let _guard = gate_lock();
         super::set_test_change_count(Some(80));
         assert!(!super::set_collection_paused(false));
@@ -2771,6 +2856,7 @@ mod tests {
     /// copy made AFTER the recovery would become the baseline and be dropped.
     #[test]
     fn recovery_takes_its_baseline_before_collection_reopens() {
+        let _session = crate::clipboard::shared_storage_session();
         let _guard = gate_lock();
         // The pre-recovery content is on the pasteboard when the recovery completes.
         super::set_test_change_count(Some(90));
@@ -2793,6 +2879,7 @@ mod tests {
     /// decision now subsumes.
     #[test]
     fn only_a_pause_to_resume_transition_rebaselines() {
+        let _session = crate::clipboard::shared_storage_session();
         use crate::runtime_config::{pause_gate_action, PauseGateAction};
         assert_eq!(pause_gate_action(true, false), PauseGateAction::Resume);
         // Startup and an ordinary enable keep the documented record-current behaviour.
@@ -2808,6 +2895,7 @@ mod tests {
     /// the changeCount is still unseen when collection resumes.
     #[test]
     fn resume_adopts_the_copy_made_while_paused_as_its_baseline() {
+        let _session = crate::clipboard::shared_storage_session();
         let _guard = gate_lock();
         super::set_test_change_count(Some(41));
         assert!(!super::set_collection_paused(false));
@@ -2830,6 +2918,7 @@ mod tests {
     /// persisted intent and every surface in the paused state.
     #[test]
     fn resume_without_a_readable_pasteboard_reports_still_paused() {
+        let _session = crate::clipboard::shared_storage_session();
         let _guard = gate_lock();
         super::set_test_change_count(Some(1));
         assert!(super::set_collection_paused(true));
@@ -2853,6 +2942,7 @@ mod tests {
     /// exists to stop, and the first must still record or a copy made in a non-bundled tool is lost.
     #[test]
     fn the_exclusion_decision_table_holds() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::{exclusion_decision, ExclusionVerdict, FrontmostSource};
         let list = vec![crate::config::ExcludedApp::new("com.example.pm", "Example")];
         let resolved = |id: Option<&str>| FrontmostSource::Resolved {
@@ -2911,6 +3001,7 @@ mod tests {
     /// used at all: anything else must be ignored rather than allowed to influence a verdict.
     #[test]
     fn declared_source_bundle_id_accepts_only_plausible_identifiers() {
+        let _session = crate::clipboard::shared_storage_session();
         assert_eq!(
             super::pasteboard::valid_source_bundle_id(" com.example.app "),
             Some("com.example.app")
@@ -2941,6 +3032,7 @@ mod tests {
     /// material, so that is the whole ink).
     #[test]
     fn attributed_text_cache_key_is_distinct_per_material() {
+        let _session = crate::clipboard::shared_storage_session();
         let keys = [
             crate::glass::PanelMaterial::LiquidGlass,
             crate::glass::PanelMaterial::Frost,
@@ -2963,10 +3055,10 @@ mod tests {
     /// asserting on cache files must not run while another one clears them. Also parks the storage
     /// session in a writable state with the test key: the cache helpers refuse to write while the
     /// storage state says otherwise, exactly like production.
-    fn clip_cache_dir_guard() -> std::sync::MutexGuard<'static, ()> {
-        let guard = super::storage::test_lock();
+    fn clip_cache_dir_guard() -> super::SharedStorageSession {
+        let session = super::shared_storage_session();
         super::storage::set_ready(super::keyring::test_key());
-        guard
+        session
     }
 
     /// Restores process-global state on drop so a failing assertion cannot leak into the parallel
@@ -2993,6 +3085,7 @@ mod tests {
     use std::sync::Arc;
     #[test]
     fn picker_header_separates_the_four_corner_controls() {
+        let _session = crate::clipboard::shared_storage_session();
         let (search, pause, options, pin, close) = picker_header_frames();
         // The row is inset symmetrically from the strip's edges and all three buttons are square.
         assert_eq!(search.origin.x, SEARCH_PAD_X);
@@ -3045,6 +3138,7 @@ mod tests {
     }
     #[test]
     fn options_orb_dot_is_drawn_whole_inside_the_orb_s_circle() {
+        let _session = crate::clipboard::shared_storage_session();
         let dot = options_orb_dot_frame();
         assert!(
             orb_dot_is_drawn_in_full(PICKER_ORB_SIZE, dot),
@@ -3114,6 +3208,7 @@ mod tests {
 
     #[test]
     fn incremental_row_delete_declines_an_empty_result() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::detail::incremental_row_delete_applies;
         // The normal one-row case: every row materialized, one row left.
         assert!(incremental_row_delete_applies(true, 1, 2));
@@ -3128,6 +3223,7 @@ mod tests {
 
     #[test]
     fn row_hover_hit_test_includes_edges_and_rejects_padding_outside() {
+        let _session = crate::clipboard::shared_storage_session();
         let rect = NSRect::new(NSPoint::new(10.0, 20.0), NSSize::new(100.0, 40.0));
         assert!(rect_contains_point(rect, NSPoint::new(10.0, 20.0)));
         assert!(rect_contains_point(rect, NSPoint::new(110.0, 60.0)));
@@ -3137,6 +3233,7 @@ mod tests {
     }
     #[test]
     fn estimated_entry_bytes_counts_capacity_once() {
+        let _session = crate::clipboard::shared_storage_session();
         let mut text = String::with_capacity(32);
         text.push_str("hello");
         let entry = ClipEntry {
@@ -3196,6 +3293,7 @@ mod tests {
     }
     #[test]
     fn detail_scroll_geometry_keeps_a_fixed_lower_right_reserve() {
+        let _session = crate::clipboard::shared_storage_session();
         let visible = 100.0;
         let document = 400.0;
         let max_offset = document - visible;
@@ -3212,6 +3310,7 @@ mod tests {
     }
     #[test]
     fn detail_scroll_thumb_length_uses_the_shared_proportion() {
+        let _session = crate::clipboard::shared_storage_session();
         // Phase 2 unified the thumb length on `usable_track * visible / total`. Here the track is
         // `200 - 2*edge`, so the thumb is `192 * 200 / 1000` rather than the old `200^2 / 1000`.
         let (_, length) = scroll_indicator_geometry(200.0, 1000.0, 0.0, 0.0)
@@ -3225,6 +3324,7 @@ mod tests {
     //  (panel closed / navigated away / no selection) drops the result.
     #[test]
     fn detail_result_still_wanted_truth_table() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::detail_result_still_wanted as wanted;
         assert!(wanted(true, Some(42), 42));
         // visible but navigated to another entry.
@@ -3239,6 +3339,7 @@ mod tests {
     //  NO_SELECTION (the phantom hover fill fix).
     #[test]
     fn effective_hover_row_requires_pointer_inside() {
+        let _session = crate::clipboard::shared_storage_session();
         assert_eq!(effective_hover_row(true, 3), 3);
         assert_eq!(effective_hover_row(true, 0), 0);
         assert_eq!(effective_hover_row(true, NO_SELECTION), NO_SELECTION);
@@ -3248,6 +3349,7 @@ mod tests {
     }
     #[test]
     fn picker_row_visibility_keeps_overscan_rows_drawable() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::picker_row_is_drawable;
         let viewport = NSRect::new(NSPoint::new(0.0, 100.0), NSSize::new(560.0, 600.0));
         let overscan = 117.0;
@@ -3274,6 +3376,7 @@ mod tests {
     }
     #[test]
     fn picker_visible_range_materializes_only_viewport_rows_with_overscan() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::picker_visible_range;
         let pitches = vec![100.0; 10];
         let viewport = NSRect::new(NSPoint::new(0.0, 350.0), NSSize::new(560.0, 100.0));
@@ -3281,6 +3384,7 @@ mod tests {
     }
     #[test]
     fn oldest_pending_hash_evicts_by_insertion_order_not_map_order() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::{oldest_pending_hash, PendingImage};
         use std::collections::HashMap;
         assert_eq!(oldest_pending_hash(&HashMap::new()), None);
@@ -3303,6 +3407,7 @@ mod tests {
     }
     #[test]
     fn picker_rows_key_changes_when_rendered_inputs_change() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::{picker_rows_key, ClipFilter};
         let base = picker_rows_key(1, "", ClipFilter::All, false);
         let same = picker_rows_key(1, "", ClipFilter::All, false);
@@ -3431,12 +3536,14 @@ mod tests {
     }
     #[test]
     fn empty_text_is_ignored() {
+        let _session = crate::clipboard::shared_storage_session();
         let mut h = vec![entry("a")];
         assert!(!record_text(&mut h, "", 50));
         assert_eq!(h.len(), 1);
     }
     #[test]
     fn duplicate_is_moved_to_front_not_duplicated() {
+        let _session = crate::clipboard::shared_storage_session();
         // Full-list dedup: re-copying an existing text moves the old entry to the front
         // instead of adding a duplicate.
         let mut h = vec![entry("a"), entry("b")];
@@ -3450,6 +3557,7 @@ mod tests {
     }
     #[test]
     fn dedup_updates_the_source_to_the_latest_copy() {
+        let _session = crate::clipboard::shared_storage_session();
         // Re-copying the same text from another app: the dedup move updates the source to the
         // latest copy's app.
         let mut h = Vec::new();
@@ -3464,6 +3572,7 @@ mod tests {
     }
     #[test]
     fn record_keeps_the_source_and_pin_moves_preserve_it() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::pin_entry;
         // The source travels with the entry: pin/move operations preserve it.
         let mut h = Vec::new();
@@ -3477,6 +3586,7 @@ mod tests {
     }
     #[test]
     fn fnv1a64_is_stable_and_distinct() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::fnv1a64;
         // same input -> same hash.
         assert_eq!(fnv1a64(b"png-a"), fnv1a64(b"png-a"));
@@ -3486,6 +3596,7 @@ mod tests {
     }
     #[test]
     fn is_image_extension_covers_common_formats() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::is_image_extension;
         // common image formats (case-insensitive).
         for p in [
@@ -3509,6 +3620,7 @@ mod tests {
     }
     #[test]
     fn ext_to_uti_maps_every_supported_extension() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::{
             ext_to_uti, NSPASTEBOARD_TYPE_BMP, NSPASTEBOARD_TYPE_GIF, NSPASTEBOARD_TYPE_HEIC,
             NSPASTEBOARD_TYPE_JPEG, NSPASTEBOARD_TYPE_PNG, NSPASTEBOARD_TYPE_TIFF,
@@ -3532,6 +3644,7 @@ mod tests {
     }
     #[test]
     fn record_image_dedups_by_bytes_and_updates_source() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::record_image;
         let img_a = image(b"fake-image-bytes-a");
         let img_b = image(b"fake-image-bytes-b");
@@ -3578,6 +3691,7 @@ mod tests {
     }
     #[test]
     fn image_dedup_adopts_a_successful_scan_without_overwriting_one() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::record_image;
         let mut first = image(b"same-qr-image");
         let mut scanned = image(b"same-qr-image");
@@ -3626,6 +3740,7 @@ mod tests {
 
     #[test]
     fn file_image_dedup_adopts_a_successful_scan() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::record_image;
         let first = image_from_file(b"same-file-qr-image", "/tmp/one.png");
         let mut scanned = image_from_file(b"same-file-qr-image", "/tmp/two.png");
@@ -3661,6 +3776,7 @@ mod tests {
 
     #[test]
     fn image_insert_adopts_a_completed_scan_across_entry_kinds() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::record_image;
         let mut scanned_data = image(b"same-cross-kind-qr");
         scanned_data
@@ -3692,6 +3808,7 @@ mod tests {
 
     #[test]
     fn record_image_respects_the_max_cap() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::record_image;
         let mut h = Vec::new();
         for i in 0..3u8 {
@@ -3701,6 +3818,7 @@ mod tests {
     }
     #[test]
     fn image_cache_write_read_delete_roundtrip() {
+        let _session = crate::clipboard::shared_storage_session();
         let _cache_guard = clip_cache_dir_guard();
         use super::{cache_delete_image, cache_read_image, cache_write_image, fnv1a64};
         let bytes = b"cache-roundtrip-bytes";
@@ -3716,6 +3834,7 @@ mod tests {
     }
     #[test]
     fn delete_entry_removes_the_image_cache_file() {
+        let _session = crate::clipboard::shared_storage_session();
         let _cache_guard = clip_cache_dir_guard();
         use super::{
             cache_read_detail_preview, cache_read_image, cache_write_detail_preview, delete_entry,
@@ -3747,6 +3866,7 @@ mod tests {
     }
     #[test]
     fn trim_beyond_max_deletes_dropped_image_cache_files() {
+        let _session = crate::clipboard::shared_storage_session();
         let _cache_guard = clip_cache_dir_guard();
         use super::{cache_read_image, record_image};
         let mut h = Vec::new();
@@ -3766,6 +3886,7 @@ mod tests {
     }
     #[test]
     fn trim_to_max_is_a_no_op_within_the_limit_and_reports_the_tail_it_drops() {
+        let _session = crate::clipboard::shared_storage_session();
         // The config-change path trims through this helper: it has to answer "how many went" so
         // the caller can skip the disk rewrite when nothing did, and it must keep the newest
         // entries (the tail is the oldest).
@@ -3788,6 +3909,7 @@ mod tests {
     }
     #[test]
     fn the_limit_change_persists_the_history_it_positioned_the_selection_against() {
+        let _session = crate::clipboard::shared_storage_session();
         // `save_history` expires before writing. The limit path has already expired and trimmed in
         // one transaction and positions the selection against that result; a second expiry inside
         // the write could delete a record AFTER the positioning, and the index would again name a
@@ -3811,6 +3933,7 @@ mod tests {
     }
     #[test]
     fn a_selection_carries_across_a_shorter_list_by_identity() {
+        let _session = crate::clipboard::shared_storage_session();
         // The selected entry must be found again after the records ahead of it are removed. The
         // old display index (1, pointing at B) would name C in the shorter list -- and the detail
         // pane's save action reads the selection, so it would save the wrong entry.
@@ -3838,6 +3961,7 @@ mod tests {
     /// the keyboard already addresses the new result set.
     #[test]
     fn search_input_commits_the_logical_rows_before_the_deferred_repaint() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::model::{ClipFilter, CLIP_FILTER};
         use super::{
             clip_entry_identity_snapshot, commit_search_query_filter, picker_selection,
@@ -3918,6 +4042,7 @@ mod tests {
     /// or a scan refresh would resolve row 1 in the OLD snapshot and carry Y instead of A.
     #[test]
     fn the_limit_change_commits_the_filtered_rows_and_identity_snapshots_together() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::model::{ClipFilter, CLIP_FILTER};
         use super::{
             clip_entry_identity_snapshot, commit_selection_state_for_history, picker_selection,
@@ -3979,6 +4104,7 @@ mod tests {
 
     #[test]
     fn an_expired_entry_does_not_hold_a_slot_against_the_cap() {
+        let _session = crate::clipboard::shared_storage_session();
         // Unpinning moves an entry to the front of the unpinned block and keeps its timestamp, so
         // an EXPIRED record can sit ahead of a live one. Trimming before expiry would drop the live
         // neighbour to keep the dead record, and the write that follows would delete the dead one
@@ -3997,6 +4123,7 @@ mod tests {
     }
     #[test]
     fn text_record_trim_deletes_dropped_image_cache_files() {
+        let _session = crate::clipboard::shared_storage_session();
         let _cache_guard = clip_cache_dir_guard();
         use super::{cache_read_image, record_image, record_text};
         let mut h = Vec::new();
@@ -4011,6 +4138,7 @@ mod tests {
     }
     #[test]
     fn sweep_clip_image_cache_removes_orphans_and_respects_file_refs() {
+        let _session = crate::clipboard::shared_storage_session();
         let _cache_guard = clip_cache_dir_guard();
         use super::{
             cache_read_detail_preview, cache_read_image, cache_read_preview,
@@ -4059,6 +4187,7 @@ mod tests {
     }
     #[test]
     fn clear_clip_image_cache_wipes_the_test_dir_only() {
+        let _session = crate::clipboard::shared_storage_session();
         let _cache_guard = clip_cache_dir_guard();
         use super::{
             cache_read_image, cache_write_image, clear_image_cache_dir, clip_image_cache_dir,
@@ -4075,6 +4204,7 @@ mod tests {
     }
     #[test]
     fn cache_preview_roundtrip_and_delete_removes_both() {
+        let _session = crate::clipboard::shared_storage_session();
         let _cache_guard = clip_cache_dir_guard();
         use super::{
             cache_delete_image, cache_read_image, cache_read_preview, cache_write_image,
@@ -4093,6 +4223,7 @@ mod tests {
     }
     #[test]
     fn history_serialize_parse_roundtrip_skips_runtime_fields() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::{fnv1a64, parse_history};
         // All three entry kinds + unicode/newline text + pinned + source survive the
         // roundtrip; runtime fields (preview_png/data_path) are NOT serialized.
@@ -4169,6 +4300,7 @@ mod tests {
     }
     #[test]
     fn load_history_keeps_distinct_data_images() {
+        let _session = crate::clipboard::shared_storage_session();
         let _cache_guard = clip_cache_dir_guard();
         use super::{
             cache_write_image, clip_image_path, fnv1a64, history_file_path, load_history,
@@ -4255,6 +4387,7 @@ mod tests {
     }
     #[test]
     fn load_history_skips_expired_entries() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::{expire_entries, now_secs};
         // The persist load path: expired entries (unpinned, past TTL) never reach memory;
         // pinned and fresh ones stay.
@@ -4306,6 +4439,7 @@ mod tests {
     }
     #[test]
     fn history_parse_rejects_corruption_and_future_versions() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::parse_history;
         assert_eq!(parse_history("not toml at all {{{"), None);
         // a future version is rejected.
@@ -4317,6 +4451,7 @@ mod tests {
     }
     #[test]
     fn image_barcode_payloads_round_trip_through_the_encrypted_history_shape() {
+        let _session = crate::clipboard::shared_storage_session();
         let entry = ClipEntry {
             text: String::new(),
             image: Some(super::ImageEntry {
@@ -4360,6 +4495,7 @@ mod tests {
 
     #[test]
     fn worker_restore_recovers_preview_and_drops_broken_data_entries() {
+        let _session = crate::clipboard::shared_storage_session();
         let _cache_guard = clip_cache_dir_guard();
         use super::{cache_write_image, cache_write_preview, fnv1a64, restore_entries_on_worker};
         // The worker pass is the production restore path now: one entry in, non-strict (the
@@ -4506,6 +4642,7 @@ mod tests {
 
     #[test]
     fn worker_restore_strict_batch_failure_blocks_and_leaves_the_disk_untouched() {
+        let _session = crate::clipboard::shared_storage_session();
         let _cache_guard = clip_cache_dir_guard();
         use super::{
             cache_write_image, clip_image_preview_path, fnv1a64, restore_entries_on_worker,
@@ -4565,6 +4702,7 @@ mod tests {
 
     #[test]
     fn worker_restore_regenerates_a_missing_preview_and_the_writeback_roundtrips() {
+        let _session = crate::clipboard::shared_storage_session();
         let _cache_guard = clip_cache_dir_guard();
         use super::{
             cache_generation, cache_write_image, cache_write_preview, fnv1a64,
@@ -4607,6 +4745,7 @@ mod tests {
 
     #[test]
     fn writeback_with_a_stale_generation_is_discarded() {
+        let _session = crate::clipboard::shared_storage_session();
         let _cache_guard = clip_cache_dir_guard();
         use super::{
             cache_generation, cache_write_preview, clip_image_preview_path, fnv1a64,
@@ -4638,6 +4777,7 @@ mod tests {
 
     #[test]
     fn writebacks_for_entries_the_merge_dropped_are_never_written() {
+        let _session = crate::clipboard::shared_storage_session();
         let _cache_guard = clip_cache_dir_guard();
         use super::{clip_image_preview_path, fnv1a64, submit_load_preview_writebacks};
         // A hash nothing references: the merge is the sole arbiter, so this write-back is
@@ -4650,6 +4790,7 @@ mod tests {
 
     #[test]
     fn sensitive_marker_list_covers_the_securing_copy_protocol() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::SENSITIVE_PASTEBOARD_TYPES;
         // All four Securing-Copy markers must be in the skip list.
         assert!(SENSITIVE_PASTEBOARD_TYPES.contains(&"org.nspasteboard.TransientType"));
@@ -4659,6 +4800,7 @@ mod tests {
     }
     #[test]
     fn paste_writeback_skip_only_when_toggle_off_and_marker_present() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::should_skip_paste_writeback;
         // Toggle on (default) -> never skip (used entries keep moving to the top).
         assert!(!should_skip_paste_writeback(true, false));
@@ -4670,6 +4812,7 @@ mod tests {
     }
     #[test]
     fn paste_delete_suppression_hits_the_armed_count_or_marker() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::paste_delete_suppression_hit;
         assert!(paste_delete_suppression_hit(Some(41), 41, false));
         assert!(paste_delete_suppression_hit(Some(41), 42, true));
@@ -4679,6 +4822,7 @@ mod tests {
     }
     #[test]
     fn paste_delete_identity_ignores_reorder_metadata() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::same_clip_entry_identity;
         let target = entry("secret");
         let mut current = entry_with_source("secret", "Other App");
@@ -4690,6 +4834,7 @@ mod tests {
     }
     #[test]
     fn explicit_delete_restore_preserves_metadata_and_original_position() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::{remove_entry_for_undo, restore_entry_at};
         let mut removed = entry_with_source("restore me", "Safari");
         removed.pinned = true;
@@ -4706,6 +4851,7 @@ mod tests {
     }
     #[test]
     fn undo_removal_keeps_image_cache_available_for_restore() {
+        let _session = crate::clipboard::shared_storage_session();
         let _cache_guard = clip_cache_dir_guard();
         use super::{cache_read_image, remove_entry_for_undo, restore_entry_at};
         let image_entry = entry_image(b"undo-cache-bytes");
@@ -4720,6 +4866,7 @@ mod tests {
     }
     #[test]
     fn restore_respects_pinned_boundary_and_deduplicates() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::{remove_entry_for_undo, restore_entry_at};
         let mut pinned = entry("pinned");
         pinned.pinned = true;
@@ -4739,6 +4886,7 @@ mod tests {
     }
     #[test]
     fn clear_scope_keeps_pinned_only_when_requested() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::{remove_history_scope, ClipFilter};
         let mut pinned = entry("keep");
         pinned.pinned = true;
@@ -4753,6 +4901,7 @@ mod tests {
 
     #[test]
     fn clear_scope_follows_the_active_filter_and_query() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::{remove_history_scope, ClipFilter};
         // The header's clear actions are destructive with no undo, so they only ever touch what the
         // user can see: the active filter's category, narrowed by the query.
@@ -4789,6 +4938,7 @@ mod tests {
     /// "today" under the Image filter deleted the day's hidden text entries as well.
     #[test]
     fn a_day_group_clear_only_takes_what_is_on_screen() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::{remove_day_group_scope, ClipFilter, DayGroup};
         let now = super::now_secs();
         let yesterday = Some(ts_with_day_delta(now, 1));
@@ -4814,6 +4964,7 @@ mod tests {
     /// rows of that day, not the whole day.
     #[test]
     fn a_day_group_clear_follows_the_search_query() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::{remove_day_group_scope, ClipFilter, DayGroup};
         let now = super::now_secs();
         let mut history = vec![
@@ -4840,6 +4991,7 @@ mod tests {
     /// group with nothing visible removes nothing.
     #[test]
     fn a_day_group_clear_stops_at_the_day_boundary() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::{remove_day_group_scope, ClipFilter, DayGroup};
         let now = super::now_secs();
         let mut history = vec![
@@ -4881,6 +5033,7 @@ mod tests {
     /// explicit "clear all" takes it.
     #[test]
     fn a_day_group_clear_keeps_pinned_entries_unless_clear_all_asks() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::{remove_day_group_scope, ClipFilter, DayGroup};
         let now = super::now_secs();
         let mut pinned = entry_at("pinned today", Some(now));
@@ -4902,6 +5055,7 @@ mod tests {
     /// appeared, the group-clear tag 1 never matched) and put every older entry in `Earlier`.
     #[test]
     fn day_groups_are_ordered_forwards_through_the_calendar() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::{day_group, DayGroup};
         let now = super::now_secs();
         assert_eq!(day_group(Some(now)), DayGroup::Today);
@@ -4917,6 +5071,7 @@ mod tests {
     }
     #[test]
     fn a_delivered_preview_needs_a_current_generation_epoch_and_selection() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::detail_slot_deliverable;
         // The delivery decision at the end of the (async) preview pipeline. Every axis matters:
         // - a preview generated before a whole-history discard describes a deleted entry,
@@ -4938,6 +5093,7 @@ mod tests {
 
     #[test]
     fn only_our_own_history_temp_files_are_recognized() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::is_history_temp_file_name;
         // Exactly `clipboard-history.toml.tmp<pid>-<generation>`; anything else in that directory
         // (another program's file, a backup, a partial name) must never be swept.
@@ -4968,6 +5124,7 @@ mod tests {
 
     #[test]
     fn a_session_that_cannot_save_always_has_a_notice_to_post() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::{unavailable_copy_key, BlockedReason, StorageState};
         use crate::clipboard::KeyUnavailable;
         // Both failure states must produce a system notification: a session that cannot save, or
@@ -4990,6 +5147,7 @@ mod tests {
 
     #[test]
     fn an_image_without_bytes_is_refused_with_a_visible_notice() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::paste_refused_with_notice;
         // Only an image whose bytes cannot be produced: a text entry, a file entry or an intact
         // image must still go through the normal paste path.
@@ -5001,6 +5159,7 @@ mod tests {
 
     #[test]
     fn discarding_the_history_removes_leftover_temp_files() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::{discard_history_in, is_history_temp_file_name};
         // The cleanup bumps the global generation and clears the shared pending/epoch state, so it
         // must hold the same lock as every other cache test (a private temp dir only isolates files).
@@ -5034,6 +5193,7 @@ mod tests {
 
     #[test]
     fn a_stale_inflight_preview_does_not_block_the_rerecorded_request() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::{
             cache_write_image, request_detail_preview, run_detail_preview_job, DetailPreviewJob,
             ImageEntry, DETAIL_INFLIGHT,
@@ -5150,6 +5310,7 @@ mod tests {
 
     #[test]
     fn a_preview_decoded_before_the_deletion_cannot_be_delivered() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::{offer_detail_preview, DETAIL_PENDING_HD};
         let _cache_guard = clip_cache_dir_guard();
         // Finding: the preview pipeline decodes outside the cache-write lock, so clearing one filter
@@ -5182,6 +5343,7 @@ mod tests {
 
     #[test]
     fn clearing_a_scope_retires_its_hashes_but_keeps_other_records_jobs_alive() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::{
             cache_delete_for_hash, clip_image_preview_path, current_hash_epoch,
             hash_epoch_for_new_job, image_cache::PENDING_IMAGE_DATA, insert_pending_for_tests,
@@ -5250,6 +5412,7 @@ mod tests {
 
     #[test]
     fn an_old_write_cannot_retire_a_rerecorded_entrys_pending_bytes() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::{
             cache_write_image, clip_image_cache_dir, image_cache::PENDING_IMAGE_DATA,
             insert_pending_for_tests, retire_pending_after_write,
@@ -5296,6 +5459,7 @@ mod tests {
 
     #[test]
     fn a_discard_does_not_wait_for_an_in_progress_decode() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::{run_detail_preview_job, wipe_cache_for_discard, DetailPreviewJob};
         use std::os::unix::fs::OpenOptionsExt;
         use std::time::{Duration, Instant};
@@ -5388,6 +5552,7 @@ mod tests {
 
     #[test]
     fn a_preview_finished_after_the_discard_never_reaches_the_slot() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::{cache_generation, offer_detail_preview, DETAIL_PENDING_HD};
         // The window the reviewer found: the worker finishes generating, the discard clears the slot,
         // and only then does the worker store its (now orphaned) preview. The store must be
@@ -5426,6 +5591,7 @@ mod tests {
 
     #[test]
     fn a_job_queued_before_a_discard_cannot_recreate_cache_files() {
+        let _session = crate::clipboard::shared_storage_session();
         let _cache_guard = clip_cache_dir_guard();
         // Recording an image hands its bytes to a background job. Discarding the history must
         // invalidate those jobs: one that was queued (or waiting on the write lock) before the
@@ -5460,6 +5626,7 @@ mod tests {
 
     #[test]
     fn turning_the_feature_off_also_drops_the_undo_slot() {
+        let _session = crate::clipboard::shared_storage_session();
         // A delete parks the entry in a 30s undo slot. Turning the feature off clears the history
         // and its files, so the slot must go too -- otherwise Cmd+Z restores the text and rewrites
         // the file that was just deleted.
@@ -5477,6 +5644,7 @@ mod tests {
 
     #[test]
     fn discarding_the_history_deletes_the_file_and_the_image_cache() {
+        let _session = crate::clipboard::shared_storage_session();
         let _cache_guard = clip_cache_dir_guard();
         use super::discard_history_in;
         // The switch-off and clear-on-quit paths both call this, and it must leave nothing behind:
@@ -5502,6 +5670,7 @@ mod tests {
 
     #[test]
     fn clear_action_labels_name_the_visible_scope() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::{
             clip_clear_action_width, clip_clear_labels, ClipFilter, CLEAR_ACTION_CLICK_SLACK,
         };
@@ -5547,6 +5716,7 @@ mod tests {
 
     #[test]
     fn clipboard_undo_window_and_shortcut_are_strict() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::{clipboard_undo_expired, is_clipboard_undo_shortcut};
         let now = std::time::Instant::now();
         assert!(!clipboard_undo_expired(
@@ -5560,6 +5730,7 @@ mod tests {
     }
     #[test]
     fn paste_kind_prefers_the_file_when_it_still_exists() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::{paste_kind, PasteKind};
         use std::fs;
         // A bare image copy (no source path) -> image data paste.
@@ -5581,6 +5752,7 @@ mod tests {
     }
     #[test]
     fn record_image_file_copies_dedup_by_content_and_keep_the_filename() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::record_image;
         // Re-copying the same path -> dedup by content hash, no duplicate.
         let mut h = Vec::new();
@@ -5650,6 +5822,7 @@ mod tests {
     }
     #[test]
     fn same_hash_file_and_data_entries_keep_shared_cache_until_both_are_gone() {
+        let _session = crate::clipboard::shared_storage_session();
         let _cache_guard = clip_cache_dir_guard();
         use super::{
             cache_read_image, cache_read_preview, cache_write_preview, delete_entry, record_image,
@@ -5692,6 +5865,7 @@ mod tests {
     }
     #[test]
     fn trim_keeps_shared_cache_for_the_surviving_same_hash_entry() {
+        let _session = crate::clipboard::shared_storage_session();
         let _cache_guard = clip_cache_dir_guard();
         use super::{
             cache_read_image, cache_read_preview, cache_write_preview, record_image, record_text,
@@ -5733,6 +5907,7 @@ mod tests {
     }
     #[test]
     fn reference_check_honors_pinned_survivors_for_clear_all() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::hash_referenced_by;
         // Simulates clear-all (keeps pinned): a pinned data entry and an unpinned file
         // entry share a hash -> the dropped file entry's hash is still referenced by the
@@ -5766,6 +5941,7 @@ mod tests {
     }
     #[test]
     fn preferred_uti_picks_the_animated_original_over_static_reencodes() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::{
             preferred_uti, NSPASTEBOARD_TYPE_GIF, NSPASTEBOARD_TYPE_GIF_ALIAS,
             NSPASTEBOARD_TYPE_JPEG, NSPASTEBOARD_TYPE_PNG, NSPASTEBOARD_TYPE_TIFF,
@@ -5822,6 +5998,7 @@ mod tests {
     }
     #[test]
     fn preferred_uti_order_pins_gif_before_static_fallbacks() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::{
             preferred_uti, NSPASTEBOARD_TYPE_BMP, NSPASTEBOARD_TYPE_GIF, NSPASTEBOARD_TYPE_HEIC,
             NSPASTEBOARD_TYPE_PNG, NSPASTEBOARD_TYPE_TIFF,
@@ -5843,6 +6020,7 @@ mod tests {
     }
     #[test]
     fn filtered_indices_hides_images_when_querying() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::{filtered_indices, ClipFilter};
         // Image entries have no text: shown with an empty query, excluded when querying.
         let h = vec![
@@ -5862,6 +6040,7 @@ mod tests {
     }
     #[test]
     fn filtered_indices_matches_qr_payloads_only_while_recognition_is_enabled() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::{filtered_indices_uncached, ClipFilter};
         let mut qr = entry_image(b"qr-search-image");
         qr.image.as_mut().unwrap().barcode_payloads = Some(vec![
@@ -5888,6 +6067,7 @@ mod tests {
 
     #[test]
     fn qr_filter_changes_move_positions_but_not_entry_identity() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::{display_index_of_entry, filtered_indices_uncached, ClipFilter};
         let selected = entry("qr notes");
         let mut scanned = entry_image(b"qr-moving-image");
@@ -5920,6 +6100,7 @@ mod tests {
 
     #[test]
     fn detail_action_is_active_only_for_the_open_selected_row() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::{detail_action_is_active, NO_SELECTION};
         assert!(detail_action_is_active(true, 2, 2));
         assert!(!detail_action_is_active(false, 2, 2));
@@ -5928,6 +6109,7 @@ mod tests {
     }
     #[test]
     fn empty_state_hint_uses_the_live_viewport_height() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::{empty_state_doc_height, header_strip_h, picker_min_height, FOOTER_H};
         // The empty-state minimum is at least a full window containing three same-group records,
         // including the first group's header, and respects the picker floor.
@@ -5949,6 +6131,7 @@ mod tests {
     }
     #[test]
     fn detail_copy_refresh_restores_source_selection_in_filtered_list() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::{visible_selection_for_entry, ClipFilter};
         // After copying an excerpt, the new entry goes to the top; the detail source moves
         // down, but the displayed selection must follow it.
@@ -5972,6 +6155,7 @@ mod tests {
     }
     #[test]
     fn filtered_indices_link_filter_matches_urls_only() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::{filtered_indices, ClipFilter};
         let h = vec![
             entry("hello world"),
@@ -5985,6 +6169,7 @@ mod tests {
     }
     #[test]
     fn tab_filter_cycle_visits_every_category_and_wraps() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::{next_clip_filter, ClipFilter};
         // Tab cycles in the options popover's row order and wraps from the last item.
         assert_eq!(next_clip_filter(ClipFilter::All), ClipFilter::Text);
@@ -5996,6 +6181,7 @@ mod tests {
     }
     #[test]
     fn the_pinned_filter_matches_only_pinned_entries() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::{matches_filter, ClipFilter};
         let mut pinned = entry("pinned");
         pinned.pinned = true;
@@ -6008,6 +6194,7 @@ mod tests {
     }
     #[test]
     fn the_popover_frame_anchors_under_the_options_orb() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::detail::{filter_popover_frame, top_offset_of};
         use super::{POPOVER_TOP, POPOVER_W, SEARCH_H};
         // The picker's content parent is a plain (bottom-up) NSView: the top-anchored offset the
@@ -6049,6 +6236,7 @@ mod tests {
     /// that the menu fits, and never below `POPOVER_MIN_ROW_H`.
     #[test]
     fn a_short_panel_compresses_the_menu_instead_of_clipping_it() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::detail::{
             filter_popover_frame, filter_popover_height, filter_popover_row_h, filter_popover_top,
             top_offset_of,
@@ -6094,6 +6282,7 @@ mod tests {
     /// Its border and shadow, rather than a fill contrast threshold, separate it from the picker.
     #[test]
     fn the_menu_surface_and_its_inks_keep_the_palette_floors() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::{
             popover_check_color, popover_danger, popover_muted, popover_surface,
             PICKER_POPOVER_SURFACE_LIGHT,
@@ -6143,6 +6332,7 @@ mod tests {
     /// two left edges would read as a 2pt step. Pinned so a rim-width change cannot desync them.
     #[test]
     fn menu_rows_clear_the_rim_inward() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::{popover_row_span, POPOVER_BORDER_W, POPOVER_PAD, POPOVER_W};
         let (x, w) = popover_row_span();
         assert!(POPOVER_BORDER_W > 0.0);
@@ -6157,6 +6347,7 @@ mod tests {
     /// its lowest rows could fall outside a short panel).
     #[test]
     fn a_top_anchored_offset_round_trips_in_both_conventions() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::detail::{top_anchored_origin_y, top_offset_of};
         for flipped in [false, true] {
             for (container_h, child_h, top) in [
@@ -6179,6 +6370,7 @@ mod tests {
     /// clear) from outliving its row.
     #[test]
     fn a_row_owns_every_view_it_creates() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::RowHoverViews;
         let sentinel = |n: usize| super::ObjPtr::new(n as *mut objc2::runtime::AnyObject);
         let view = RowHoverViews {
@@ -6202,6 +6394,7 @@ mod tests {
     }
     #[test]
     fn the_options_popover_rows_match_the_filter_order() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::{localized_filter_labels, next_clip_filter, CLIP_FILTER_ROWS};
         assert_eq!(CLIP_FILTER_ROWS.len(), localized_filter_labels().len());
         // Every row's filter is reachable from All by walking the cycle.
@@ -6217,6 +6410,7 @@ mod tests {
     /// 3.5:1 ceiling let it sit at 3.76:1 on the previous menu fill.
     #[test]
     fn popover_check_keeps_the_contrast_floor_on_both_washes() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::{
             picker_popover_active_bg, picker_popover_active_hover_bg, popover_check_color,
             PICKER_POPOVER_SURFACE_LIGHT,
@@ -6240,6 +6434,7 @@ mod tests {
     }
     #[test]
     fn image_row_pitches_follow_the_configured_multiplier_and_the_budget_cap() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::{compute_pitches_for, list_fill_for_budget, row_content_h_for, GROUP_H, ROW_H};
         // The multiplier is an input, not a global read: a 3x image row is three text rows
         // while a text row is unaffected, whatever config happens to say.
@@ -6259,6 +6454,7 @@ mod tests {
 
     #[test]
     fn compute_pitches_sizes_image_rows_for_the_thumbnail() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::{compute_pitches, GROUP_H, ROW_H, THUMB_H};
         // Every row is a uniform 61pt (text and image alike); the first row of the group
         // carries the header, the second (same group) does not.
@@ -6272,6 +6468,7 @@ mod tests {
     }
     #[test]
     fn duplicate_pinned_entry_stays_pinned_and_moves_to_pin_top() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::pin_entry;
         // After pinning B, re-copying B keeps it pinned and moves it to the top of the
         // pinned block.
@@ -6295,6 +6492,7 @@ mod tests {
     }
     #[test]
     fn newest_goes_first() {
+        let _session = crate::clipboard::shared_storage_session();
         let mut h = Vec::new();
         record_text(&mut h, "first", 50);
         record_text(&mut h, "second", 50);
@@ -6302,6 +6500,7 @@ mod tests {
     }
     #[test]
     fn overflow_is_trimmed() {
+        let _session = crate::clipboard::shared_storage_session();
         // Entries beyond the cap are trimmed from the tail.
         let mut h = Vec::new();
         for i in 0..5 {
@@ -6313,12 +6512,14 @@ mod tests {
     }
     #[test]
     fn zero_max_records_nothing() {
+        let _session = crate::clipboard::shared_storage_session();
         let mut h = Vec::new();
         assert!(!record_text(&mut h, "x", 0));
         assert!(h.is_empty());
     }
     #[test]
     fn pinned_entries_stay_on_top_of_new_records() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::{pin_entry, unpin_entry};
         // After pinning B, a new copy of C lands after the pinned block (B stays on top).
         let mut h = Vec::new();
@@ -6338,6 +6539,7 @@ mod tests {
     }
     #[test]
     fn pin_moves_entry_to_top_and_is_idempotent() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::pin_entry;
         let mut h = Vec::new();
         record_text(&mut h, "A", 50);
@@ -6355,6 +6557,7 @@ mod tests {
     }
     #[test]
     fn delete_entry_removes_by_index_and_ignores_out_of_range() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::delete_entry;
         let mut h = Vec::new();
         record_text(&mut h, "A", 50);
@@ -6372,6 +6575,7 @@ mod tests {
     }
     #[test]
     fn delete_pinned_entry_keeps_others_pinned() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::{delete_entry, pin_entry};
         let mut h = Vec::new();
         record_text(&mut h, "A", 50);
@@ -6388,6 +6592,7 @@ mod tests {
     }
     #[test]
     fn expire_entries_respects_pin_ttl_and_legacy_entries() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::expire_entries;
         // An entry with an explicit timestamp.
         let mk = |text: &str, pinned: bool, copied_at: Option<u64>| ClipEntry {
@@ -6430,6 +6635,7 @@ mod tests {
     }
     #[test]
     fn expire_entries_deletes_image_cache_only_when_unreferenced() {
+        let _session = crate::clipboard::shared_storage_session();
         let _cache_guard = clip_cache_dir_guard();
         use super::expire_entries;
         let img = image(b"expire-cache-test-bytes");
@@ -6483,6 +6689,7 @@ mod tests {
     }
     #[test]
     fn filtered_indices_matches_case_insensitively() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::{filtered_indices, ClipFilter};
         let h = vec![
             entry("Apple Pie"),
@@ -6504,6 +6711,7 @@ mod tests {
     }
     #[test]
     fn filtered_indices_handles_cjk_emoji_and_combining_input() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::{filtered_indices, ClipFilter};
         let h = vec![
             entry("中文输入法候选词"),
@@ -6518,6 +6726,7 @@ mod tests {
     }
     #[test]
     fn mapped_index_goes_through_the_filtered_list() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::{filtered_indices, mapped_index, ClipFilter};
         let h = vec![
             entry("Apple"),
@@ -6537,6 +6746,7 @@ mod tests {
     }
     #[test]
     fn estimate_lines_handles_width_and_newlines() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::estimate_lines;
         // short text stays on one line.
         assert_eq!(estimate_lines("hello", 60), 1);
@@ -6553,6 +6763,7 @@ mod tests {
     }
     #[test]
     fn estimate_lines_keeps_unicode_grapheme_sequences_in_one_fallback_line() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::estimate_lines;
         // Emoji ZWJ sequences and combining marks must not panic or be treated as truncation
         // boundaries; this fallback only estimates detail height when AppKit is unavailable.
@@ -6565,6 +6776,7 @@ mod tests {
     }
     #[test]
     fn row_pitch_is_fixed_per_kind_with_group_headers() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::{compute_pitches, GROUP_H, ROW_H};
         // In the same time group: the first row carries the header; the rest share an
         // identical pitch (short/long alike).
@@ -6576,6 +6788,7 @@ mod tests {
     }
     #[test]
     fn group_headers_break_into_new_groups() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::{compute_pitches, GROUP_H, ROW_H};
         // The first entry (no timestamp -> Earlier) carries the header; the rest of the
         // same group does not.
@@ -6610,6 +6823,7 @@ mod tests {
     /// so asserting all four combinations there pins the rule for both.
     #[test]
     fn row_backdrop_wash_selection_beats_hover() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::detail::row_backdrop_wash;
         for dark in [false, true] {
             let palette = crate::theme::ui_palette_for_mode(dark);
@@ -6650,6 +6864,7 @@ mod tests {
 
     #[test]
     fn classify_text_distinguishes_urls_and_code() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::{classify_text, TextKind};
         // URL: a scheme or a www. prefix.
         assert_eq!(classify_text("https://github.com"), TextKind::Url);
@@ -6690,6 +6905,7 @@ mod tests {
     }
     #[test]
     fn formatted_code_breaks_at_safe_points_and_maps_back_to_source() {
+        let _session = crate::clipboard::shared_storage_session();
         use crate::clipboard_highlight::format_code_for_display;
         use objc2_foundation::NSRange;
         let source =
@@ -6712,6 +6928,7 @@ mod tests {
     /// 来源 / 类型 / 尺寸 / 大小 / 复制时间, with an em dash wherever the entry has nothing.
     #[test]
     fn meta_table_follows_the_mock_row_order_and_values() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::{entry_kind_label, meta_table, MetaField};
         assert_eq!(
             MetaField::ALL.map(MetaField::label_key),
@@ -6764,6 +6981,7 @@ mod tests {
     /// "0.98 KB" or "1.0 KiB").
     #[test]
     fn format_byte_size_uses_the_mocks_decimal_units() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::format_byte_size;
         assert_eq!(
             format_byte_size(48),
@@ -6807,6 +7025,7 @@ mod tests {
     /// Screen availability selects the HTML desktop split or narrow replacement.
     #[test]
     fn detail_pane_mode_switch_is_the_mocks_breakpoint() {
+        let _session = crate::clipboard::shared_storage_session();
         assert!(super::detail_expands_at_width(840.0));
         assert!(!super::detail_expands_at_width(841.0));
         let desktop = super::picker_layout(1440.0, true);
@@ -6830,6 +7049,7 @@ mod tests {
     /// silently restoring the 380ms veil over content whose layout has already finished.
     #[test]
     fn detail_content_animates_with_the_fast_duration() {
+        let _session = crate::clipboard::shared_storage_session();
         let entrance = super::detail_animation_duration(true);
         assert_eq!(entrance, crate::theme::ANIMATION_DURATION_FAST);
         assert!(entrance < crate::theme::ANIMATION_DURATION_MEDIUM);
@@ -6844,6 +7064,7 @@ mod tests {
     /// strip, above the footer, the full width.
     #[test]
     fn detail_body_rect_is_the_picker_body() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::{detail_content_frame, header_strip_h, FOOTER_H};
         use objc2_foundation::NSSize;
         let panel = NSSize::new(560.0, 584.0);
@@ -6860,6 +7081,7 @@ mod tests {
     /// made this a header read was an NSImage rep geometry proxy that had no `pixelsWide`.
     #[test]
     fn png_pixel_size_reads_the_ihdr() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::png_pixel_size;
         let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
         png.extend_from_slice(&13u32.to_be_bytes());
@@ -6882,6 +7104,7 @@ mod tests {
     /// copy from another year cannot read as this one.
     #[test]
     fn copied_at_label_is_an_ordered_date_and_time() {
+        let _session = crate::clipboard::shared_storage_session();
         let s = super::copied_at_label(1_755_000_000);
         let shape = super::tf(
             "clipboard.meta_copied_at_value",
@@ -6926,6 +7149,7 @@ mod tests {
 
     #[test]
     fn format_save_stamp_is_yyyy_mm_dd_hh_mm_ss_with_dots() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::format_save_stamp;
         // Timezone-independent structure assertion: length 19, shaped
         // "YYYY-MM-DD HH.MM.SS" (the time separators MUST be dots -- colons are
@@ -6949,6 +7173,7 @@ mod tests {
     }
     #[test]
     fn nav_arrow_moves_and_wraps() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::{nav_arrow, NO_SELECTION};
         // Down advances, up retreats, wrapping at both ends.
         assert_eq!(nav_arrow(125, 0, 3), Some(1));
@@ -6965,6 +7190,7 @@ mod tests {
     }
     #[test]
     fn selection_scroll_offset_keeps_the_selected_row_visible() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::selection_scroll_offset;
         // A row below the viewport scrolls down until its bottom meets the viewport bottom.
         assert_eq!(
@@ -6989,6 +7215,7 @@ mod tests {
     }
     #[test]
     fn clamp_selection_after_delete_lands_on_the_new_tail() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::{clamp_selection, NO_SELECTION};
         // After deleting the tail: an out-of-range selection clamps to the new tail
         // (the core scenario of this fix).
@@ -7012,6 +7239,7 @@ mod tests {
     /// display, outside its visible area) fell back to the primary display too.
     #[test]
     fn picker_host_screen_follows_the_cursor() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::picker_host_screen;
         use super::DisplayArea;
         use objc2_foundation::{NSPoint, NSRect, NSSize};
@@ -7093,6 +7321,7 @@ mod tests {
     /// screen's origin rather than pushed off it.
     #[test]
     fn picker_placement_centers_or_follows_the_cursor_within_one_screen() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::{picker_frame_centered, picker_frame_for};
         use objc2_foundation::{NSPoint, NSRect, NSSize};
 
@@ -7198,6 +7427,7 @@ mod tests {
     /// composition is what let AppKit move a placed panel.
     #[test]
     fn the_summon_placement_composes_the_shadow_padding_per_mode() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::{configured_picker_frame, picker_frame_centered, picker_frame_for};
         use objc2_foundation::{NSPoint, NSRect, NSSize};
         let screen = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1470.0, 923.0));
@@ -7254,6 +7484,7 @@ mod tests {
     /// not, and AppKit moved it back.
     #[test]
     fn a_panel_that_exactly_fits_is_placed_at_the_edge() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::{picker_frame_for, PICKER_EDGE_MARGIN};
         use objc2_foundation::{NSPoint, NSRect, NSSize};
         let placeable = NSRect::new(NSPoint::new(64.0, 64.0), NSSize::new(640.0, 400.0));
@@ -7295,6 +7526,7 @@ mod tests {
 
     #[test]
     fn picker_frame_follows_cursor_with_flips() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::{picker_frame_for, PICKER_CURSOR_OFF, PICKER_EDGE_MARGIN};
         use objc2_foundation::{NSPoint, NSRect, NSSize};
         let screen = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1440.0, 900.0));
@@ -7319,6 +7551,7 @@ mod tests {
     }
     #[test]
     fn detail_frame_stays_right_of_picker_and_clamps() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::{detail_frame_for, DETAIL_GAP, PICKER_EDGE_MARGIN};
         use objc2_foundation::{NSPoint, NSRect, NSSize};
         let screen = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1440.0, 900.0));
@@ -7371,6 +7604,7 @@ mod tests {
     }
     #[test]
     fn detail_group_centers_picker_and_keeps_detail_on_the_right() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::{detail_group_frames, DETAIL_GAP, PICKER_EDGE_MARGIN, PICKER_W};
         use objc2_foundation::{NSPoint, NSRect, NSSize};
         let screen = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1920.0, 1080.0));
@@ -7395,6 +7629,7 @@ mod tests {
     }
     #[test]
     fn detail_group_clamps_without_flipping_on_a_narrow_screen() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::{detail_group_frames, PICKER_EDGE_MARGIN, PICKER_W};
         use objc2_foundation::{NSPoint, NSRect, NSSize};
         let screen = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1000.0, 800.0));
@@ -7420,6 +7655,7 @@ mod tests {
     /// anchor but only used its y, so opening the detail snapped a dragged panel back to the middle.
     #[test]
     fn detail_group_starts_from_the_dragged_anchor_when_there_is_one() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::{detail_group_frames, DETAIL_GAP, PICKER_EDGE_MARGIN, PICKER_W};
         use objc2_foundation::{NSPoint, NSRect, NSSize};
         let screen = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1920.0, 1080.0));
@@ -7465,6 +7701,7 @@ mod tests {
 
     #[test]
     fn detail_text_units_scales_with_width() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::detail_text_units;
         // The row content width (~520pt) maps to ~60 units, the same basis as the row buttons.
         let cw = super::content_width();
@@ -7477,6 +7714,7 @@ mod tests {
     /// pane padding around it (the mock's detail pane is one column, body above table below).
     #[test]
     fn detail_text_size_reports_body_height_capped_by_the_pane() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::TextKind;
         use crate::clipboard::{
             detail_max_height, detail_pane_layout, detail_text_size, meta_table_field_count,
@@ -7529,6 +7767,7 @@ mod tests {
     }
     #[test]
     fn toggle_pin_on_roundtrips_pinned_state() {
+        let _session = crate::clipboard::shared_storage_session();
         use super::toggle_pin_on;
         let mut h = vec![entry("a"), entry("b"), entry("c")];
         // Pin: the entry moves to the top of the pinned block; returns (true, new index 0).
@@ -7551,6 +7790,7 @@ mod tests {
     }
     #[test]
     fn toggle_pin_on_returns_new_index_for_follow_selection() {
+        let _session = crate::clipboard::shared_storage_session();
         // Follow-pin selection locates the entry by its POST-REORDER index; the old index
         // already points at a different entry after the reorder.
         use super::{pin_entry, unpin_entry};
@@ -7575,6 +7815,7 @@ mod tests {
     #[test]
     #[ignore]
     fn picker_rebuild_smoke() {
+        let _session = crate::clipboard::shared_storage_session();
         smoke_runner!("picker_rebuild_smoke", 1, {
             // The child is the process that ran the assertions, so its recorded verdict is
             // what this parent reports; it never infers one from the exit status.
@@ -7592,6 +7833,7 @@ mod tests {
     #[test]
     #[ignore]
     fn toast_bubble_smoke() {
+        let _session = crate::clipboard::shared_storage_session();
         smoke_runner!("toast_bubble_smoke", 1, {
             crate::smoke_verdict::run_smoke_child("toast_bubble_smoke", &["--smoke-toast"]);
         });
@@ -7604,6 +7846,7 @@ mod tests {
     /// would break.
     #[test]
     fn a_paused_session_stays_paused_across_disable_and_enable() {
+        let _session = crate::clipboard::shared_storage_session();
         let _gate = gate_lock();
         use crate::runtime_config::{pause_gate_action, PauseGateAction};
         // Paused: the persisted intent and the gate both say so.
@@ -7627,6 +7870,7 @@ mod tests {
     /// identity that was resolved when it was alive.
     #[test]
     fn the_recorded_source_uses_the_snapshot_taken_at_copy_time() {
+        let _session = crate::clipboard::shared_storage_session();
         // A snapshot whose PID no longer resolves still carries its identity.
         let snapshot = crate::clipboard::monitor::SourceSnapshot {
             name: "Example".to_string(),
@@ -7652,5 +7896,114 @@ mod tests {
         let (name, key) = crate::clipboard::monitor::record_source(&empty);
         assert_eq!(name, "Gone");
         assert!(key.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod shared_session_tests {
+    use super::*;
+    use crate::clipboard::storage::{self, StorageState};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// The fixture puts the session back exactly: an `Uninitialized` session with a key is not a
+    /// `Ready` one, and `state()` answers the test affordance for both, so the raw snapshot is what
+    /// this asserts. The lock is reentrant, so the outer fixture can hold the session while the inner
+    /// one plays the part of a test body.
+    #[test]
+    fn the_fixture_restores_an_uninitialized_session_with_its_key() {
+        let _outer = crate::clipboard::shared_storage_session();
+        let original = storage::session_snapshot_for_tests();
+        storage::restore_session_for_tests(storage::SessionSnapshot::uninitialized_with(
+            crate::clipboard::keyring::test_key(),
+        ));
+        {
+            let _inner = crate::clipboard::shared_storage_session();
+            storage::set_unavailable(crate::clipboard::keyring::KeyUnavailable::Missing);
+            assert!(matches!(
+                storage::session_snapshot_for_tests().state_for_tests(),
+                StorageState::Unavailable(_)
+            ));
+        }
+        let after = storage::session_snapshot_for_tests();
+        assert!(
+            matches!(after.state_for_tests(), StorageState::Uninitialized),
+            "the fixture must restore Uninitialized, not Ready: got {:?}",
+            after.state_for_tests()
+        );
+        assert!(after.has_key_for_tests(), "the saved key must be put back");
+        storage::restore_session_for_tests(original);
+    }
+
+    /// The interleaving that used to flake: while one test holds the session, another thread cannot
+    /// acquire it, and once the holder releases it the store succeeds. The contention is *observed*
+    /// with a non-blocking attempt rather than inferred from a timeout, so an implementation that
+    /// forgot to hold the lock fails this test instead of passing it by luck of scheduling.
+    #[test]
+    fn a_payload_store_waits_for_a_test_that_holds_the_session() {
+        let (held_tx, held_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _session = crate::clipboard::shared_storage_session();
+            storage::set_unavailable(crate::clipboard::keyring::KeyUnavailable::Missing);
+            held_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        });
+        held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // The holder owns the lock now: another thread's non-blocking attempt must fail.
+        let (probe_tx, probe_rx) = mpsc::channel();
+        let prober = std::thread::spawn(move || {
+            probe_tx.send(storage::try_test_lock().is_none()).unwrap();
+        });
+        assert!(
+            probe_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the prober must report"),
+            "another thread must not be able to take the session while a test holds it"
+        );
+        prober.join().unwrap();
+
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+
+        // Free again: take the session like any other test, then the store succeeds. Without taking
+        // it, another parallel test could park the state in `Unavailable` between the join and the
+        // store, which is the very race this test exists to model.
+        let _session = crate::clipboard::shared_storage_session();
+        storage::set_ready(crate::clipboard::keyring::test_key());
+        let stored = crate::clipboard::rich::store(
+            crate::clipboard::model::RichFormat::Rtf,
+            b"{\rtf1 blocked}",
+        );
+        assert!(
+            stored.is_some(),
+            "the store must succeed once the session is free"
+        );
+    }
+
+    /// A test body that panics while holding the session still restores it: Drop runs during
+    /// unwinding, and a leaked `Unavailable` would fail every later payload test.
+    #[test]
+    fn a_panicking_test_still_restores_the_session() {
+        let _outer = crate::clipboard::shared_storage_session();
+        let before = storage::session_snapshot_for_tests()
+            .state_for_tests()
+            .clone();
+        let result = std::panic::catch_unwind(|| {
+            let _inner = crate::clipboard::shared_storage_session();
+            storage::set_unavailable(crate::clipboard::keyring::KeyUnavailable::Missing);
+            panic!("a test body panics while holding the session");
+        });
+        assert!(
+            result.is_err(),
+            "the panic must propagate to this assertion"
+        );
+        let after = storage::session_snapshot_for_tests();
+        assert_eq!(
+            after.state_for_tests(),
+            &before,
+            "the fixture must restore the session even when the test panics"
+        );
     }
 }

@@ -943,6 +943,7 @@ mod tests {
     /// "where this event happened".
     #[test]
     fn the_released_panel_moves_by_the_pointers_own_travel() {
+        let _session = crate::clipboard::shared_storage_session();
         let picker = rect(415.0, 291.0, 640.0, 408.0);
         // AppKit screen space is bottom-left; the numbers are the live measurement.
         let down = NSPoint::new(575.0, 657.0);
@@ -958,6 +959,7 @@ mod tests {
     /// leaves the panel exactly where it was, however far the last intermediate move got.
     #[test]
     fn a_release_at_the_press_point_leaves_the_panel_alone() {
+        let _session = crate::clipboard::shared_storage_session();
         let picker = rect(415.0, 291.0, 640.0, 408.0);
         let at = NSPoint::new(575.0, 657.0);
         assert_eq!(dragged_picker_rect(picker, at, at), picker);
@@ -965,6 +967,7 @@ mod tests {
 
     #[test]
     fn a_panel_inside_the_screen_is_left_alone() {
+        let _session = crate::clipboard::shared_storage_session();
         let picker = rect(400.0, 300.0, 560.0, 500.0);
         let correction = drag_release_correction(picker, None, screen());
         assert_eq!(correction, NSPoint::new(0.0, 0.0));
@@ -973,6 +976,7 @@ mod tests {
     /// The property that matters: whatever the drag produced, the picker ends up whole on screen.
     #[test]
     fn the_released_picker_always_ends_up_fully_inside() {
+        let _session = crate::clipboard::shared_storage_session();
         let screen = screen();
         for (x, y) in [
             (-200.0, 300.0),
@@ -1005,6 +1009,7 @@ mod tests {
     /// detail hanging off the right edge.
     #[test]
     fn an_open_detail_is_corrected_with_the_picker_as_one_group() {
+        let _session = crate::clipboard::shared_storage_session();
         let screen = screen();
         let picker = rect(900.0, 300.0, 560.0, 500.0); // right edge 1460 > 1440
         let detail = rect(1476.0, 300.0, 480.0, 500.0);
@@ -1036,6 +1041,7 @@ mod tests {
     /// picker -- which the user just grabbed -- stays whole.
     #[test]
     fn a_group_wider_than_the_screen_pins_the_picker_to_the_leading_edge() {
+        let _session = crate::clipboard::shared_storage_session();
         let screen = rect(0.0, 0.0, 900.0, 860.0);
         let picker = rect(-120.0, 300.0, 560.0, 500.0);
         let detail = rect(456.0, 300.0, 480.0, 500.0);
@@ -1048,6 +1054,7 @@ mod tests {
     /// grabbed again. The earlier order aligned the bottom and left the top edge above the display.
     #[test]
     fn a_panel_taller_than_the_screen_keeps_its_top_edge_reachable() {
+        let _session = crate::clipboard::shared_storage_session();
         let screen = rect(0.0, 0.0, 1440.0, 700.0);
         let picker = rect(400.0, 500.0, 560.0, 900.0);
         let correction = drag_release_correction(picker, None, screen);
@@ -1072,6 +1079,7 @@ mod tests {
     /// off that display -- which is what the unclamped origin would do.
     #[test]
     fn a_restored_picker_is_clamped_into_the_screen_it_is_on() {
+        let _session = crate::clipboard::shared_storage_session();
         let narrow = rect(0.0, 0.0, 1000.0, 860.0);
         let unclamped = NSPoint::new(628.0, 300.0);
         let size = NSSize::new(560.0, 500.0);
@@ -1094,6 +1102,7 @@ mod tests {
 
     #[test]
     fn the_dragged_anchor_is_used_until_the_showing_hides() {
+        let _session = crate::clipboard::shared_storage_session();
         let _guard = popover_test_lock();
         // One test, not two: the anchor is process-global state, and two tests setting and clearing it
         // race each other under the harness's parallel threads (the failure that produced this shape).
@@ -1127,6 +1136,7 @@ mod tests {
     /// own gesture instead. The boundary is inclusive, like every other hit test in this panel.
     #[test]
     fn the_list_viewport_is_declined_by_the_drag_surface() {
+        let _session = crate::clipboard::shared_storage_session();
         let viewport = rect(0.0, 44.0, 560.0, 400.0);
         assert!(point_in_list_region(NSPoint::new(0.0, 44.0), viewport));
         assert!(point_in_list_region(NSPoint::new(280.0, 200.0), viewport));
@@ -1147,6 +1157,7 @@ mod tests {
     /// test fail and leaves the pure-decision assertions green.
     #[test]
     fn a_blank_click_dismisses_and_a_drag_does_not() {
+        let _session = crate::clipboard::shared_storage_session();
         let _guard = popover_test_lock();
         let press = |moved: bool| {
             *DRAG.lock().unwrap() = Some(PanelDrag {
@@ -1194,6 +1205,7 @@ mod tests {
     /// The decision, asserted case by case around the same seam.
     #[test]
     fn only_a_travelled_press_keeps_the_popover_open() {
+        let _session = crate::clipboard::shared_storage_session();
         let _guard = popover_test_lock();
         assert_eq!(popover_release(false, false), PopoverRelease::Nothing);
         assert_eq!(popover_release(false, true), PopoverRelease::Nothing);
@@ -1209,6 +1221,7 @@ mod tests {
     /// acts on is asserted separately by `only_a_travelled_press_keeps_the_popover_open`.
     #[test]
     fn a_release_consumes_the_pending_press_once() {
+        let _session = crate::clipboard::shared_storage_session();
         let _guard = popover_test_lock();
         let press = |moved: bool| {
             *DRAG.lock().unwrap() = Some(PanelDrag {
@@ -1244,6 +1257,7 @@ mod tests {
 
     #[test]
     fn a_closed_popover_cannot_be_dismissed_by_a_late_release() {
+        let _session = crate::clipboard::shared_storage_session();
         let _guard = popover_test_lock();
         note_popover_outside_press(true);
         assert!(popover_press_pending());
@@ -1290,6 +1304,7 @@ mod tests {
     /// is outside the menu's frame, so taking it would close the menu during a drag.
     #[test]
     fn the_popover_is_declined_by_the_drag_surface() {
+        let _session = crate::clipboard::shared_storage_session();
         let popover = rect(320.0, 250.0, 236.0, 334.0);
         assert!(rect_contains_point(popover, NSPoint::new(320.0, 250.0)));
         assert!(rect_contains_point(popover, NSPoint::new(438.0, 400.0)));

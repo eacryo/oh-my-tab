@@ -777,6 +777,7 @@ mod tests {
 
     #[test]
     fn link_classification_keeps_only_valid_http_targets_openable() {
+        let _session = crate::clipboard::shared_storage_session();
         let valid = classify_barcode_payload("https://example.com/a?x=1");
         assert_eq!(valid.kind, BarcodeKind::Link);
         assert_eq!(
@@ -823,6 +824,7 @@ mod tests {
 
     #[test]
     fn mail_and_phone_classification_follow_the_writable_forms() {
+        let _session = crate::clipboard::shared_storage_session();
         let mail = classify_barcode_payload("mailto:person@example.com?subject=x");
         assert_eq!(mail.kind, BarcodeKind::Email);
         assert_eq!(
@@ -846,6 +848,7 @@ mod tests {
 
     #[test]
     fn wifi_fields_honor_escapes_and_never_turn_the_password_into_payload_loss() {
+        let _session = crate::clipboard::shared_storage_session();
         let wifi = classify_barcode_payload("WIFI:S:Home\\;Net;T:WPA;P:pa\\:ss\\;word;;");
         assert_eq!(wifi.kind, BarcodeKind::Wifi);
         let network = wifi.wifi.expect("a SSID makes a Wi-Fi network");
@@ -857,6 +860,7 @@ mod tests {
 
     #[test]
     fn enabled_barcode_payloads_follow_the_switch_and_ignore_empty_scans() {
+        let _session = crate::clipboard::shared_storage_session();
         let image = |payloads: Option<Vec<String>>| ImageEntry {
             uti: "public.png".to_string(),
             hash: 7,
@@ -880,6 +884,7 @@ mod tests {
 
     #[test]
     fn barcode_row_text_flattens_multiline_payloads_before_joining() {
+        let _session = crate::clipboard::shared_storage_session();
         let payloads = vec![
             "BEGIN:VCARD\nFN:Ada\r\nEND:VCARD".to_string(),
             "https://example.com".to_string(),
@@ -892,6 +897,7 @@ mod tests {
 
     #[test]
     fn scan_lifecycle_accepts_only_the_same_generation_epoch_and_enabled_scan() {
+        let _session = crate::clipboard::shared_storage_session();
         assert!(barcode_scan_result_applicable(2, 2, 3, 3, 4, 4, true));
         assert!(!barcode_scan_result_applicable(1, 2, 3, 3, 4, 4, true));
         assert!(!barcode_scan_result_applicable(2, 2, 2, 3, 4, 4, true));
@@ -901,6 +907,7 @@ mod tests {
 
     #[test]
     fn detail_refresh_uses_the_rendered_entry_identity_after_reordering() {
+        let _session = crate::clipboard::shared_storage_session();
         let image = |hash| ClipEntry {
             text: String::new(),
             image: Some(ImageEntry {
@@ -957,6 +964,7 @@ mod tests {
 
     #[test]
     fn scan_byte_budget_admits_only_within_the_cap() {
+        let _session = crate::clipboard::shared_storage_session();
         assert!(barcode_scan_byte_budget_admits(0, 1024));
         assert!(barcode_scan_byte_budget_admits(
             BARCODE_SCAN_PENDING_BYTES_BUDGET - 1,
@@ -970,6 +978,7 @@ mod tests {
 
     #[test]
     fn disabling_recognition_invalidates_scans_queued_before_the_boundary() {
+        let _session = crate::clipboard::shared_storage_session();
         let before = barcode_recognition_generation();
         note_barcode_recognition_disabled();
         let after = barcode_recognition_generation();
@@ -984,6 +993,7 @@ mod tests {
 
     #[test]
     fn scan_inflight_keys_distinguish_recognition_generations() {
+        let _session = crate::clipboard::shared_storage_session();
         let old = barcode_scan_inflight_key(7, 2, 3, 4);
         let new = barcode_scan_inflight_key(7, 2, 3, 5);
         assert_ne!(old, new);
@@ -992,6 +1002,7 @@ mod tests {
 
     #[test]
     fn scan_results_fill_unscanned_matching_entries_without_overwriting() {
+        let _session = crate::clipboard::shared_storage_session();
         let image = |hash, payloads: Option<Vec<String>>, source_path: Option<&str>| ClipEntry {
             text: String::new(),
             image: Some(ImageEntry {
@@ -1038,6 +1049,7 @@ mod tests {
 
     #[test]
     fn vision_scans_a_real_qr_png_locally() {
+        let _session = crate::clipboard::shared_storage_session();
         let png = include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/qr-link.png"

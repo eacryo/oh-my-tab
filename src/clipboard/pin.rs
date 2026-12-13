@@ -108,6 +108,7 @@ mod tests {
 
     #[test]
     fn pinning_freezes_the_first_height_and_unpinning_clears_it() {
+        let _session = crate::clipboard::shared_storage_session();
         with_clean_pin(|| {
             assert!(!is_pinned(), "a fresh panel starts unpinned");
             assert_eq!(frozen_height(), None);
@@ -135,6 +136,7 @@ mod tests {
     /// captured before a hide must not still be current after the next show.
     #[test]
     fn a_generation_from_a_previous_showing_is_stale() {
+        let _session = crate::clipboard::shared_storage_session();
         let first = begin_showing();
         assert!(showing_is_current(first));
 
