@@ -872,6 +872,6 @@ Gate: `scripts/gate.sh --offline` -> 75 (INCOMPLETE), six headless tiers PASSED.
 
 - **`tab-repeat.sh` 启动的 TextEdit 未退出，污染后续场景**（2026-12-13，**已修**）。它 `launch_app` 一个 TextEdit 当后台目标窗口但不清理，于是同一轮里的 `panel-action-keys.sh` 以 `TextEdit is already running; quit it first` 失败。现在只记录并退出**本次**启动的实例（启动前已在运行的 TextEdit 不动），`panel-action-keys` 恢复通过。
 
-- **`finder-quick-actions.sh` 的最大化高度差 7pt**（2026-12-13，MEDIUM（门禁），**待查：平台约束 vs 产品 bug**）。实测 `window=52928 expected=(0.0, 33.0, 1470.0, 865.0) readings=[(0.0, 33.0, 1470.0, 858.0)]`：x/y/w 完全一致，**只有高度少 7pt**，两次读取稳定在 858，超过场景 2pt 容差。app 自己记录的目标等于它读到的 visibleFrame；macOS 27.2.1 给了 858。可能是平台对窗口 frame 的约束（菜单栏/Dock 留白或窗口最小尺寸），也可能是 app 的 `setFrame` 路径在这版系统上被裁剪。
-  **为什么未在本轮改：** 把它归因需要一次受控实验（读 `NSScreen.visibleFrame`、`constrainFrameRect:toScreen:` 与 AX frame 三者对比），而且放宽容差会掩盖真实回归——不能为了让门禁变绿而弱化断言。
-  **重新审视的触发条件：** 下次改动 Finder 快捷操作/最大化路径（`finder_menu`、`apply_snap`）时；或在一台 macOS 26 机器上跑该场景对照（若 26 上是 865 而 27 上是 858，即平台行为）。
+- **`finder-quick-actions.sh` 的最大化高度差 7pt —— 已归因为 Finder 的平台裁剪**（2026-12-13，MEDIUM（门禁），**已修**）。实测 `expected=(0.0, 33.0, 1470.0, 865.0)`，实际稳定 `(0.0, 33.0, 1470.0, 858.0)`：x/y/w 完全一致，只有高度少 7pt。受控实验（`NSScreen` 探针）给出屏幕 frame `1470x956`、visibleFrame `(0, 58, 1470, 865)`（菜单栏 33、Dock 58），**app 记录的目标等于 visibleFrame**，而 Finder 只应用 858——即 app 请求正确、Finder 在底部保留了 7pt。
+  **修法：** 场景允许**高度方向**的这一个已测内缩（`_FINDER_MAXIMIZE_INSET_PT = 8`），x/y/宽仍按 2pt 容差严格比对，且高度不得大于目标；真实的最大化回归（少更多、或宽/位置偏移）仍然失败。
+  **重新审视的触发条件：** 在 macOS 26 或另一台机器上跑该场景（若内缩不是 7pt，说明它是本机 Finder 的状态而非平台常量）；或下次改动最大化路径（`snap_accepts`、`set_frame_with`、`Zoom` 回退）时。

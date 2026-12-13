@@ -66,8 +66,32 @@ rm -f "$state_file" "${state_file%.json}.tmp"
 #    steal) and opens its own window.
 if [ "$launch_target" = "1" ]; then
     echo "e2e: launching a background target window (TextEdit)"
-    cua-driver call launch_app '{"name":"TextEdit"}' >/dev/null 2>&1 \
-        || fail "could not launch TextEdit as a target"
+    # Only an instance this run starts is ours to stop: a TextEdit the person already had is left
+    # alone, and leaving ours behind makes the next scenario refuse to run (panel-action-keys needs
+    # TextEdit closed).
+    textedit_preexisting=0
+    pgrep -x TextEdit >/dev/null 2>&1 && textedit_preexisting=1
+    textedit_pid="$(cua-driver call launch_app '{"name":"TextEdit"}' 2>/dev/null \
+        | python3 -c 'import json, sys
+try:
+    print(json.load(sys.stdin).get("pid") or "")
+except ValueError:
+    print("")')"
+    [ -n "$textedit_pid" ] || fail "could not launch TextEdit as a target"
+    cleanup_textedit() {
+        local status=$?
+        if [ "$textedit_preexisting" = "0" ] && [ -n "${textedit_pid:-}" ] \
+            && kill -0 "$textedit_pid" 2>/dev/null; then
+            ps -o command= -p "$textedit_pid" 2>/dev/null | grep -q "TextEdit" \
+                && kill -TERM "$textedit_pid" 2>/dev/null
+            for _ in 1 2 3 4 5 6 7 8 9 10; do
+                kill -0 "$textedit_pid" 2>/dev/null || break
+                sleep 0.2
+            done
+        fi
+        exit "$status"
+    }
+    trap cleanup_textedit EXIT
     sleep 1
 fi
 

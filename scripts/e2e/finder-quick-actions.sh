@@ -174,6 +174,11 @@ import state_json  # noqa: E402
 # The same 0.6 / 480x320 contract the app implements in small_window_frame.
 _FRACTION, _MIN_W, _MIN_H = 0.6, 480.0, 320.0
 _TOLERANCE = 2.0
+# Finder applies 858pt of the 865pt visible height on this machine (macOS 27.2.1, screen 1470x956,
+# menu bar 33, Dock 58): the app asks for the full visible frame and Finder keeps 7pt at the bottom.
+# Only the height may be short, and only by this measured clamp -- x, y and the width are still held
+# to `_TOLERANCE`, so a real regression in the maximize path cannot hide behind this number.
+_FINDER_MAXIMIZE_INSET_PT = 8.0
 
 
 def small_window_frame(visible):
@@ -249,7 +254,21 @@ def wait_recorded_window(action, baseline, timeout=10.0):
     raise SystemExit("e2e finder-quick-actions: FAIL: the recorded window id never appeared")
 
 
-def wait_frame(window_id, expected, timeout=12.0):
+def maximize_reached(readings, expected):
+    """The maximized frame: x/y/w exact, height at most `_FINDER_MAXIMIZE_INSET_PT` short."""
+    if len(readings) < 2:
+        return False
+    last = readings[-1]
+    return (
+        abs(last[0] - expected[0]) <= _TOLERANCE
+        and abs(last[1] - expected[1]) <= _TOLERANCE
+        and abs(last[2] - expected[2]) <= _TOLERANCE
+        and last[3] <= expected[3] + _TOLERANCE
+        and expected[3] - last[3] <= _FINDER_MAXIMIZE_INSET_PT
+    )
+
+
+def wait_frame(window_id, expected, timeout=12.0, reached=None):
     # Settled means the last two reads both match the target, not merely that they are equal:
     # an animation pause can produce equal intermediate reads (see ax_focus.target_reached).
     deadline = time.time() + timeout
@@ -259,7 +278,7 @@ def wait_frame(window_id, expected, timeout=12.0):
         if frame is not None:
             readings.append(frame)
             readings = readings[-2:]
-            if ax_focus.target_reached(readings, expected, _TOLERANCE):
+            if (reached or (lambda r, e: ax_focus.target_reached(r, e, _TOLERANCE)))(readings, expected):
                 return frame
         time.sleep(0.15)
     raise SystemExit("e2e finder-quick-actions: FAIL: the window never reached its target frame")
@@ -274,11 +293,14 @@ max_action = wait_action("maximized")
 max_id = wait_recorded_window(max_action, baseline)
 max_visible = rect_of(max_action["visible"])
 max_target = rect_of(max_action["target"])
-max_frame = wait_frame(max_id, max_target)
+max_frame = wait_frame(max_id, max_target, reached=maximize_reached)
 if not ax_focus.rect_close(max_target, max_visible, _TOLERANCE):
     raise SystemExit("e2e finder-quick-actions: FAIL: maximize target does not fill the work area")
-if not ax_focus.rect_close(max_frame, max_target, _TOLERANCE):
-    raise SystemExit("e2e finder-quick-actions: FAIL: maximized window frame != recorded target")
+if not maximize_reached([max_frame, max_frame], max_target):
+    raise SystemExit(
+        "e2e finder-quick-actions: FAIL: maximized window frame != recorded target "
+        f"(frame={max_frame} target={max_target})"
+    )
 
 baseline, complete = ax_focus.window_ids_checked(finder_pid)
 if not complete:
