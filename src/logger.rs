@@ -101,11 +101,15 @@ pub fn init(config: &LogConfig, is_dev: bool) {
     ACTIVE_LOG_PATH
         .set(file_path.as_ref().map(|dest| dest.path.clone()))
         .ok();
+    // Gathered on this thread, before the writer starts: the values are Foundation/sysctl reads
+    // and the header they belong to is written by the writer thread, which has no business
+    // touching Foundation on its own.
+    let header = SessionHeader::new(collect_system_context());
     std::thread::Builder::new()
         .name("log-writer".into())
         .spawn(move || {
             crate::performance::set_current_thread_qos(crate::performance::ThreadQos::Background);
-            writer_loop(rx, is_dev, file_path);
+            writer_loop(rx, is_dev, file_path, header);
         })
         .expect("spawn log-writer thread");
     // Redirect stderr into the log pipeline: system output like NSLog/AppKit warnings
@@ -119,22 +123,110 @@ pub fn reconfigure(level: LogLevel) {
     LOG_LEVEL.store(level as usize, Ordering::Relaxed);
 }
 
-fn writer_loop(rx: Receiver<String>, is_dev: bool, file_path: Option<LogDestination>) {
-    let mut file = file_path.and_then(RollingLogFile::open);
+fn writer_loop(
+    rx: Receiver<String>,
+    is_dev: bool,
+    file_path: Option<LogDestination>,
+    header: SessionHeader,
+) {
+    let mut file =
+        file_path.and_then(|destination| RollingLogFile::open(destination, header.clone()));
 
-    // Write a session boundary marker on every launch so a stable log file still separates runs.
-    let startup = format!("{} INFO  [logger] session started\n", now_timestamp());
+    // The launch's session header. It is written here, and again by `RollingLogFile` whenever that
+    // writer creates a file (rotation, recreation after deletion), so every file the process appends
+    // to says whose machine produced the records below it.
+    let startup = header.block(HeaderReason::SessionStart);
     if is_dev {
         print!("{}", startup);
     }
-    write_to_file(&mut file, &startup);
+    write_to_file(&mut file, &startup, Some(HeaderReason::SessionStart));
 
     while let Ok(msg) = rx.recv() {
         if is_dev {
             print!("{}", msg); // msg already contains \n
         }
-        write_to_file(&mut file, &msg);
+        write_to_file(&mut file, &msg, None);
     }
+}
+
+/// The machine and build context repeated at the head of every file the writer creates.
+///
+/// The log is exported off the machine when something goes wrong, and the records that explain a
+/// failure (SkyLight probes, AX coverage gaps, the private thumbnail backend) only mean something
+/// once the OS version is known. Repeating the header after every rotation is what keeps that
+/// context inside an exported *active* file, which can begin mid-run.
+#[derive(Clone, Debug)]
+struct SessionHeader {
+    /// The already-escaped `key=value` payload of the `[system]` record.
+    system: String,
+}
+
+/// Why a header block is being written. The marker keeps a repeated header from reading as a
+/// second launch, which is the one thing a reader must not conclude from it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeaderReason {
+    SessionStart,
+    Rotation,
+    Recreated,
+}
+
+impl HeaderReason {
+    fn marker(self) -> &'static str {
+        match self {
+            Self::SessionStart => "session started",
+            Self::Rotation => "log rotated; the session continues",
+            Self::Recreated => "log file was recreated; the session continues",
+        }
+    }
+}
+
+impl SessionHeader {
+    fn new(system: String) -> Self {
+        Self { system }
+    }
+
+    /// The two-record header, stamped with one timestamp so the marker and the machine
+    /// description cannot be attributed to different moments.
+    fn block_at(&self, timestamp: &str, reason: HeaderReason) -> String {
+        format!(
+            "{timestamp} INFO  [logger] {}\n{timestamp} INFO  [system] {}\n",
+            reason.marker(),
+            self.system
+        )
+    }
+
+    fn block(&self, reason: HeaderReason) -> String {
+        self.block_at(&now_timestamp(), reason)
+    }
+}
+
+/// The `[system]` record's fields: the machine facts that change how every other record in the
+/// file should be read. Values use the launch record's escaping, so one record stays one line and a
+/// value cannot forge a field; a value the platform would not answer is written as `-` rather than
+/// omitted, so a reader can tell "unknown" from "this build does not log it".
+fn system_context(
+    os_version: Option<&str>,
+    os_build: Option<&str>,
+    model: Option<&str>,
+    locale: Option<&str>,
+) -> String {
+    format!(
+        "os={} os_build={} arch={} model={} locale={}",
+        escape_field(os_version.unwrap_or("")),
+        escape_field(os_build.unwrap_or("")),
+        escape_field(std::env::consts::ARCH),
+        escape_field(model.unwrap_or("")),
+        escape_field(locale.unwrap_or("")),
+    )
+}
+
+fn collect_system_context() -> String {
+    system_context(
+        crate::ffi::sysctl_string("kern.osproductversion").as_deref(),
+        crate::ffi::sysctl_string("kern.osversion").as_deref(),
+        crate::ffi::sysctl_string("hw.model").as_deref(),
+        crate::ffi::current_locale_identifier().as_deref(),
+    )
 }
 
 struct LogDestination {
@@ -148,6 +240,9 @@ struct RollingLogFile {
     rolling: bool,
     identity: FileIdentity,
     disabled: bool,
+    /// Repeated at the head of every file this writer creates, so a rotated or recreated file is
+    /// still readable on its own.
+    header: SessionHeader,
 }
 
 /// The inode the writer owns. Comparing it with the path is what distinguishes "the file is
@@ -170,8 +265,11 @@ impl FileIdentity {
 
 /// Write one line while the destination is still usable. A destination whose rotation can no
 /// longer be trusted is dropped instead of growing without its size bound.
-fn write_to_file(file: &mut Option<RollingLogFile>, msg: &str) {
-    let keep_writing = file.as_mut().is_some_and(|log| log.write_line(msg));
+///
+/// `header` names the header block when `msg` *is* one (`Some(SessionStart)`); a rotation the
+/// record triggers then uses that reason for the new file's header instead of the rotation marker.
+fn write_to_file(file: &mut Option<RollingLogFile>, msg: &str, header: Option<HeaderReason>) {
+    let keep_writing = file.as_mut().is_some_and(|log| log.write_line(msg, header));
     if !keep_writing {
         *file = None;
     }
@@ -184,16 +282,38 @@ fn bounded_record(msg: &str) -> Cow<'_, str> {
     if msg.len() as u64 <= LOG_MAX_BYTES {
         Cow::Borrowed(msg)
     } else {
-        Cow::Owned(format!(
-            "{} INFO  [logger] dropped oversized log record ({} bytes)\n",
-            now_timestamp(),
-            msg.len()
-        ))
+        Cow::Owned(dropped_record_notice(msg.len()))
     }
 }
 
+/// The replacement for a record that cannot be written whole: oversized for the file's budget, or
+/// larger than what a freshly rotated file has left after its header.
+fn dropped_record_notice(record_len: usize) -> String {
+    format!(
+        "{} INFO  [logger] dropped oversized log record ({} bytes)\n",
+        now_timestamp(),
+        record_len
+    )
+}
+
+/// Fit `record` inside `available` bytes: keep it, replace it with the bounded notice, or give up
+/// when even the notice cannot fit. `None` means no admissible record exists for that space.
+///
+/// The notice can be larger than what is left when another process appended to the fresh file
+/// between its creation and the measurement; writing either form there would break the bound.
+fn bounded_record_to(record: Cow<'_, str>, available: u64) -> Option<Cow<'_, str>> {
+    if record.len() as u64 <= available {
+        return Some(record);
+    }
+    let notice = dropped_record_notice(record.len());
+    if notice.len() as u64 > available {
+        return None;
+    }
+    Some(Cow::Owned(notice))
+}
+
 impl RollingLogFile {
-    fn open(destination: LogDestination) -> Option<Self> {
+    fn open(destination: LogDestination, header: SessionHeader) -> Option<Self> {
         let file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -223,18 +343,30 @@ impl RollingLogFile {
             rolling: destination.rolling,
             identity: FileIdentity::of(&metadata),
             disabled: false,
+            header,
         })
     }
 
-    /// Write one line. `false` means the file is no longer a safe destination: its identity,
-    /// size or rotation state cannot be verified, so continuing to append could remove the size
-    /// bound. The caller drops the destination when this returns `false`.
-    fn write_line(&mut self, msg: &str) -> bool {
+    /// Append the header block to the file this writer owns and flush it. Flushing here is what
+    /// keeps the block ahead of the next record: the writer is buffered, so a header left in the
+    /// buffer could otherwise reach disk after records it is meant to introduce.
+    fn write_header(&mut self, reason: HeaderReason) -> std::io::Result<()> {
+        let block = self.header.block(reason);
+        self.writer.write_all(block.as_bytes())?;
+        self.writer.flush()
+    }
+
+    /// Write one line. `header` is `Some` when `msg` is the header block itself, which is what
+    /// lets a rotation triggered by that block open the new file with the launch marker rather
+    /// than the rotation marker. `false` means the file is no longer a safe destination: its
+    /// identity, size or rotation state cannot be verified, so continuing to append could remove
+    /// the size bound. The caller drops the destination when this returns `false`.
+    fn write_line(&mut self, msg: &str, header: Option<HeaderReason>) -> bool {
         if self.disabled {
             return false;
         }
         if self.rolling {
-            if let Err(error) = self.sync_current_file() {
+            if let Err(error) = self.sync_current_file(header) {
                 self.disable(&format!(
                     "cannot synchronize log file {}: {}",
                     self.path.display(),
@@ -243,32 +375,43 @@ impl RollingLogFile {
                 return false;
             }
         }
-        let record = if self.rolling {
+        let mut record = if self.rolling {
             bounded_record(msg)
         } else {
             Cow::Borrowed(msg)
         };
         let record_len = record.len() as u64;
         if self.rolling {
-            let current_len = match self.current_len() {
-                Ok(len) => len,
-                Err(error) => {
-                    self.disable(&format!(
-                        "cannot measure log file {}: {}",
-                        self.path.display(),
-                        error
-                    ));
-                    return false;
-                }
+            let Some(current_len) = self.measure_len() else {
+                return false;
             };
             if current_len.saturating_add(record_len) > LOG_MAX_BYTES {
-                if let Err(error) = self.rotate() {
+                if let Err(error) = self.rotate(header.unwrap_or(HeaderReason::Rotation)) {
                     self.disable(&format!(
                         "cannot rotate log file {}: {}",
                         self.path.display(),
                         error
                     ));
                     return false;
+                }
+                if header.is_some() {
+                    // The new file already opens with exactly this header, written by the
+                    // rotation itself. Writing the record too would leave the file claiming a
+                    // fresh launch continues an earlier session (rotation marker first).
+                    return true;
+                }
+                // A rotation opens the new file with a header, which spends part of that file's
+                // budget before the triggering record is written. Replacing a record that no
+                // longer fits with the bounded notice is what keeps the size bound true.
+                let Some(current_len) = self.measure_len() else {
+                    return false;
+                };
+                let available = LOG_MAX_BYTES.saturating_sub(current_len);
+                match bounded_record_to(record, available) {
+                    Some(bounded) => record = bounded,
+                    // Neither the record nor the notice fits inside the bound. Dropping the
+                    // record is the only outcome that keeps the file within its budget.
+                    None => return true,
                 }
             }
         }
@@ -295,11 +438,11 @@ impl RollingLogFile {
     /// a same-name replacement are recoverable: reopen the path and continue there. Any error is
     /// left to the caller, which disables file output rather than writing into an inode the user
     /// can no longer open.
-    fn sync_current_file(&mut self) -> std::io::Result<()> {
+    fn sync_current_file(&mut self, pending_header: Option<HeaderReason>) -> std::io::Result<()> {
         match fs::metadata(&self.path) {
             Ok(metadata) => {
                 if FileIdentity::of(&metadata) != self.identity {
-                    self.reopen_current_path()?;
+                    self.reopen_current_path(pending_header)?;
                     eprintln!(
                         "[logger] log file {} was replaced; reopened the current file",
                         self.path.display()
@@ -308,7 +451,7 @@ impl RollingLogFile {
                 Ok(())
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                self.reopen_current_path()?;
+                self.reopen_current_path(pending_header)?;
                 eprintln!(
                     "[logger] log file {} was missing; reopened it",
                     self.path.display()
@@ -321,8 +464,15 @@ impl RollingLogFile {
 
     /// Reopen the active path after it was deleted or replaced underneath the process. The old
     /// descriptor is closed when the writer is replaced; preserving future records in the file the
-    /// path names now is the only bounded recovery.
-    fn reopen_current_path(&mut self) -> std::io::Result<()> {
+    /// path names now is the only bounded recovery. A path that did not exist is a new file, so it
+    /// gets the header every created file gets; a same-name replacement that already has content is
+    /// someone else's stream and is left alone.
+    ///
+    /// `pending_header` is `Some` when the record about to be written *is* the header block (the
+    /// launch's). The reopened file then gets no `Recreated` header: the pending block follows
+    /// immediately and would otherwise leave the file saying "session continues" and then "session
+    /// started".
+    fn reopen_current_path(&mut self, pending_header: Option<HeaderReason>) -> std::io::Result<()> {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -330,7 +480,12 @@ impl RollingLogFile {
             .create(true)
             .append(true)
             .open(&self.path)?;
-        self.install_file(file)
+        let was_empty = file.metadata()?.len() == 0;
+        self.install_file(file)?;
+        if was_empty && pending_header.is_none() {
+            self.write_header(HeaderReason::Recreated)?;
+        }
+        Ok(())
     }
 
     fn install_file(&mut self, file: std::fs::File) -> std::io::Result<()> {
@@ -348,6 +503,22 @@ impl RollingLogFile {
         Ok(self.writer.get_ref().metadata()?.len())
     }
 
+    /// `current_len` for the write path: a file whose length cannot be read is no longer a safe
+    /// destination, so this disables it and reports the failure the caller must propagate.
+    fn measure_len(&mut self) -> Option<u64> {
+        match self.current_len() {
+            Ok(len) => Some(len),
+            Err(error) => {
+                self.disable(&format!(
+                    "cannot measure log file {}: {}",
+                    self.path.display(),
+                    error
+                ));
+                None
+            }
+        }
+    }
+
     /// Stop file output and leave the reason outside the log pipeline. `eprintln` is recaptured
     /// into that same pipeline after startup, so the independent copy goes to macOS unified
     /// logging through `syslog`: it does not depend on the log directory staying writable.
@@ -363,8 +534,60 @@ impl RollingLogFile {
         self.disabled = true;
     }
 
-    fn rotate(&mut self) -> std::io::Result<()> {
+    /// Rotate into a fresh active file whose header says `reason`: a mid-session overflow says the
+    /// session continues, while a header block that did not fit keeps saying the session started.
+    fn rotate(&mut self, reason: HeaderReason) -> std::io::Result<()> {
         self.writer.flush()?;
+
+        // Assemble the new active file, header included, under a fresh staging name. A reader --
+        // the "export logs" snapshot included -- sees either no active file (the rotation gap) or
+        // the finished one, never a file whose header has not been written yet. `create_new` is
+        // what makes "fresh" true: an existing name, a staging file left by a crash or a symlink
+        // planted at it, is never adopted, followed or truncated.
+        let (mut staged, staging) = create_staging_file(&self.path)?;
+        let block = self.header.block(reason);
+        if let Err(error) = staged
+            .write_all(block.as_bytes())
+            .and_then(|()| staged.flush())
+        {
+            let _ = fs::remove_file(&staging);
+            return Err(error);
+        }
+
+        // Find out whether this volume can publish by hard link BEFORE the old file is moved.
+        // A capability failure discovered afterwards would strand the only exportable copy in .1
+        // while the active path is gone; stopping here keeps the old log readable and only stops
+        // new records. This covers the capability case only: a later I/O error during the publish
+        // can still leave the old log in .1.
+        if !hard_links_supported(&staging, &self.path) {
+            let _ = fs::remove_file(&staging);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "the log volume cannot publish the rotated file atomically",
+            ));
+        }
+
+        if let Err(error) = self.shift_backups() {
+            let _ = fs::remove_file(&staging);
+            return Err(error);
+        }
+
+        match publish_exclusive(&staging, &self.path) {
+            // The descriptor names the published inode; keeping it avoids reopening a path another
+            // process could have replaced in the meantime.
+            Ok(()) => self.install_file(staged),
+            Err(error) => {
+                let _ = fs::remove_file(&staging);
+                Err(error)
+            }
+        }
+    }
+
+    /// Move the old active file into the numbered backups. Runs only after the volume has been
+    /// shown to publish by hard link, which rules out the capability failure that would otherwise
+    /// strand the old file; an I/O error during the publish that follows can still leave the old
+    /// log only in `.1`.
+    fn shift_backups(&self) -> std::io::Result<()> {
         let oldest = backup_path(&self.path, LOG_BACKUP_COUNT);
         if oldest.exists() {
             fs::remove_file(oldest)?;
@@ -375,18 +598,131 @@ impl RollingLogFile {
                 fs::rename(source, backup_path(&self.path, index + 1))?;
             }
         }
-        fs::rename(&self.path, backup_path(&self.path, 1))?;
-        // The rotation must produce an empty file. `create` would silently adopt a file another
-        // writer managed to recreate in the rename/open gap; if that file was already full, this
-        // writer would append past the budget it had just measured on the old inode. A same-name
-        // winner makes the rotation fail closed instead.
-        let file = create_rotated_active_file(&self.path)?;
-        self.install_file(file)
+        fs::rename(&self.path, backup_path(&self.path, 1))
     }
 }
 
-fn create_rotated_active_file(path: &Path) -> std::io::Result<std::fs::File> {
-    OpenOptions::new().create_new(true).append(true).open(path)
+/// How many staging names one rotation may try. The startup cleanup accepts only this range when
+/// recognizing a generated name, so a user's similarly named file is never mistaken for one.
+const STAGING_ATTEMPTS: u32 = 16;
+/// How many probe names the hard-link support measurement may try.
+const PROBE_ATTEMPTS: u32 = 4;
+
+/// Create a fresh staging file next to the active path.
+///
+/// The name carries the process id and an attempt number, and `create_new` refuses every existing
+/// path -- a leftover from a crashed rotation or a symlink someone placed there. A collision costs
+/// one attempt rather than a truncation of whatever the name points at; after a few attempts the
+/// rotation fails closed instead of adopting a file this writer does not own.
+fn create_staging_file(active: &Path) -> std::io::Result<(std::fs::File, PathBuf)> {
+    for attempt in 0..STAGING_ATTEMPTS {
+        let staging = staging_path(active, attempt);
+        match OpenOptions::new()
+            .create_new(true)
+            .append(true)
+            .open(&staging)
+        {
+            Ok(file) => return Ok((file, staging)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "no free staging name for the rotated log file",
+    ))
+}
+
+/// The staging names of one active path. Same directory, so the publish stays within one
+/// filesystem; unique per rotation, so a crash leftover is never reused. The `.staged` suffix is
+/// part of the generated shape: a user's date-like name under the same prefix does not match it.
+fn staging_path(path: &Path, attempt: u32) -> PathBuf {
+    let mut value = path.as_os_str().to_os_string();
+    value.push(format!(".tmp.{}.{}.staged", std::process::id(), attempt));
+    PathBuf::from(value)
+}
+
+/// The name a hard-link support probe uses. Kept under the staging prefix so the startup cleanup
+/// reaps one left by a crash.
+fn probe_path(path: &Path, attempt: u32) -> PathBuf {
+    let mut value = path.as_os_str().to_os_string();
+    value.push(format!(".tmp.{}.{}.probe", std::process::id(), attempt));
+    PathBuf::from(value)
+}
+
+/// Whether this volume can create a hard link for the staged file, measured by doing it: a probe
+/// name is linked to the staged inode and removed again. No errno classification is involved --
+/// platforms disagree about which kind a missing link capability maps to -- and a probe name that
+/// already exists only costs another attempt.
+fn hard_links_supported(staging: &Path, path: &Path) -> bool {
+    for attempt in 0..PROBE_ATTEMPTS {
+        let probe = probe_path(path, attempt);
+        match fs::hard_link(staging, &probe) {
+            Ok(()) => {
+                let _ = fs::remove_file(&probe);
+                return true;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+/// Publish `staging` under `path` only while that name is still free.
+///
+/// `hard_link` is the atomic no-replace publish on filesystems that support hard links: it creates
+/// the active name only while it is free and fails with EEXIST otherwise, so a competing writer
+/// that recreated the active path during the rotation gap is refused rather than overwritten --
+/// the same fail-closed outcome the old `create_new` guard gave. The staged file is complete before
+/// this call, so the name never points at a file whose header is missing. The staged name then
+/// carries a second link to the same inode; it is removed, and a failed removal only leaves an
+/// inert extra name (unique staging names are never reopened) for the age cleanup.
+fn publish_exclusive(staging: &Path, path: &Path) -> std::io::Result<()> {
+    fs::hard_link(staging, path)?;
+    let _ = fs::remove_file(staging);
+    Ok(())
+}
+
+/// Whether a file name is one this logger creates while rotating: `<active>.tmp.<pid>.<attempt>`,
+/// optionally with the probe suffix. Parsed rather than prefix-matched, so a file a user keeps
+/// under a similar name (for example `oh-my-tab.log.tmp.manual`) is never deleted by the age
+/// cleanup.
+fn is_staging_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("oh-my-tab.log.tmp.") else {
+        return false;
+    };
+    let (rest, max_attempts) = if let Some(rest) = rest.strip_suffix(".staged") {
+        (rest, STAGING_ATTEMPTS)
+    } else if let Some(rest) = rest.strip_suffix(".probe") {
+        (rest, PROBE_ATTEMPTS)
+    } else {
+        return false;
+    };
+    let mut fields = rest.split('.');
+    let (Some(pid), Some(attempt), None) = (fields.next(), fields.next(), fields.next()) else {
+        return false;
+    };
+    if parse_generated_number(pid).is_none() {
+        return false;
+    }
+    let Some(attempt) = parse_generated_number(attempt) else {
+        return false;
+    };
+    attempt < max_attempts
+}
+
+/// A number exactly as the generator writes it: ASCII digits, no sign, no leading zeros. The
+/// canonical form is what separates a generated name from a user's date-like name such as
+/// `oh-my-tab.log.tmp.20261213.083000`.
+fn parse_generated_number(text: &str) -> Option<u32> {
+    if text.is_empty() || text.len() > 10 || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    if text.len() > 1 && text.starts_with('0') {
+        return None;
+    }
+    text.parse::<u32>().ok()
 }
 
 fn backup_path(path: &Path, index: usize) -> PathBuf {
@@ -547,15 +883,19 @@ fn cleanup_old_logs(dir: &Path) {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        // Keep the active rolling file; prune backups and legacy per-launch logs by age.
+        // Keep the active rolling file; prune backups, a rotation staging file left by a crash,
+        // and legacy per-launch logs by age.
         let is_backup = name
             .strip_prefix("oh-my-tab.log.")
             .is_some_and(|suffix| suffix.parse::<usize>().is_ok());
         let is_legacy = name.starts_with("oh-my-tab-") && name.ends_with(".log");
-        if name == "oh-my-tab.log" || (!is_backup && !is_legacy) {
+        let is_staging = is_staging_name(&name);
+        if name == "oh-my-tab.log" || (!is_backup && !is_legacy && !is_staging) {
             continue;
         }
-        if let Ok(meta) = entry.metadata() {
+        // The link's own metadata, never the target's: a symlink placed at a log name must not
+        // borrow the mtime of whatever it points at.
+        if let Ok(meta) = fs::symlink_metadata(entry.path()) {
             if let Ok(mtime) = meta.modified() {
                 if mtime < cutoff {
                     let _ = std::fs::remove_file(entry.path());
@@ -662,6 +1002,82 @@ fn escape_field(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_header() -> SessionHeader {
+        SessionHeader::new("os=test os_build=test arch=test model=test locale=test".to_string())
+    }
+
+    fn open_test_log(destination: LogDestination) -> RollingLogFile {
+        RollingLogFile::open(destination, test_header()).unwrap()
+    }
+
+    /// Every file whose name could be a staging file for this writer.
+    fn staging_files(dir: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with("oh-my-tab.log.tmp."))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_system_record_orders_its_fields_and_marks_a_missing_value() {
+        assert_eq!(
+            system_context(
+                Some("26.1"),
+                Some("25B78"),
+                Some("Mac16,12"),
+                Some("zh-Hans_CN")
+            ),
+            format!(
+                "os=26.1 os_build=25B78 arch={} model=Mac16,12 locale=zh-Hans_CN",
+                std::env::consts::ARCH
+            )
+        );
+        // A platform value that could not be read is a marker, not a shorter record: a reader has
+        // to be able to tell "unknown" from "this build does not log the field at all".
+        assert_eq!(
+            system_context(None, None, None, None),
+            format!(
+                "os=- os_build=- arch={} model=- locale=-",
+                std::env::consts::ARCH
+            )
+        );
+    }
+
+    #[test]
+    fn a_system_value_cannot_forge_a_field_or_a_second_record() {
+        let line = system_context(Some("26.1\n[launch] pid=9"), None, None, None);
+        assert!(!line.contains('\n'), "{line}");
+        assert!(!line.contains("[launch]"), "{line}");
+        assert!(line.starts_with("os=26.1\\n\\olaunch\\c"), "{line}");
+    }
+
+    #[test]
+    fn the_header_block_names_why_it_was_written_and_keeps_one_timestamp() {
+        let header = test_header();
+        let payload = "os=test os_build=test arch=test model=test locale=test";
+        assert_eq!(
+            header.block_at("STAMP", HeaderReason::SessionStart),
+            format!("STAMP INFO  [logger] session started\nSTAMP INFO  [system] {payload}\n")
+        );
+        assert_eq!(
+            header.block_at("STAMP", HeaderReason::Rotation),
+            format!(
+                "STAMP INFO  [logger] log rotated; the session continues\nSTAMP INFO  [system] {payload}\n"
+            )
+        );
+        assert_eq!(
+            header.block_at("STAMP", HeaderReason::Recreated),
+            format!(
+                "STAMP INFO  [logger] log file was recreated; the session continues\nSTAMP INFO  [system] {payload}\n"
+            )
+        );
+    }
 
     #[test]
     fn the_launch_identity_line_carries_every_field_on_one_line() {
@@ -780,10 +1196,18 @@ mod tests {
         let stale = make("oh-my-tab-2020-01-01_00-00-00.log", old);
         // fresh own log: kept.
         let fresh_log = make("oh-my-tab-2099-01-01_00-00-00.log", fresh);
+        // stale rotation staging file left by a crash: removed.
+        let stale_staging = make("oh-my-tab.log.tmp.4242.0.staged", old);
+        // a user's own file under a similar name: kept, because only the generated shape matches.
+        let lookalike = make("oh-my-tab.log.tmp.manual", old);
+        let date_like = make("oh-my-tab.log.tmp.20261213.083000", old);
         // stale but unrelated: skipped during cleanup.
         let foreign = make("something-else.log", old);
         cleanup_old_logs(dir.path());
         assert!(!stale.exists());
+        assert!(!stale_staging.exists());
+        assert!(lookalike.exists());
+        assert!(date_like.exists());
         assert!(fresh_log.exists());
         assert!(foreign.exists());
     }
@@ -799,8 +1223,8 @@ mod tests {
             path: path.clone(),
             rolling: true,
         };
-        let mut log = RollingLogFile::open(destination).unwrap();
-        log.rotate().unwrap();
+        let mut log = open_test_log(destination);
+        log.rotate(HeaderReason::Rotation).unwrap();
 
         assert_eq!(
             std::fs::read_to_string(backup_path(&path, 1)).unwrap(),
@@ -810,7 +1234,26 @@ mod tests {
             std::fs::read_to_string(backup_path(&path, 2)).unwrap(),
             "older"
         );
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+        assert!(
+            staging_files(dir.path()).is_empty(),
+            "no staging file may survive the publish"
+        );
+        // The new active file opens with the session header, not with the record that happened to
+        // make the old file overflow: an exported snapshot starts here and has to be readable.
+        let active = std::fs::read_to_string(&path).unwrap();
+        let mut lines = active.lines();
+        assert!(
+            lines
+                .next()
+                .unwrap()
+                .contains("[logger] log rotated; the session continues"),
+            "{active}"
+        );
+        assert!(
+            lines.next().unwrap().contains("[system] os=test"),
+            "{active}"
+        );
+        assert_eq!(lines.next(), None, "{active}");
     }
 
     #[test]
@@ -824,14 +1267,24 @@ mod tests {
             path: path.clone(),
             rolling: true,
         };
-        let mut log = RollingLogFile::open(destination).unwrap();
-        log.write_line("next message\n");
+        let mut log = open_test_log(destination);
+        log.write_line("next message\n", None);
 
         assert_eq!(
             std::fs::metadata(backup_path(&path, 1)).unwrap().len(),
             LOG_MAX_BYTES
         );
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "next message\n");
+        let active = std::fs::read_to_string(&path).unwrap();
+        // The header is written first; the record that triggered the rotation follows it.
+        assert!(
+            active.contains("[logger] log rotated; the session continues"),
+            "{active}"
+        );
+        assert!(
+            active.find("[system]").unwrap() < active.find("next message").unwrap(),
+            "{active}"
+        );
+        assert!(active.ends_with("next message\n"), "{active}");
     }
 
     #[test]
@@ -846,13 +1299,20 @@ mod tests {
             path: path.clone(),
             rolling: true,
         };
-        let mut log = RollingLogFile::open(destination).unwrap();
+        let mut log = open_test_log(destination);
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_dir(&log_dir).unwrap();
 
-        assert!(log.write_line("after delete\n"));
+        assert!(log.write_line("after delete\n", None));
 
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "after delete\n");
+        let active = std::fs::read_to_string(&path).unwrap();
+        // A recreated file is a new file and carries the header for the same reason a rotated one
+        // does; its records otherwise have no machine context anywhere in the file.
+        assert!(
+            active.contains("[logger] log file was recreated; the session continues"),
+            "{active}"
+        );
+        assert!(active.ends_with("after delete\n"), "{active}");
     }
 
     #[test]
@@ -871,10 +1331,10 @@ mod tests {
             path: path.clone(),
             rolling: true,
         };
-        let mut log = RollingLogFile::open(destination).unwrap();
+        let mut log = open_test_log(destination);
 
-        assert!(!log.write_line("next message\n"));
-        assert!(!log.write_line("must not append\n"));
+        assert!(!log.write_line("next message\n", None));
+        assert!(!log.write_line("must not append\n", None));
         assert_eq!(std::fs::metadata(&path).unwrap().len(), LOG_MAX_BYTES);
     }
 
@@ -888,11 +1348,11 @@ mod tests {
             path: path.clone(),
             rolling: true,
         };
-        let mut log = RollingLogFile::open(destination).unwrap();
+        let mut log = open_test_log(destination);
         std::fs::remove_file(&path).unwrap();
         std::fs::write(&path, "replacement\n").unwrap();
 
-        assert!(log.write_line("after replacement\n"));
+        assert!(log.write_line("after replacement\n", None));
 
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
@@ -908,10 +1368,10 @@ mod tests {
             path: path.clone(),
             rolling: true,
         };
-        let mut log = RollingLogFile::open(destination).unwrap();
+        let mut log = open_test_log(destination);
         let oversized = "x".repeat(LOG_MAX_BYTES as usize + 1);
 
-        assert!(log.write_line(&oversized));
+        assert!(log.write_line(&oversized, None));
 
         let written = std::fs::read_to_string(&path).unwrap();
         assert!(written.len() < LOG_MAX_BYTES as usize);
@@ -929,10 +1389,10 @@ mod tests {
             path: path.clone(),
             rolling: true,
         };
-        let mut log = RollingLogFile::open(destination).unwrap();
+        let mut log = open_test_log(destination);
         let oversized = "x".repeat(LOG_MAX_BYTES as usize + 1);
 
-        assert!(log.write_line(&oversized));
+        assert!(log.write_line(&oversized, None));
 
         assert_eq!(
             std::fs::metadata(backup_path(&path, 1)).unwrap().len(),
@@ -944,15 +1404,288 @@ mod tests {
     }
 
     #[test]
-    fn rotated_active_file_creation_refuses_an_existing_path() {
+    fn a_record_that_only_fits_before_rotation_is_replaced_by_the_notice() {
+        // The rotation header spends part of the new file's budget. A record that would fit in an
+        // empty file but not after the header must not push the file past LOG_MAX_BYTES, and it
+        // must not be written to the old file either, which is already full.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("oh-my-tab.log");
-        std::fs::write(&path, "already here").unwrap();
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(LOG_MAX_BYTES).unwrap();
+        drop(file);
+        let destination = LogDestination {
+            path: path.clone(),
+            rolling: true,
+        };
+        let mut log = open_test_log(destination);
+        let almost_a_full_file = "x".repeat(LOG_MAX_BYTES as usize - 50);
 
-        let error = create_rotated_active_file(&path).unwrap_err();
+        assert!(log.write_line(&almost_a_full_file, None));
 
+        assert_eq!(
+            std::fs::metadata(backup_path(&path, 1)).unwrap().len(),
+            LOG_MAX_BYTES
+        );
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            written.contains("dropped oversized log record"),
+            "{written}"
+        );
+        assert!(!written.contains('x'), "{written}");
+        assert!(written.len() < LOG_MAX_BYTES as usize);
+    }
+
+    #[test]
+    fn a_launch_header_that_does_not_fit_rotates_into_one_session_header() {
+        // The old file has less room left than the launch header needs, so the header itself
+        // triggers the rotation. The new file must say the session started: the rotation marker
+        // there would describe a brand-new launch as a continuation of the previous session.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oh-my-tab.log");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(LOG_MAX_BYTES - 4).unwrap();
+        drop(file);
+        let destination = LogDestination {
+            path: path.clone(),
+            rolling: true,
+        };
+        let mut log = open_test_log(destination);
+        let startup = test_header().block(HeaderReason::SessionStart);
+
+        assert!(log.write_line(&startup, Some(HeaderReason::SessionStart)));
+
+        assert_eq!(
+            std::fs::metadata(backup_path(&path, 1)).unwrap().len(),
+            LOG_MAX_BYTES - 4
+        );
+        let active = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = active.lines().collect();
+        assert_eq!(lines.len(), 2, "{active}");
+        assert!(
+            lines[0].contains("[logger] session started"),
+            "a launch must not be recorded as a rotated continuation: {active}"
+        );
+        assert!(lines[1].contains("[system] os=test"), "{active}");
+        assert!(!active.contains("log rotated"), "{active}");
+    }
+
+    #[test]
+    fn a_launch_header_written_into_a_recreated_file_is_the_only_header() {
+        // The path disappears between open() and the first write. The reopen must not add a
+        // "session continues" header: the pending launch header follows immediately and has to be
+        // the file's head, or the file describes a new launch as a continuation first.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oh-my-tab.log");
+        std::fs::write(&path, "active").unwrap();
+        let destination = LogDestination {
+            path: path.clone(),
+            rolling: true,
+        };
+        let mut log = open_test_log(destination);
+        std::fs::remove_file(&path).unwrap();
+        let startup = test_header().block(HeaderReason::SessionStart);
+
+        assert!(log.write_line(&startup, Some(HeaderReason::SessionStart)));
+
+        let active = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = active.lines().collect();
+        assert_eq!(lines.len(), 2, "{active}");
+        assert!(lines[0].contains("[logger] session started"), "{active}");
+        assert!(lines[1].contains("[system] os=test"), "{active}");
+        assert!(!active.contains("was recreated"), "{active}");
+    }
+
+    #[test]
+    fn a_record_is_kept_replaced_or_dropped_by_the_space_it_has() {
+        let kept = bounded_record_to(Cow::Borrowed("short\n"), 100).unwrap();
+        assert_eq!(kept.as_ref(), "short\n");
+
+        let long = "x".repeat(200);
+        let replaced = bounded_record_to(Cow::Borrowed(long.as_str()), 120).unwrap();
+        assert!(
+            replaced.contains("dropped oversized log record (200 bytes)"),
+            "{replaced}"
+        );
+
+        // Not even the notice fits: writing either form would break the size bound.
+        assert!(bounded_record_to(Cow::Borrowed("x"), 0).is_none());
+    }
+
+    #[test]
+    fn only_the_generated_staging_shape_is_recognized() {
+        assert!(is_staging_name("oh-my-tab.log.tmp.4242.0.staged"));
+        assert!(is_staging_name("oh-my-tab.log.tmp.4242.15.staged"));
+        assert!(is_staging_name("oh-my-tab.log.tmp.4242.0.probe"));
+        assert!(!is_staging_name("oh-my-tab.log.tmp"));
+        assert!(!is_staging_name("oh-my-tab.log.tmp.manual"));
+        assert!(!is_staging_name("oh-my-tab.log.tmp.4242.0"));
+        assert!(!is_staging_name("oh-my-tab.log.tmp.1"));
+        assert!(!is_staging_name("oh-my-tab.log.tmp.1.2.3"));
+        assert!(!is_staging_name("oh-my-tab.log.tmp.-1.2"));
+        assert!(!is_staging_name("oh-my-tab.log.1"));
+        // Date-and-time-like names, and attempt numbers outside the generator's ranges, are not
+        // generated names and must survive the cleanup.
+        assert!(!is_staging_name("oh-my-tab.log.tmp.20261213.083000"));
+        assert!(!is_staging_name("oh-my-tab.log.tmp.4242.16.staged"));
+        assert!(!is_staging_name("oh-my-tab.log.tmp.4242.03.staged"));
+        assert!(!is_staging_name("oh-my-tab.log.tmp.04242.0.staged"));
+        assert!(!is_staging_name("oh-my-tab.log.tmp.4242.4.probe"));
+    }
+
+    #[test]
+    fn a_rotation_that_cannot_probe_stops_before_touching_the_old_log() {
+        // Every probe name is taken, so the capability measurement fails. The rotation must stop
+        // before moving anything: the old active log and every backup stay byte-identical, and
+        // only the staging file it created is cleaned up.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oh-my-tab.log");
+        std::fs::write(&path, "active log").unwrap();
+        std::fs::write(backup_path(&path, 1), "older backup").unwrap();
+        for attempt in 0..PROBE_ATTEMPTS {
+            std::fs::write(probe_path(&path, attempt), "taken").unwrap();
+        }
+
+        let destination = LogDestination {
+            path: path.clone(),
+            rolling: true,
+        };
+        let mut log = open_test_log(destination);
+        let error = log.rotate(HeaderReason::Rotation).unwrap_err();
+
+        assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "active log");
+        assert_eq!(
+            std::fs::read_to_string(backup_path(&path, 1)).unwrap(),
+            "older backup"
+        );
+        assert!(!backup_path(&path, 2).exists());
+        let leftovers = staging_files(dir.path());
+        assert_eq!(leftovers.len(), PROBE_ATTEMPTS as usize, "{leftovers:?}");
+        assert!(
+            leftovers
+                .iter()
+                .all(|path| path.to_string_lossy().ends_with(".probe")),
+            "only the probe files the test created may remain: {leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn the_hard_link_probe_measures_by_linking_and_cleans_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oh-my-tab.log");
+        let staging = staging_path(&path, 0);
+        std::fs::write(&staging, "header").unwrap();
+
+        assert!(hard_links_supported(&staging, &path));
+        assert!(!probe_path(&path, 0).exists(), "the probe name is removed");
+        assert!(staging.exists(), "the staged file is not consumed");
+        assert_eq!(
+            std::fs::read_to_string(&staging).unwrap(),
+            "header",
+            "the probe leaves the staged content alone"
+        );
+    }
+
+    #[test]
+    fn the_hard_link_probe_reports_an_unusable_volume_and_skips_taken_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oh-my-tab.log");
+        let staging = staging_path(&path, 0);
+        std::fs::write(&staging, "header").unwrap();
+
+        // A taken probe name is not evidence about the volume: the probe moves on to the next one.
+        std::fs::write(probe_path(&path, 0), "not ours").unwrap();
+        assert!(hard_links_supported(&staging, &path));
+
+        // A source that cannot be linked is the failure the probe is there to catch.
+        assert!(!hard_links_supported(
+            &dir.path().join("missing-staging"),
+            &path
+        ));
+    }
+
+    #[test]
+    fn publishing_a_staged_file_never_overwrites_a_same_name_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = staging_path(&dir.path().join("oh-my-tab.log"), 0);
+        let path = dir.path().join("oh-my-tab.log");
+        std::fs::write(&staging, "staged header").unwrap();
+        std::fs::write(&path, "someone else's file").unwrap();
+
+        let error = publish_exclusive(&staging, &path).unwrap_err();
+
+        // A competing writer that recreated the active path during the rotation gap is refused,
+        // not overwritten; the caller removes the staged file and disables file logging.
         assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "already here");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "someone else's file"
+        );
+        assert_eq!(std::fs::read_to_string(&staging).unwrap(), "staged header");
+    }
+
+    #[test]
+    fn publishing_a_staged_file_exposes_the_finished_file_under_the_active_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = staging_path(&dir.path().join("oh-my-tab.log"), 0);
+        let path = dir.path().join("oh-my-tab.log");
+        std::fs::write(&staging, "staged header").unwrap();
+
+        publish_exclusive(&staging, &path).unwrap();
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "staged header");
+        assert!(!staging.exists());
+    }
+
+    #[test]
+    fn a_planted_staging_symlink_is_neither_followed_nor_published() {
+        // The first staging name is a symlink to a file with content. `create_new` refuses the
+        // existing name, so the rotation moves to the next one; the link's target keeps its bytes
+        // and the active file that appears is a regular file with a header, not the link.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oh-my-tab.log");
+        std::fs::write(&path, "active").unwrap();
+        let victim = dir.path().join("victim.txt");
+        std::fs::write(&victim, "precious bytes").unwrap();
+        let planted = staging_path(&path, 0);
+        std::os::unix::fs::symlink(&victim, &planted).unwrap();
+
+        let destination = LogDestination {
+            path: path.clone(),
+            rolling: true,
+        };
+        let mut log = open_test_log(destination);
+        log.rotate(HeaderReason::Rotation).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&victim).unwrap(),
+            "precious bytes",
+            "a planted link's target must never be truncated"
+        );
+        assert!(
+            std::fs::symlink_metadata(&planted)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the planted link is left alone, not adopted"
+        );
+        assert!(
+            std::fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_file(),
+            "the active file must be a regular file"
+        );
+        let active = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            active.contains("[logger] log rotated; the session continues"),
+            "{active}"
+        );
+        assert_eq!(
+            staging_files(dir.path()).len(),
+            1,
+            "only the planted link may remain staged"
+        );
     }
 
     #[test]
@@ -963,10 +1696,10 @@ mod tests {
             path: path.clone(),
             rolling: false,
         };
-        let mut log = RollingLogFile::open(destination).unwrap();
+        let mut log = open_test_log(destination);
         let oversized = "x".repeat(LOG_MAX_BYTES as usize + 1);
 
-        assert!(log.write_line(&oversized));
+        assert!(log.write_line(&oversized, None));
 
         assert_eq!(std::fs::metadata(&path).unwrap().len(), LOG_MAX_BYTES + 1);
     }

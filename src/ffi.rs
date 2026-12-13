@@ -346,6 +346,74 @@ pub(crate) struct Tm {
 
 extern "C" {
     pub(crate) fn localtime_r(time: *const i64, result: *mut Tm) -> *mut Tm;
+    fn sysctlbyname(
+        name: *const c_char,
+        oldp: *mut c_void,
+        oldlenp: *mut usize,
+        newp: *mut c_void,
+        newlen: usize,
+    ) -> std::os::raw::c_int;
+}
+
+/// A string sysctl (`kern.osproductversion`, `kern.osversion`, `hw.model`, ...), or `None` when
+/// the name is unknown or the value is unreadable.
+///
+/// The size is queried first because `sysctlbyname` reports "buffer too small" as a plain
+/// failure; guessing a capacity would turn a longer value into a silently absent one. The value is
+/// capped: only the fixed names above are passed, so a larger answer means the key is not what the
+/// caller expects and truncating it would put a half fact into the log.
+pub(crate) fn sysctl_string(name: &str) -> Option<String> {
+    let name = std::ffi::CString::new(name).ok()?;
+    let mut len = 0usize;
+    let probed = unsafe {
+        sysctlbyname(
+            name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if probed != 0 || len == 0 || len > 256 {
+        return None;
+    }
+    let mut bytes = vec![0u8; len];
+    let read = unsafe {
+        sysctlbyname(
+            name.as_ptr(),
+            bytes.as_mut_ptr() as *mut c_void,
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if read != 0 {
+        return None;
+    }
+    bytes.truncate(len);
+    while bytes.last() == Some(&0) {
+        bytes.pop();
+    }
+    String::from_utf8(bytes)
+        .ok()
+        .filter(|value| !value.is_empty())
+}
+
+/// The user's current locale identifier (`en_US`, `zh-Hans_CN`, ...), or `None` when Foundation
+/// cannot answer. The identifier is read, never the localized display name, so the value is stable
+/// across the log being read on another machine.
+pub(crate) fn current_locale_identifier() -> Option<String> {
+    unsafe {
+        let locale: *mut AnyObject = msg_send![class!(NSLocale), currentLocale];
+        if locale.is_null() {
+            return None;
+        }
+        let identifier: *mut AnyObject = msg_send![locale, localeIdentifier];
+        if identifier.is_null() {
+            return None;
+        }
+        Some(nsstring_to_rust(identifier)).filter(|value| !value.is_empty())
+    }
 }
 
 /// A UNIX timestamp as a local-time filename stamp: `YYYY-MM-DD HH.MM.SS`.
