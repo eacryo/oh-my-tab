@@ -979,6 +979,12 @@ cp -R "$repo_dir/assets/Resources/." "$dev_app/Contents/Resources/"
 mkdir -p "$dev_appex/Contents/MacOS"
 cp "$build_target_dir/oh-my-tab-finder-ext" "$dev_appex_binary"
 cp "$repo_dir/assets/FinderExtension/Info.plist" "$dev_appex/Contents/Info.plist"
+# Finder shows this bundle's icon for every volume the extension monitors, so the appex carries one
+# (copied before codesign so it is inside the signature).
+mkdir -p "$dev_appex/Contents/Resources"
+if [ -f "$repo_dir/assets/AppIcon.icns" ]; then
+    cp "$repo_dir/assets/AppIcon.icns" "$dev_appex/Contents/Resources/AppIcon.icns"
+fi
 /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $dev_appex_bundle_id" \
     "$dev_appex/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :OMTHostBundleIdentifier $dev_bundle_id" \

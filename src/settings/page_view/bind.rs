@@ -136,6 +136,7 @@ fn settings_ui_slot(ui: &mut SettingsUi, field: ControlField) -> Option<&mut *mu
         ControlField::UpdateAutoCheck => &mut ui.update_auto_check,
         ControlField::UpdateAutoDownload => &mut ui.update_auto_download,
         ControlField::FinderMenuEnabled => &mut ui.finder_menu_enabled,
+        ControlField::FinderMenuExternalVolumes => &mut ui.finder_menu_external_volumes,
         ControlField::FinderMenuLayout => &mut ui.finder_menu_layout,
         ControlField::FinderMenuCopyPath => &mut ui.finder_menu_copy_path,
         ControlField::FinderMenuCopySha256 => &mut ui.finder_menu_copy_sha256,
@@ -331,6 +332,7 @@ pub(super) fn settings_ui_slot_present(field: ControlField) -> bool {
             | ControlField::UpdateAutoCheck
             | ControlField::UpdateAutoDownload
             | ControlField::FinderMenuEnabled
+            | ControlField::FinderMenuExternalVolumes
             | ControlField::FinderMenuLayout
             | ControlField::FinderMenuCopyPath
             | ControlField::FinderMenuCopySha256

@@ -499,7 +499,8 @@ action stays in the main app.
 
 ```text
 finder_menu/
-├── mod.rs                # root: what the module exposes (start/shutdown/broadcast_model/terminals/status)
+├── mod.rs                # root: what the module exposes (start/shutdown/broadcast_model/volume_list_changed/terminals/status)
+├── volumes.rs            # which directories the extension monitors: boot volume + (opt-in) mounts
 ├── model.rs              # Config + locale + installed terminals -> the menu tree the extension draws
 ├── ipc.rs                # DistributedNotificationCenter bridge, host identity, click dispatch
 ├── actions.rs            # executes a click: new file / open terminal / copy paths / copy digests
@@ -512,6 +513,7 @@ finder_menu/
 finder-ext/               # the sandboxed appex (own package: own entry point, own link args)
 ├── src/main.rs           # registers the principal class, then runs Foundation's NSExtensionMain
 ├── src/menu.rs           # model -> NSMenu, one ClickTemplate per item
+├── src/roots.rs          # desired/applied directoryURLs set, versioned, boot volume as fallback
 ├── src/state.rs          # cached model, heartbeat/sync, selection paths, click forwarding
 ├── src/ffi.rs            # NSString/NSMenu/NSLog helpers (the app's ffi module is not linked here)
 ├── src/guard.rs          # panic boundary for the callbacks Finder enters
@@ -537,6 +539,18 @@ assets/FinderExtension/   # Info.plist and the sandbox entitlement the bundle sc
   being re-attributed to the new process.
 - **Titles are localized in the app**, not in the extension: the model arrives with final strings.
   The extension therefore has no locale files and no user-visible text of its own.
+- **The monitored directories are a set the app publishes, not something the extension chooses.**
+  Finder only consults a Finder Sync extension inside the directories it declares, and a declared
+  directory's subtree does not cross a filesystem boundary: `"/"` is the boot volume, so an external
+  disk has no menu at all until its root is declared too. `volumes.rs` (app) computes
+  `{"/"} ∪ mounted volumes`, gated by `finder_menu.external_volumes` (off by default, because
+  declaring a volume makes Finder show this app's icon for it), and republishes on the workspace's
+  mount/unmount/rename notifications. The set travels as a versioned message of its own, separate
+  from the model, so an oversized model can never take volume coverage down with it; `finder-ext/src/roots.rs`
+  keeps the desired and applied sets apart, drops a late message carrying an older version, installs
+  a set the controller refused earlier, and falls back to the boot volume at startup and on `Quit`.
+  The extension reports the set it actually installed back through `Sync`, which is the only
+  observation of Finder's controller the app can get (`--e2e-state`'s `finder_menu_roots`).
 - **The extension renders a model, not the config.** A menu already on screen therefore resolves
   its own items through `representedObject` (a `ClickTemplate`), and the app re-validates the action
   against the live config before doing anything — a settings change cannot turn a stale menu item

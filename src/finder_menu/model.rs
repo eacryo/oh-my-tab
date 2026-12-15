@@ -277,6 +277,7 @@ mod tests {
         Config {
             finder_menu: FinderMenuSection {
                 enabled: true,
+                external_volumes: false,
                 layout: layout.to_string(),
                 copy_path: true,
                 copy_sha256: true,

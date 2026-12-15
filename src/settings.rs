@@ -734,6 +734,8 @@ pub(super) struct SettingsUi {
     // vec-backed fields (file types and terminal apps) in their identity-table order.
     finder_menu_status: *mut AnyObject,
     finder_menu_enabled: *mut AnyObject,
+    /// "Also show on external disks": the master switch's second row.
+    finder_menu_external_volumes: *mut AnyObject,
     finder_menu_layout: *mut AnyObject,
     finder_menu_new_file_switches: Vec<*mut AnyObject>,
     finder_menu_terminal_switches: Vec<*mut AnyObject>,

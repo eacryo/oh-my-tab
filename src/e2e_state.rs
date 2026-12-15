@@ -55,6 +55,23 @@ struct FinderQuickAction {
 static FINDER_QUICK_ACTION: std::sync::LazyLock<std::sync::Mutex<Option<FinderQuickAction>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
 
+/// The directory set the Finder extension reported it installed.
+///
+/// Finder's controller is not readable from the app, so "did the extension really start monitoring
+/// this volume" can only be observed by the extension telling us. The paths are the extension's own
+/// report, not the app's intent, which is what makes it evidence rather than an echo.
+static FINDER_MENU_ROOTS: std::sync::LazyLock<std::sync::Mutex<Option<finder_protocol::RootSet>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
+
+/// Record the directory set the Finder extension reported applying.
+pub(crate) fn record_finder_menu_roots(roots: &finder_protocol::RootSet) {
+    if !is_enabled() {
+        return;
+    }
+    *FINDER_MENU_ROOTS.lock().unwrap() = Some(roots.clone());
+    record("finder_menu_roots");
+}
+
 /// Record the work area a Finder quick action used and the frame it asked for, then publish a frame.
 pub(crate) fn record_finder_quick_action(
     mode: &'static str,
@@ -1152,6 +1169,21 @@ fn write(event: &str, committed: Option<(i32, u32, String, usize)>) {
     json.push_str(&format!(
         "  \"finder_quick_action\": {finder_quick_action},\n"
     ));
+    let finder_menu_roots = {
+        let slot = FINDER_MENU_ROOTS.lock().unwrap();
+        match slot.as_ref() {
+            Some(roots) => {
+                let paths: Vec<String> = roots.paths.iter().map(|path| json_string(path)).collect();
+                format!(
+                    "{{\"version\": {}, \"paths\": [{}]}}",
+                    roots.version,
+                    paths.join(", ")
+                )
+            }
+            None => "null".to_string(),
+        }
+    };
+    json.push_str(&format!("  \"finder_menu_roots\": {finder_menu_roots},\n"));
     json.push_str(&format!(
         "  \"settings_window_visible\": {},\n",
         crate::settings::settings_window_is_visible()

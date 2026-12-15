@@ -859,6 +859,13 @@ impl Default for UpdatesSection {
 pub struct FinderMenuSection {
     /// Master switch. Off by default: the items intrude on every context menu.
     pub enabled: bool,
+    /// Offer the menu on mounted volumes other than the boot volume.
+    ///
+    /// Finder Sync only consults the extension inside the directories it declares, and that
+    /// subtree does not cross a filesystem boundary: `"/"` is the boot volume, so an external disk
+    /// has no menu until its root is declared too. Declaring a volume also makes Finder show this
+    /// app's icon for it, so covering volumes is a separate, opt-in choice.
+    pub external_volumes: bool,
     /// How the items are arranged: one of FINDER_MENU_LAYOUTS.
     pub layout: String,
     /// Show "Copy Path" for the selected item or the current folder.
@@ -876,6 +883,7 @@ impl Default for FinderMenuSection {
     fn default() -> Self {
         Self {
             enabled: false,
+            external_volumes: false,
             layout: FINDER_MENU_DEFAULT_LAYOUT.to_string(),
             copy_path: true,
             copy_sha256: true,
@@ -6232,6 +6240,36 @@ terminals = ["com.mitchellh.ghostty", "com.example.unknown"]
         );
         assert!(config.finder_menu.enabled);
         assert!(!config.finder_menu.copy_path);
+    }
+
+    /// Covering mounted volumes is opt-in and independent of the other Finder menu fields: an old
+    /// file without the key must load it off, and a file that sets it must not need anything else.
+    #[test]
+    fn finder_menu_volume_coverage_is_opt_in_per_file() {
+        let (old, errors, _) = parse_config_content(
+            r#"
+[finder_menu]
+enabled = true
+"#,
+        )
+        .expect("config parses");
+        assert!(errors.is_empty());
+        assert!(
+            !old.finder_menu.external_volumes,
+            "a file written before the switch existed must not start covering volumes"
+        );
+
+        let (on, errors, _) = parse_config_content(
+            r#"
+[finder_menu]
+enabled = true
+external_volumes = true
+"#,
+        )
+        .expect("config parses");
+        assert!(errors.is_empty());
+        assert!(on.finder_menu.external_volumes);
+        assert!(!Config::default().finder_menu.external_volumes);
     }
 
     #[test]

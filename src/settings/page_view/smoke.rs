@@ -194,6 +194,7 @@ pub(crate) unsafe fn headless_settings_ui() -> SettingsUi {
         finder_menu_terminal_switches: Vec::new(),
         finder_menu_copy_path: std::ptr::null_mut(),
         finder_menu_copy_sha256: std::ptr::null_mut(),
+        finder_menu_external_volumes: std::ptr::null_mut(),
         control_table: ControlTable::new(),
         migrated_pages: std::array::from_fn(|_| None),
     }

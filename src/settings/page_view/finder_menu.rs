@@ -73,6 +73,22 @@ pub(super) fn finder_menu_page_view(input: &PageInput) -> PageView {
         .caption("settings.finder_menu.caption_selection_limit")
         .into_spec(),
     );
+    // Covering mounted volumes is a second decision, not part of the master switch: Finder Sync
+    // never reaches a volume other than the boot volume, and declaring one makes Finder show this
+    // app's icon for that volume. Off by default, and stated in its own description because the
+    // icon change is not something the user can guess.
+    w.push(
+        switch(
+            "settings.finder_menu.row_external_volumes",
+            ControlField::FinderMenuExternalVolumes,
+            menu.external_volumes,
+        )
+        .desc("settings.finder_menu.desc_external_volumes")
+        // The cost is visible under the switch, not only in the search index: enabling this
+        // changes how those disks look in Finder, which a user cannot be expected to discover.
+        .caption("settings.finder_menu.caption_external_volumes")
+        .into_spec(),
+    );
 
     // Arrangement popup: index order is FINDER_MENU_LAYOUTS, which is also the order the change
     // callback maps an index back through.
@@ -273,19 +289,20 @@ mod tests {
         // reads them, so a reorder is a visible change, not a detail.
         assert_eq!(
             view.rows.len(),
-            5 + crate::config::FINDER_MENU_FILE_TYPES.len() + crate::finder_menu::terminals().len()
+            6 + crate::config::FINDER_MENU_FILE_TYPES.len() + crate::finder_menu::terminals().len()
         );
         let labels: Vec<&str> = view.rows.iter().map(|row| row.label_key).collect();
         assert_eq!(labels[0], "settings.finder_menu.row_status");
         assert_eq!(labels[1], "settings.finder_menu.row_enabled");
-        assert_eq!(labels[2], "settings.finder_menu.row_layout");
-        assert_eq!(labels[3], "settings.finder_menu.new_file_md");
+        assert_eq!(labels[2], "settings.finder_menu.row_external_volumes");
+        assert_eq!(labels[3], "settings.finder_menu.row_layout");
+        assert_eq!(labels[4], "settings.finder_menu.new_file_md");
         assert_eq!(
-            labels[3 + crate::config::FINDER_MENU_FILE_TYPES.len()],
+            labels[4 + crate::config::FINDER_MENU_FILE_TYPES.len()],
             crate::finder_menu::terminals()[0].name
         );
         // A terminal row's label is the product name (data), so its search label is not a key.
-        let terminal_rows = 3 + crate::config::FINDER_MENU_FILE_TYPES.len();
+        let terminal_rows = 4 + crate::config::FINDER_MENU_FILE_TYPES.len();
         for (offset, spec) in crate::finder_menu::terminals().iter().enumerate() {
             let row = &view.rows[terminal_rows + offset];
             assert_eq!(row.label_key, spec.name);
@@ -303,6 +320,7 @@ mod tests {
         let mut expected: Vec<ControlId> = vec![
             ControlId::Action(FINDER_MENU_STATUS_ACTION),
             ControlId::Field(ControlField::FinderMenuEnabled),
+            ControlId::Field(ControlField::FinderMenuExternalVolumes),
             ControlId::Field(ControlField::FinderMenuLayout),
         ];
         expected.extend(
@@ -328,7 +346,7 @@ mod tests {
             } if action.action == FINDER_MENU_STATUS_BUTTON_ACTION
                     && action.button_key == "settings.finder_menu.open_extension_settings"
         ));
-        assert!(matches!(view.rows[2].control, ControlKind::Popup { .. }));
+        assert!(matches!(view.rows[3].control, ControlKind::Popup { .. }));
         for row in view
             .rows
             .iter()
@@ -341,10 +359,11 @@ mod tests {
         let sections: Vec<&str> = view.rows.iter().map(|row| row.section).collect();
         assert_eq!(sections[0], "settings.finder_menu.header_integration");
         assert_eq!(sections[1], "settings.finder_menu.header_integration");
-        assert_eq!(sections[2], "settings.finder_menu.header_layout");
-        assert_eq!(sections[3], "settings.finder_menu.header_new_file");
+        assert_eq!(sections[2], "settings.finder_menu.header_integration");
+        assert_eq!(sections[3], "settings.finder_menu.header_layout");
+        assert_eq!(sections[4], "settings.finder_menu.header_new_file");
         assert_eq!(
-            sections[3 + crate::config::FINDER_MENU_FILE_TYPES.len()],
+            sections[4 + crate::config::FINDER_MENU_FILE_TYPES.len()],
             "settings.finder_menu.header_open_in_terminal"
         );
         assert_eq!(
@@ -354,11 +373,15 @@ mod tests {
         // The first row of every card has no divider above it; every later row in the card does.
         assert!(!view.rows[0].separator_above);
         assert!(view.rows[1].separator_above);
-        assert!(!view.rows[2].separator_above);
+        assert!(view.rows[2].separator_above, "still the integration card");
         assert!(!view.rows[3].separator_above);
-        assert!(view.rows[4].separator_above);
         assert!(
-            !view.rows[3 + crate::config::FINDER_MENU_FILE_TYPES.len()].separator_above,
+            !view.rows[4].separator_above,
+            "the first file type opens its card"
+        );
+        assert!(view.rows[5].separator_above);
+        assert!(
+            !view.rows[4 + crate::config::FINDER_MENU_FILE_TYPES.len()].separator_above,
             "the first terminal row opens its card"
         );
         assert!(!view.rows[view.rows.len() - 2].separator_above);
@@ -375,6 +398,11 @@ mod tests {
         assert_eq!(
             row_of(&view, ControlField::FinderMenuEnabled).value,
             Value::Switch(false)
+        );
+        assert_eq!(
+            row_of(&view, ControlField::FinderMenuExternalVolumes).value,
+            Value::Switch(false),
+            "covering mounted volumes is off by default"
         );
         assert_eq!(
             row_of(&view, ControlField::FinderMenuLayout).value,
@@ -408,6 +436,7 @@ mod tests {
         // A saved config the page shows one field at a time, including the newest SHA-256 row.
         let mut config = Config::default();
         config.finder_menu.enabled = true;
+        config.finder_menu.external_volumes = true;
         config.finder_menu.layout = "submenu".into();
         config.finder_menu.new_file_types = vec!["md".into(), "json".into()];
         config.finder_menu.terminals = vec![crate::config::FINDER_MENU_TERMINALS[2].into()];
@@ -420,6 +449,10 @@ mod tests {
         ));
         assert_eq!(
             row_of(&view, ControlField::FinderMenuEnabled).value,
+            Value::Switch(true)
+        );
+        assert_eq!(
+            row_of(&view, ControlField::FinderMenuExternalVolumes).value,
             Value::Switch(true)
         );
         assert_eq!(
@@ -454,6 +487,30 @@ mod tests {
         assert_eq!(
             row_of(&view, ControlField::FinderMenuCopySha256).value,
             Value::Switch(false)
+        );
+    }
+
+    /// The volume switch's cost is rendered copy, not a search-only line: enabling it changes how
+    /// those disks look in Finder, which has to be visible where the switch is, not discovered
+    /// afterwards.
+    #[test]
+    fn the_volume_switch_states_its_cost_in_a_visible_caption() {
+        let view = finder_menu_page_view(&input());
+        let row = row_of(&view, ControlField::FinderMenuExternalVolumes);
+        assert_eq!(row.copy, RowCopy::Captioned);
+        assert_eq!(
+            row.caption_key,
+            Some("settings.finder_menu.caption_external_volumes")
+        );
+        let caption = row.subtitle_text();
+        assert!(!caption.is_empty());
+        assert_ne!(
+            caption, "settings.finder_menu.caption_external_volumes",
+            "a missing key would put the raw key under the switch"
+        );
+        assert!(
+            row.desc_key.is_some(),
+            "the fuller explanation stays available to search"
         );
     }
 
@@ -685,7 +742,7 @@ mod tests {
         );
         // A terminal row is searched by its product name under its own card, and a file-type row
         // by its copy.
-        let terminal_rows = 3 + crate::config::FINDER_MENU_FILE_TYPES.len();
+        let terminal_rows = 4 + crate::config::FINDER_MENU_FILE_TYPES.len();
         for (offset, spec) in crate::finder_menu::terminals().iter().enumerate() {
             assert_eq!(view.rows[terminal_rows + offset].search.label, spec.name);
             assert_eq!(
@@ -694,11 +751,11 @@ mod tests {
             );
         }
         assert_eq!(
-            view.rows[3].search.label,
+            view.rows[4].search.label,
             t("settings.finder_menu.new_file_md")
         );
         // A dropdown's choices are part of what the search matches, and every row has a label.
-        assert_eq!(view.rows[2].search.options.len(), 3);
+        assert_eq!(view.rows[3].search.options.len(), 3);
         for row in &view.rows {
             assert!(!row.search.label.is_empty(), "{row:?}");
             assert!(!row.search.section.is_empty(), "{row:?}");
@@ -747,6 +804,7 @@ mod tests {
                 matches!(
                     field,
                     ControlField::FinderMenuEnabled
+                        | ControlField::FinderMenuExternalVolumes
                         | ControlField::FinderMenuLayout
                         | ControlField::FinderMenuCopyPath
                         | ControlField::FinderMenuCopySha256

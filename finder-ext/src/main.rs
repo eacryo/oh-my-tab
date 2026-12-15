@@ -11,6 +11,7 @@
 mod ffi;
 mod guard;
 mod menu;
+mod roots;
 mod state;
 
 use objc2::runtime::{AnyClass, AnyObject, ClassBuilder, Sel};
@@ -18,7 +19,7 @@ use objc2::{class, msg_send, sel};
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::sync::OnceLock;
 
-use ffi::{log, nsstring};
+use ffi::log;
 use finder_protocol::Trigger;
 
 // Each framework gets its own link attribute: one extern block can carry only one #[link].
@@ -96,25 +97,11 @@ unsafe extern "C" fn init(this: *mut AnyObject, _cmd: Sel) -> *mut AnyObject {
     if !this.is_null() {
         // Finder only offers the menu inside the directories the extension declares, so this has
         // to run once the extension context exists: before NSExtensionMain the controller is nil
-        // and setting directoryURLs silently does nothing.
-        install_directory_urls();
+        // and setting directoryURLs silently does nothing. The boot volume is only the fallback;
+        // the app publishes the rest, and `roots` retries if the controller is still unavailable.
+        roots::install_initial();
     }
     this
-}
-
-/// Declare the directories Finder should offer the menu in: "/" covers the boot volume and the
-/// mounted volumes are added as they appear, because a sandboxed extension cannot enumerate a
-/// volume's contents but can declare the volume root.
-unsafe fn install_directory_urls() {
-    let controller: *mut AnyObject = msg_send![class!(FIFinderSyncController), defaultController];
-    if controller.is_null() {
-        log("FIFinderSyncController unavailable while registering");
-        return;
-    }
-    let root = nsstring("/");
-    let url: *mut AnyObject = msg_send![class!(NSURL), fileURLWithPath: root];
-    let set: *mut AnyObject = msg_send![class!(NSSet), setWithObject: url];
-    let _: () = msg_send![controller, setDirectoryURLs: set];
 }
 
 unsafe extern "C" fn menu_for_menu_kind(

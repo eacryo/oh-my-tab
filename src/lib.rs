@@ -911,6 +911,14 @@ unsafe fn workspace_application(notification: *mut c_void) -> Option<*mut AnyObj
     (!app.is_null()).then_some(app)
 }
 
+/// A volume was mounted, unmounted or renamed: the Finder extension's monitored directories mirror
+/// the mount list, so the new set is republished here, on the main thread.
+extern "C" fn on_volume_changed(_self: *mut c_void, _cmd: Sel, _notification: *mut c_void) {
+    callback_guard::void("on_volume_changed", || {
+        finder_menu::volume_list_changed();
+    });
+}
+
 extern "C" fn on_app_hidden(_self: *mut c_void, _cmd: Sel, notification: *mut c_void) {
     callback_guard::void("on_app_hidden", || unsafe {
         on_app_visibility_changed(notification, true)
@@ -2358,6 +2366,12 @@ fn controller_class() -> StaticClass {
             cls,
             sel!(handleAppLaunch:),
             on_app_launched as *mut c_void,
+            types_v_obj.as_ptr(),
+        );
+        class_addMethod(
+            cls,
+            sel!(handleVolumeChanged:),
+            on_volume_changed as *mut c_void,
             types_v_obj.as_ptr(),
         );
         class_addMethod(
@@ -4160,6 +4174,27 @@ pub fn run() {
             object: std::ptr::null::<AnyObject>(),
         ];
         CFRelease(term_name as *const c_void);
+        // Mounted volumes decide which directories the Finder extension monitors: its declared
+        // subtree does not cross a filesystem boundary, so an external disk has no menu until its
+        // root is declared. The set is republished when the mount list changes.
+        for volume_notification in [
+            "NSWorkspaceDidMountNotification",
+            "NSWorkspaceDidUnmountNotification",
+            "NSWorkspaceDidRenameVolumeNotification",
+        ] {
+            let volume_name = make_nsstring(volume_notification);
+            let _: () = msg_send![nc,
+                addObserver: controller,
+                selector: sel!(handleVolumeChanged:),
+                name: volume_name,
+                object: std::ptr::null::<AnyObject>(),
+            ];
+            CFRelease(volume_name as *const c_void);
+        }
+        // The first set was published before these observers existed. A volume that mounted in
+        // between would otherwise stay uncovered until the next mount event, so recompute once now
+        // that the observer is in place.
+        finder_menu::volume_list_changed();
         // The startup seed ran before the application observers existed. Ask the first lifecycle
         // backstop (after the run loop has processed events) to calibrate once, so a hide/unhide in
         // that gap is not carried into the first collections.

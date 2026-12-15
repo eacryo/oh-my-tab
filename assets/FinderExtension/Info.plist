@@ -15,6 +15,11 @@
     <string>com.eacryo.oh-my-tab.FinderSync</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
+    <!-- The icon Finder shows for a volume this extension monitors: declaring a volume root makes
+         Finder replace that volume's icon with this bundle's, and without one the volume can lose
+         its icon entirely. The bundle script copies assets/AppIcon.icns in beside this file. -->
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleName</key>
     <string>Oh-My-Tab Finder</string>
     <key>CFBundlePackageType</key>

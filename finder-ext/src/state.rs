@@ -4,7 +4,7 @@
 //! a fresh one when it starts or when the cache has gone stale. A click is reported to the app,
 //! which re-validates it against the live config before doing anything.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -34,6 +34,9 @@ struct Shared {
 }
 
 static SHARED: OnceLock<Shared> = OnceLock::new();
+/// The observer object, kept for the process lifetime. The sync thread also uses it as the target
+/// that hops onto the main thread for the orphaned-host revert.
+static OBSERVER: AtomicUsize = AtomicUsize::new(0);
 
 /// The host bundle id is written into the appex Info.plist when the bundle is assembled, so the
 /// dev and release channels never share a notification channel.
@@ -65,8 +68,48 @@ pub(crate) fn install() {
             send_sync();
             let _: () = msg_send![pool, drain];
         }
+        schedule_roots_revert_if_orphaned();
     });
     send_sync();
+}
+
+/// The app has been silent for a whole model TTL: it is gone (crashed, or force quit), so the
+/// menus it built are dead and the volumes it made this extension monitor must get their Finder
+/// icons back. Finder's controller is not safe off the main thread, so the revert is scheduled
+/// there; it is a no-op once the applied set is the boot volume again, which is also why a resumed
+/// app's next answer re-installs its set (same version, real paths).
+fn schedule_roots_revert_if_orphaned() {
+    if !host_is_orphaned() || !crate::roots::applied_covers_volumes() {
+        return;
+    }
+    let observer = OBSERVER.load(Ordering::SeqCst) as *mut AnyObject;
+    if observer.is_null() {
+        return;
+    }
+    unsafe {
+        let _: () = msg_send![
+            observer,
+            performSelectorOnMainThread: sel!(rootsRevertOnMain:),
+            withObject: std::ptr::null_mut::<AnyObject>(),
+            waitUntilDone: false
+        ];
+    }
+}
+
+/// Whether no app message has arrived for a whole model TTL.
+///
+/// Read again on the main thread before a scheduled revert runs: a State that arrived while the
+/// hop was queued refreshes liveness, and reverting then would remove coverage the app just asked
+/// for.
+fn host_is_orphaned() -> bool {
+    let Some(shared) = shared() else {
+        return false;
+    };
+    let seen = *shared
+        .last_state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    model_is_stale(seen.elapsed(), MODEL_TTL)
 }
 
 fn host_bundle_id() -> Option<String> {
@@ -93,17 +136,70 @@ fn send_sync() {
     let Some(shared) = shared() else {
         return;
     };
+    // One consistent read: the version, the volume count and the report describe the same applied
+    // set, so a set installed while this message is being posted is not marked as reported.
+    let snapshot = crate::roots::sync_snapshot();
+    let model_instance = shared
+        .host_instance
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    // The report belongs to the launch that applied the set. If that is not the launch this
+    // heartbeat speaks for (a restart landed between the two reads), this beat carries liveness
+    // only: labelling one launch's set with another launch's identity is exactly how a restart was
+    // mistaken for "already in sync" and skipped a resend.
+    let roots_match_host = snapshot.owner.is_empty() || snapshot.owner == model_instance;
+    let report = if roots_match_host {
+        snapshot.report.clone()
+    } else {
+        None
+    };
+    let roots_version = if roots_match_host {
+        snapshot.version
+    } else {
+        None
+    };
+    let roots_volumes = if roots_match_host {
+        snapshot.volumes
+    } else {
+        0
+    };
+    let model_version = shared.model_version.load(Ordering::SeqCst);
     let message = ExtToApp::Sync {
         protocol_version: PROTOCOL_VERSION,
         host_bundle_id: shared.host_bundle_id.clone(),
-        host_instance: shared
-            .host_instance
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone(),
-        model_version: shared.model_version.load(Ordering::SeqCst),
+        host_instance: model_instance.clone(),
+        model_version,
+        applied_roots_version: roots_version,
+        applied_roots_volumes: roots_volumes,
+        // Only when it changed: the app only needs the transition, and the paths themselves have
+        // no business on the wire every ten seconds.
+        applied_roots: report.clone(),
     };
-    post(&shared.host_bundle_id, &message);
+    match post(&shared.host_bundle_id, &message) {
+        Posted::Ok => {
+            if let Some(report) = &report {
+                crate::roots::mark_reported_set(&snapshot.owner, report);
+            }
+        }
+        // A report that does not fit must not take the heartbeat with it: send the liveness part
+        // alone, leave the report unmarked, and try again on the next tick.
+        Posted::TooLarge if report.is_some() => {
+            // Same snapshot, same identity, same "already checked" decision: re-reading any of them
+            // here is how the fallback path could label one launch's set with another's.
+            let light = ExtToApp::Sync {
+                protocol_version: PROTOCOL_VERSION,
+                host_bundle_id: shared.host_bundle_id.clone(),
+                host_instance: model_instance,
+                model_version,
+                applied_roots_version: roots_version,
+                applied_roots_volumes: roots_volumes,
+                applied_roots: None,
+            };
+            post(&shared.host_bundle_id, &light);
+        }
+        _ => {}
+    }
 }
 
 /// The model to render, or None when the app is gone.
@@ -337,6 +433,7 @@ unsafe fn register_observer(bundle_id: &str) {
     if observer.is_null() {
         return;
     }
+    OBSERVER.store(observer as usize, Ordering::SeqCst);
     let center: *mut AnyObject = msg_send![class!(NSDistributedNotificationCenter), defaultCenter];
     let name = nsstring(&format!("{bundle_id}.finder.app2ext"));
     let _: () = msg_send![
@@ -364,6 +461,10 @@ fn observer_class() -> *mut AnyObject {
                 sel!(handleAppMessage:),
                 handle_app_message as unsafe extern "C" fn(*mut AnyObject, Sel, *mut AnyObject),
             );
+            builder.add_method::<AnyObject, _>(
+                sel!(rootsRevertOnMain:),
+                roots_revert_on_main as unsafe extern "C" fn(*mut AnyObject, Sel, *mut AnyObject),
+            );
             ClassPtr(builder.register() as *const _ as *mut AnyObject)
         })
         .0
@@ -386,6 +487,19 @@ unsafe extern "C" fn handle_app_message(
     });
 }
 
+/// Main-thread half of the orphaned-host fallback: give the volumes their Finder icons back.
+unsafe extern "C" fn roots_revert_on_main(
+    _this: *mut AnyObject,
+    _cmd: Sel,
+    _argument: *mut AnyObject,
+) {
+    crate::guard::void("rootsRevertOnMain", || {
+        if host_is_orphaned() && crate::roots::applied_covers_volumes() {
+            crate::roots::revert();
+        }
+    });
+}
+
 fn handle_message(json: &str) {
     let Some(shared) = shared() else {
         return;
@@ -403,10 +517,34 @@ fn handle_message(json: &str) {
             host_bundle_id,
             host_instance,
             model,
+            roots,
         } => {
             if protocol_version != PROTOCOL_VERSION || host_bundle_id != shared.host_bundle_id {
                 return;
             }
+            // A launch whose successor is already talking is gone; a message it posted before it
+            // died must not revive its set (or its menu) after the successor replaced them.
+            let current = shared
+                .host_instance
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            let verified = crate::roots::host_pid_verified(&host_instance, &shared.host_bundle_id);
+            // The app answers every heartbeat, so a pid silent for several beats is gone: that is
+            // the one case where a reused pid may legitimately appear with a new stamp.
+            let silent = shared
+                .last_state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .elapsed()
+                > SYNC_INTERVAL * 3;
+            if !crate::roots::admit(&current, &host_instance, verified, silent) {
+                return;
+            }
+            // Before the model bookkeeping, and with no lock held: the roots path may install a
+            // set through Finder's controller. The set's owner travels with the message, so a
+            // restarted app's counter is never compared with the previous instance's.
+            crate::roots::on_state(&host_instance, roots);
             let update = cache_update(
                 &shared
                     .host_instance
@@ -449,15 +587,44 @@ fn handle_message(json: &str) {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()) = Instant::now();
         }
-        AppToExt::Quit => {
+        AppToExt::Quit { host_instance } => {
+            // A quit that names the launch it belongs to is obeyed only by that launch's
+            // extension state; one left over from a previous process must not clear the model (or
+            // the volume coverage) the current one just published. A v3 bare quit names nothing
+            // and is still obeyed.
+            if let Some(instance) = host_instance {
+                if crate::roots::is_retired(&instance) {
+                    return;
+                }
+                let current = shared
+                    .host_instance
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone();
+                if current != instance {
+                    return;
+                }
+                // Deliberately not retired: any local process can post a quit on this channel, and
+                // a forged one must not keep the running app out. The app's next message takes the
+                // extension back within one heartbeat; a real quit is followed by silence, and
+                // silence is what expires the menus.
+            }
             *shared
                 .model
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+            // The app decides whether to resend a model by comparing versions, so a cleared model
+            // has to look older than anything the app has: otherwise the next heartbeat reports the
+            // old version, the app omits the model, and the menu stays empty until some config
+            // change.
+            shared.model_version.store(0, Ordering::SeqCst);
             *shared
                 .last_state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()) = Instant::now() - MODEL_TTL;
+            // The app is going away: its menus are gone, so stop covering volumes and give their
+            // Finder icons back.
+            crate::roots::revert();
         }
     }
 }

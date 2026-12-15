@@ -12,11 +12,18 @@ use serde::{Deserialize, Serialize};
 /// protocol version.
 ///
 /// v3 added the multi-selection targets, the two "many paths / many digests" actions and the
-/// `ClickRefused` message. The app still answers a v2 extension (see `app_peer_protocol`): the appex
-/// is replaced with the bundle, but the process Finder started before the update keeps running and
-/// would otherwise sit on a model it can no longer decode, leaving an empty menu until Finder
-/// restarts it. A v2 peer therefore receives today's two single-selection items until it is replaced.
-pub const PROTOCOL_VERSION: u32 = 3;
+/// `ClickRefused` message. v4 adds the monitored-directory set (optional fields on `State` and
+/// `Sync`) and an instance on the quit. The app still answers a v2 or v3 extension (see
+/// `app_peer_protocol`): the appex is replaced with the bundle, but the process Finder started
+/// before the update keeps running and would otherwise sit on a model it can no longer decode,
+/// leaving an empty menu until Finder restarts it. A v2 peer therefore receives today's two
+/// single-selection items until it is replaced, and a v3 peer is answered without the roots — it
+/// keeps monitoring the boot volume, exactly as it did before the update.
+pub const PROTOCOL_VERSION: u32 = 4;
+
+/// The first protocol that understands the monitored-directory set. A peer below it is answered
+/// with its own shapes and never sent roots: it monitors the boot volume, as it did before.
+pub const ROOTS_PROTOCOL: u32 = 4;
 
 /// The protocol versions the app can answer. Everything else is dropped before parsing, exactly as
 /// before: this is a compatibility window for the one appex process an update leaves behind, not a
@@ -366,6 +373,27 @@ pub enum ExtToApp {
         host_bundle_id: String,
         host_instance: String,
         model_version: u64,
+        /// The version of the root set the extension has installed, when it has one.
+        ///
+        /// Sent with every heartbeat and only a few bytes wide: the app compares it with the
+        /// version it published to decide whether the paths need resending, which is what keeps
+        /// the paths themselves off the wire once the set matches.
+        #[serde(default)]
+        applied_roots_version: Option<u64>,
+        /// How many paths beyond `"/"` the applied set has. A few bytes that ride every heartbeat,
+        /// so a local revert to the boot volume (0) is visible even when the full report was lost
+        /// or was reported by another extension instance.
+        #[serde(default)]
+        applied_roots_volumes: usize,
+        /// The directories the extension has actually installed, reported only when they changed
+        /// since the previous report. The app cannot read Finder's controller, so this is the only
+        /// window onto what the extension believes; it also makes the applied set a fact an
+        /// automated scenario can assert instead of inferring it from Finder's menu.
+        ///
+        /// Absent from a v3 message (and ignored by an older app), so it is an observation, never
+        /// a command: nothing in the app's behaviour depends on it arriving.
+        #[serde(default)]
+        applied_roots: Option<RootSet>,
     },
     Click {
         protocol_version: u32,
@@ -391,6 +419,19 @@ pub enum ExtToApp {
     },
 }
 
+/// A versioned set of directories the extension monitors.
+///
+/// The version is the app's counter, not the extension's: the app stamps every published set and
+/// the extension echoes the one it applied. A message that arrives late (a mount, a switch flip and
+/// the next periodic sync can cross on the wire) carries an older version and must not undo a newer
+/// set, which is what the counter is for.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RootSet {
+    pub version: u64,
+    /// Absolute paths, `/` first. `["/"]` is the extension's own fallback: the boot volume only.
+    pub paths: Vec<String>,
+}
+
 /// App -> extension.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -401,11 +442,21 @@ pub enum AppToExt {
         host_instance: String,
         /// Present only when the app's model is newer than the extension's.
         model: Option<MenuModel>,
+        /// The directories to monitor, when the app has a set the extension may not have. `None`
+        /// means "nothing new" — not "fall back to the boot volume" — so an older app that never
+        /// sends this field leaves the extension's current set alone.
+        #[serde(default)]
+        roots: Option<RootSet>,
     },
     Ack {
         request_id: String,
     },
-    Quit,
+    /// Orderly quit. The instance is the app launch that is going away; an extension that predates
+    /// the field ignores it and still quits (a frozen v3 decoder accepts the extra key, measured).
+    Quit {
+        #[serde(default)]
+        host_instance: Option<String>,
+    },
 }
 
 /// Serialize a message, refusing anything above the size cap.
@@ -808,5 +859,158 @@ mod tests {
             MenuNode::submenu("s", None, None, vec![]),
             MenuNode::Submenu { .. }
         ));
+    }
+
+    /// The message a v3 app still sends before this change: no `roots` field at all. It must keep
+    /// decoding, and it must decode as "nothing to say about the roots" rather than as an empty
+    /// list that the extension would install over its current set.
+    #[test]
+    fn a_state_message_without_roots_still_decodes() {
+        let json = r#"{"type":"state","protocol_version":3,"host_bundle_id":"com.example.app",
+            "host_instance":"123-456","model":null}"#;
+        let message: AppToExt = decode(json).expect("the v3 shape still decodes");
+        match message {
+            AppToExt::State { roots, model, .. } => {
+                assert!(roots.is_none(), "a missing field is not an instruction");
+                assert!(model.is_none());
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+    }
+
+    /// A set the app published, with its version: the extension must be able to tell this apart
+    /// from "no news" so an older mount/switch message cannot undo a newer set.
+    #[test]
+    fn the_roots_round_trip_with_their_version() {
+        let roots = RootSet {
+            version: 7,
+            paths: vec!["/".into(), "/Volumes/vm".into()],
+        };
+        let message = AppToExt::State {
+            protocol_version: PROTOCOL_VERSION,
+            host_bundle_id: "com.example.app".into(),
+            host_instance: "123-456".into(),
+            model: None,
+            roots: Some(roots.clone()),
+        };
+        let encoded = encode(&message).expect("small enough");
+        let decoded: AppToExt = decode(&encoded).expect("decodes");
+        match decoded {
+            AppToExt::State {
+                roots: Some(found), ..
+            } => assert_eq!(found, roots),
+            other => panic!("unexpected variant: {other:?}"),
+        }
+    }
+
+    /// The v3 sync the extension sends today, without the report field.
+    #[test]
+    fn a_sync_message_without_applied_roots_still_decodes() {
+        let json = r#"{"type":"sync","protocol_version":3,"host_bundle_id":"com.example.app",
+            "host_instance":"123-456","model_version":4}"#;
+        let message: ExtToApp = decode(json).expect("the v3 shape still decodes");
+        match message {
+            ExtToApp::Sync {
+                applied_roots,
+                model_version,
+                ..
+            } => {
+                assert!(applied_roots.is_none());
+                assert_eq!(model_version, 4);
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+    }
+
+    /// The report the extension sends after installing a set: the version is the app's, so the app
+    /// can match the answer to the request it made.
+    #[test]
+    fn the_applied_roots_are_reported_with_their_version() {
+        let message = ExtToApp::Sync {
+            protocol_version: PROTOCOL_VERSION,
+            host_bundle_id: "com.example.app".into(),
+            host_instance: "123-456".into(),
+            model_version: 4,
+            applied_roots_version: Some(9),
+            applied_roots_volumes: 0,
+            applied_roots: Some(RootSet {
+                version: 9,
+                paths: vec!["/".into()],
+            }),
+        };
+        let encoded = encode(&message).expect("small enough");
+        let decoded: ExtToApp = decode(&encoded).expect("decodes");
+        match decoded {
+            ExtToApp::Sync {
+                applied_roots: Some(roots),
+                applied_roots_version: Some(version),
+                ..
+            } => {
+                assert_eq!(version, 9, "the heartbeat carries the applied version");
+                assert_eq!(roots.version, 9);
+                assert_eq!(roots.paths, vec!["/".to_string()]);
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+    }
+
+    /// The v3 decoder an appex process left over by an update still has: no roots anywhere, and a
+    /// unit `Quit`. Everything the current app sends must still be readable by it.
+    #[allow(dead_code)] // Decoded only for its shape; the fields exist so the v3 keys are required.
+    #[derive(Debug, serde::Deserialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    enum FrozenV3AppToExt {
+        State {
+            protocol_version: u32,
+            host_bundle_id: String,
+            host_instance: String,
+            model: Option<MenuModel>,
+        },
+        Ack {
+            request_id: String,
+        },
+        Quit,
+    }
+
+    /// The actual quit the app sends (an instance on the v3 `quit` tag) is still a quit for a v3
+    /// extension: measured, serde accepts the extra key on an internally-tagged unit variant.
+    #[test]
+    fn the_addressed_quit_is_still_a_quit_for_a_v3_extension() {
+        let sent = AppToExt::Quit {
+            host_instance: Some("123-456".into()),
+        };
+        let json = encode(&sent).expect("small enough");
+        let frozen: FrozenV3AppToExt = serde_json::from_str(&json).expect("v3 reads it");
+        assert!(matches!(frozen, FrozenV3AppToExt::Quit));
+        match decode::<AppToExt>(&json).expect("current decoder reads it") {
+            AppToExt::Quit { host_instance } => {
+                assert_eq!(host_instance.as_deref(), Some("123-456"))
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+        // A v3 app that sends the bare form is still understood.
+        match decode::<AppToExt>(r#"{"type":"quit"}"#).expect("bare quit decodes") {
+            AppToExt::Quit { host_instance } => assert!(host_instance.is_none()),
+            other => panic!("unexpected variant: {other:?}"),
+        }
+    }
+
+    /// A roots-bearing State is still readable by the v3 decoder: the field is additive, so the
+    /// leftover extension keeps its boot-volume coverage instead of dropping the message.
+    #[test]
+    fn a_roots_state_is_still_readable_by_a_v3_extension() {
+        let sent = AppToExt::State {
+            protocol_version: PROTOCOL_VERSION,
+            host_bundle_id: "com.example.app".into(),
+            host_instance: "123-456".into(),
+            model: None,
+            roots: Some(RootSet {
+                version: 2,
+                paths: vec!["/".into(), "/Volumes/vm".into()],
+            }),
+        };
+        let json = encode(&sent).expect("small enough");
+        let frozen: FrozenV3AppToExt = serde_json::from_str(&json).expect("v3 reads it");
+        assert!(matches!(frozen, FrozenV3AppToExt::State { .. }));
     }
 }

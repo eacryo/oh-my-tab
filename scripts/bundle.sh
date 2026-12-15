@@ -133,6 +133,13 @@ fi
 mkdir -p "$APPEX/Contents/MacOS"
 cp "$APPEX_BIN" "$APPEX/Contents/MacOS/oh-my-tab-finder-ext"
 cp assets/FinderExtension/Info.plist "$APPEX/Contents/Info.plist"
+# Finder replaces a monitored volume's icon with this extension's, so the appex needs an icon of
+# its own; otherwise covering a volume would leave it looking icon-less. Copied before the signing
+# step below, so it is covered by the extension's signature.
+mkdir -p "$APPEX/Contents/Resources"
+if [ -f assets/AppIcon.icns ]; then
+  cp assets/AppIcon.icns "$APPEX/Contents/Resources/AppIcon.icns"
+fi
 cp assets/Info.plist "$APP/Contents/Info.plist"
 
 # The production defaults remain unchanged; the dev release wrapper overrides these values so

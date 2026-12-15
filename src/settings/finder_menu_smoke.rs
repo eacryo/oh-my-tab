@@ -179,6 +179,27 @@ pub(crate) fn run() -> bool {
                 );
                 ok = false;
             }
+            // The volume switch shares that card: it must be laid out, and frozen with the rest of
+            // the options while the menu is off (it is bound from the described row, so a missing
+            // slot would show up here as a null pointer).
+            if ui.finder_menu_external_volumes.is_null()
+                || !laid_out(container, ui.finder_menu_external_volumes)
+                || !row_does_not_overlap(ui.finder_menu_external_volumes)
+            {
+                log_info!(
+                    "[smoke-finder-menu] the external-volume switch is missing, unlaid or collides with its label"
+                );
+                ok = false;
+            } else {
+                let volume_enabled: bool = msg_send![ui.finder_menu_external_volumes, isEnabled];
+                if volume_enabled != master_on {
+                    log_info!(
+                        "[smoke-finder-menu] the external-volume switch is {} but master_on={master_on}",
+                        if volume_enabled { "enabled" } else { "disabled" }
+                    );
+                    ok = false;
+                }
+            }
 
             // Layout popup with exactly the three advertised choices.
             if ui.finder_menu_layout.is_null() {

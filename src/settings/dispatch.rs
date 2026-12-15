@@ -91,6 +91,8 @@ pub(super) enum ControlField {
     // identity is its entry in FINDER_MENU_FILE_TYPES / finder_menu::terminals(), and the config
     // value is rebuilt in that order rather than in click order.
     FinderMenuEnabled,
+    /// Cover mounted volumes other than the boot volume; the row sits under the master switch.
+    FinderMenuExternalVolumes,
     FinderMenuLayout,
     FinderMenuNewFileType(usize),
     FinderMenuTerminal(usize),
@@ -451,6 +453,7 @@ pub(super) unsafe fn update_finder_menu_controls_enabled(ui: &SettingsUi) {
     let master_tooltip = t("settings.finder_menu.tooltip_disabled");
     let mut controls = vec![
         ui.finder_menu_layout,
+        ui.finder_menu_external_volumes,
         ui.finder_menu_copy_path,
         ui.finder_menu_copy_sha256,
     ];
@@ -1210,6 +1213,10 @@ fn apply_control_field(field: ControlField) {
                 ControlField::FinderMenuEnabled => {
                     let state: isize = msg_send![u.finder_menu_enabled, state];
                     cfg.finder_menu.enabled = state == 1;
+                }
+                ControlField::FinderMenuExternalVolumes => {
+                    let state: isize = msg_send![u.finder_menu_external_volumes, state];
+                    cfg.finder_menu.external_volumes = state == 1;
                 }
                 ControlField::FinderMenuLayout => {
                     let idx: isize = msg_send![u.finder_menu_layout, indexOfSelectedItem];

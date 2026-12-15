@@ -4459,6 +4459,7 @@ fn create_settings_window_for(existing_window: Option<*mut AnyObject>) {
             update_card_expanded: false,
             finder_menu_status: std::ptr::null_mut(),
             finder_menu_enabled: std::ptr::null_mut(),
+            finder_menu_external_volumes: std::ptr::null_mut(),
             finder_menu_layout: std::ptr::null_mut(),
             finder_menu_new_file_switches: Vec::new(),
             finder_menu_terminal_switches: Vec::new(),

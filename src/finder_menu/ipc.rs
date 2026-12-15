@@ -6,7 +6,7 @@
 //! instance so a menu built by an earlier app process cannot execute against the current one.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use objc2::runtime::{AnyObject, Sel};
 use objc2::{class, msg_send, sel};
@@ -15,7 +15,7 @@ use crate::ffi::{build_class, make_nsstring, nsstring_to_rust, release_obj, Stat
 use crate::i18n::{t, tf};
 use crate::log_info;
 use finder_protocol::{
-    decode, encode, AppToExt, ClickRefusal, ExtToApp, MenuAction, PromisedSelection,
+    decode, encode, AppToExt, ClickRefusal, ExtToApp, MenuAction, PromisedSelection, RootSet,
 };
 
 /// Identity of this app process and the menu model it is publishing.
@@ -23,6 +23,18 @@ struct Host {
     bundle_id: String,
     instance: String,
     model_version: AtomicU64,
+    /// The directories last published to the extension, with the version stamped on them.
+    roots: Mutex<PublishedRoots>,
+}
+
+/// The monitored directories the extension was last told about.
+///
+/// The version belongs to this process: a restarted app starts over, and the extension adopts a
+/// new instance's set whatever its number. Within one process it is what makes a late message
+/// harmless — the extension ignores anything older than what it already applied.
+struct PublishedRoots {
+    version: u64,
+    paths: Vec<String>,
 }
 
 static HOST: OnceLock<Host> = OnceLock::new();
@@ -43,19 +55,16 @@ pub(crate) fn start() {
         log_info!("[finder-menu] no bundle identifier (unbundled run); extension bridge disabled");
         return;
     };
-    let instance = format!(
-        "{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|elapsed| elapsed.as_nanos())
-            .unwrap_or_default()
-    );
+    let instance = format!("{}-{}", std::process::id(), launch_stamp());
     if HOST
         .set(Host {
             bundle_id: bundle_id.clone(),
             instance,
             model_version: AtomicU64::new(0),
+            roots: Mutex::new(PublishedRoots {
+                version: 0,
+                paths: vec![crate::finder_menu::volumes::BOOT_ROOT.to_string()],
+            }),
         })
         .is_err()
     {
@@ -71,7 +80,14 @@ pub(crate) fn start() {
 /// Tell the extension the app is going away, so an open Finder menu stops offering items.
 pub(crate) fn shutdown() {
     if let Some(host) = host() {
-        post(&host.bundle_id, &AppToExt::Quit);
+        // Addressed to this launch instance: a quit left over from a previous process must not
+        // clear the state (or the volume coverage) of the one that is running now.
+        post(
+            &host.bundle_id,
+            &AppToExt::Quit {
+                host_instance: Some(host.instance.clone()),
+            },
+        );
     }
 }
 
@@ -84,6 +100,12 @@ pub(crate) fn broadcast_model() {
     let Some(host) = host() else {
         return;
     };
+    // The roots travel in their own message: they are a few short paths, while a model can grow
+    // past the notification size cap. Sharing one message would let an oversized model take the
+    // volume coverage down with it.
+    if let Some(roots) = refresh_roots() {
+        post_state(&host.bundle_id, None, Some(roots));
+    }
     let version = host.model_version.fetch_add(1, Ordering::SeqCst) + 1;
     let config = crate::config::CONFIG.read().unwrap().clone();
     let model = crate::finder_menu::model::build(
@@ -100,8 +122,132 @@ pub(crate) fn broadcast_model() {
             host_bundle_id: host.bundle_id.clone(),
             host_instance: host.instance.clone(),
             model: Some(model),
+            roots: None,
         },
     );
+}
+
+/// A volume was mounted, unmounted or renamed: publish the new directory set, if it moved.
+pub(crate) fn volume_list_changed() {
+    let Some(host) = host() else {
+        return;
+    };
+    if let Some(roots) = refresh_roots() {
+        post_state(&host.bundle_id, None, Some(roots));
+    }
+}
+
+/// Recompute the monitored roots and return them with a new version when they differ from the
+/// published set. `None` means "nothing changed", which is what keeps a mount notification from
+/// reinstalling an identical set.
+fn refresh_roots() -> Option<RootSet> {
+    let host = host()?;
+    let paths = crate::finder_menu::volumes::current();
+    let mut published = host
+        .roots
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if published.paths == paths {
+        return None;
+    }
+    let version = published.version.saturating_add(1);
+    let candidate = RootSet {
+        version,
+        paths: paths.clone(),
+    };
+    // A set too large for one notification can never reach the extension; publishing the boot
+    // volume instead is a defined fallback (and always fits) rather than a set that is retried and
+    // fails forever while the extension keeps a stale one.
+    let chosen = if roots_message_fits(&candidate) {
+        candidate
+    } else {
+        log_info!(
+            "[finder-menu] the mounted-volume set does not fit one notification; monitoring the boot volume only"
+        );
+        RootSet {
+            version,
+            paths: vec![crate::finder_menu::volumes::BOOT_ROOT.to_string()],
+        }
+    };
+    published.version = version;
+    published.paths = chosen.paths.clone();
+    Some(chosen)
+}
+
+/// Whether this set fits one notification **in both directions**.
+///
+/// A set too large for the app's message could never be published; one too large for the
+/// extension's report would install but never be reported, leaving the app unable to tell the
+/// applied set from a lost one. Both are refused here, where the fallback is defined.
+fn roots_message_fits(set: &RootSet) -> bool {
+    let Some(host) = host() else {
+        return false;
+    };
+    let to_extension = encode(&AppToExt::State {
+        protocol_version: finder_protocol::PROTOCOL_VERSION,
+        host_bundle_id: host.bundle_id.clone(),
+        host_instance: host.instance.clone(),
+        model: None,
+        roots: Some(set.clone()),
+    })
+    .is_some();
+    let to_app = encode(&ExtToApp::Sync {
+        protocol_version: finder_protocol::PROTOCOL_VERSION,
+        host_bundle_id: host.bundle_id.clone(),
+        host_instance: host.instance.clone(),
+        // The largest version a heartbeat can carry, so a set that only fits with a short number
+        // is not published and then never reportable.
+        model_version: u64::MAX,
+        applied_roots_version: Some(set.version),
+        applied_roots_volumes: set.paths.len().saturating_sub(1),
+        applied_roots: Some(set.clone()),
+    })
+    .is_some();
+    to_extension && to_app
+}
+
+/// The published set, for answering an extension that has not applied it.
+fn published_roots() -> Option<RootSet> {
+    let host = host()?;
+    let published = host
+        .roots
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    Some(RootSet {
+        version: published.version,
+        paths: published.paths.clone(),
+    })
+}
+
+fn post_state(bundle_id: &str, model: Option<finder_protocol::MenuModel>, roots: Option<RootSet>) {
+    let Some(host) = host() else {
+        return;
+    };
+    post(
+        bundle_id,
+        &AppToExt::State {
+            protocol_version: finder_protocol::PROTOCOL_VERSION,
+            host_bundle_id: host.bundle_id.clone(),
+            host_instance: host.instance.clone(),
+            model,
+            roots,
+        },
+    );
+}
+
+/// A launch stamp that never runs backwards, comparable across processes on this boot.
+///
+/// `SystemTime` is a wall clock: an NTP correction or a manual set-back would make a *later* launch
+/// look older, and the extension uses this order to decide which app instance may take over (the
+/// newer one wins; an older one is a late message). Mach's absolute time is monotonic and every
+/// process on the boot reads the same base.
+fn launch_stamp() -> u64 {
+    unsafe {
+        extern "C" {
+            fn mach_absolute_time() -> u64;
+        }
+        mach_absolute_time()
+    }
 }
 
 fn main_bundle_id() -> Option<String> {
@@ -265,6 +411,9 @@ fn handle_message(json: &str) {
             host_bundle_id,
             host_instance,
             model_version,
+            applied_roots_version,
+            applied_roots_volumes,
+            applied_roots,
         } => {
             // A v2 extension is the process an update left behind; it is answered in its own
             // shapes so its menu keeps working until Finder replaces it. Anything else is a
@@ -274,6 +423,43 @@ fn handle_message(json: &str) {
             };
             if host_bundle_id != host.bundle_id {
                 return;
+            }
+            let published = published_roots();
+            // What the extension actually installed. This is the only observation of the applied
+            // set the app can get (Finder's controller is not readable from here), so it is both
+            // the acceptance state an automated scenario reads and the trigger for a resend.
+            //
+            // It is recorded only when it comes from *this* launch and matches the set this app
+            // published: a report left over from an earlier process, or from an extension
+            // instance Finder started for an open/save panel, cannot pass that comparison, so the
+            // state says "this set is in force" rather than "some process said something".
+            if let Some(report) = applied_roots.as_ref() {
+                let from_this_launch = host_instance == host.instance;
+                let matches_published = published.as_ref().is_some_and(|published| {
+                    report.version == published.version && report.paths == published.paths
+                });
+                if from_this_launch && matches_published {
+                    crate::e2e_state::record_finder_menu_roots(report);
+                }
+            }
+            // The heartbeat carries the version and the volume count on every tick and the paths
+            // only when they changed, so a resend is decided from those two: the count catches a
+            // local revert to the boot volume even when the full report was lost.
+            let peer_is_current = host_instance == host.instance
+                && match (&published, applied_roots_version) {
+                    (Some(published), Some(version)) => {
+                        version == published.version
+                            && applied_roots_volumes == published.paths.len().saturating_sub(1)
+                    }
+                    _ => false,
+                };
+            // A peer older than the roots protocol has no such field and would ignore it; sending
+            // it every heartbeat would only repeat an unusable message. It keeps the boot volume.
+            let peer_reads_roots = peer_protocol >= finder_protocol::ROOTS_PROTOCOL;
+            if peer_reads_roots {
+                if let Some(published) = published.filter(|_| !peer_is_current) {
+                    post_state(&host.bundle_id, None, Some(published));
+                }
             }
             let current = host.model_version.load(Ordering::SeqCst);
             let model = sync_needs_model(&host.instance, &host_instance, model_version, current)
@@ -294,6 +480,7 @@ fn handle_message(json: &str) {
                     host_bundle_id: host.bundle_id.clone(),
                     host_instance: host.instance.clone(),
                     model,
+                    roots: None,
                 },
             );
         }
@@ -363,7 +550,9 @@ fn handle_message(json: &str) {
             count,
             reason,
         } => {
-            if protocol_version != finder_protocol::PROTOCOL_VERSION
+            // `ClickRefused` exists from v3 on; a leftover v3 extension still sends it in its own
+            // version, and dropping that would leave the user's click silently unanswered.
+            if finder_protocol::app_peer_protocol(protocol_version).is_none()
                 || host_bundle_id != host.bundle_id
                 || host_instance != host.instance
             {
@@ -434,6 +623,18 @@ fn click_matches_promise(action: &MenuAction, paths: usize, protocol: u32) -> bo
 mod tests {
     use super::{click_matches_promise, sync_needs_model};
     use finder_protocol::{MenuAction, PathLayout};
+
+    /// After a quit the extension clears its cached model and resets its version to 0, so the next
+    /// heartbeat must look stale to the app; otherwise the app omits the model and the menu stays
+    /// empty until some config change.
+    #[test]
+    fn a_cleared_model_asks_for_a_full_one_again() {
+        assert!(sync_needs_model("same", "same", 0, 5));
+        assert!(
+            !sync_needs_model("same", "same", 5, 5),
+            "an up-to-date extension is not resent the model"
+        );
+    }
 
     #[test]
     fn a_restarted_app_resends_even_to_a_higher_cached_version() {
@@ -516,5 +717,17 @@ mod tests {
         // v2's digest item was already single-only, and stays that way.
         assert!(!click_matches_promise(&MenuAction::CopySha256, 2, 2));
         assert!(click_matches_promise(&MenuAction::CopySha256, 1, 2));
+    }
+}
+
+#[cfg(test)]
+mod launch_stamp_tests {
+    /// The order the extension relies on: two reads in one process never go backwards, and the
+    /// value is a plain `u64` the instance parser can carry.
+    #[test]
+    fn the_launch_stamp_never_goes_backwards() {
+        let first = super::launch_stamp();
+        let second = super::launch_stamp();
+        assert!(second >= first);
     }
 }

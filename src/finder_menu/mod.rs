@@ -16,6 +16,7 @@ mod model;
 mod new_file;
 pub(crate) mod recovery;
 mod terminals;
+mod volumes;
 
 pub(crate) use terminals::TerminalSpec;
 
@@ -43,6 +44,14 @@ pub(crate) fn terminal_installed(bundle_id: &str) -> bool {
 /// the menu and on startup.
 pub(crate) fn broadcast_model() {
     ipc::broadcast_model();
+}
+
+/// A volume was mounted, unmounted or renamed: republish the directories the extension monitors.
+///
+/// Called on the main thread from the workspace notification, so the volume enumeration happens
+/// where AppKit expects it and no lock is held across it.
+pub(crate) fn volume_list_changed() {
+    ipc::volume_list_changed();
 }
 
 /// Start the notification listener. Must run on the main thread during startup.
