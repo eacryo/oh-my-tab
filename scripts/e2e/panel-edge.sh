@@ -112,7 +112,9 @@ HF_TOL=0.05
 # itself draws, so it reads as hf the material never had to pass and the verdict stops being about the blur.
 # `20,62,450,30` is the filter-chip row -- measured hf_inside 528.9 against 0.1 on the bare band below it,
 # which is exactly that mistake, so it is not used.
-INSIDE="20,352,450,20"
+# The inside band is computed per launch from the picker's own state (see `bare_band`): a fixed band in
+# the list area lands on the last row's text as soon as the clipboard history fills the list, and ink reads
+# as high-frequency energy the blur never had to pass -- the instrument refuses it as `bands-disagree`.
 CONTROL="-48,-48,40,40"
 # A material that has stopped blurring passes the ladder's fine bars: its hf ratio approaches the control's,
 # i.e. 1.0. Anything under this still destroys the detail a blur is supposed to destroy. It is deliberately
@@ -341,11 +343,32 @@ edge_row() {  # <what>
 # --- hf-retention: the texture cut, parsed into H_* -----------------------------------------------------
 HF_RAW=""
 H_RC=0
+# A content-free band for the blur measurement: the footer strip between the item count on the left and
+# the hint chips on the right. The state reports the panel height and the hint rects, so the band stays on
+# bare material whatever the history holds. Falls back inside the panel if the hints are absent.
+bare_band() {
+    python3 - "$state" <<'PY'
+import json, sys
+s = json.load(open(sys.argv[1]))
+p = s.get("clipboard_picker") or {}
+h = float(p.get("h") or 0.0)
+w = float(p.get("w") or 0.0)
+hints = p.get("footer_hints") or []
+leftmost_hint = min((float(x.get("x", w)) for x in hints), default=w - 120.0)
+x = 130.0
+right = min(leftmost_hint - 20.0, x + 100.0)
+y = h - 36.0
+print(f"{x:.1f},{y:.1f},{max(0.0, right - x):.1f},30")
+PY
+}
+
 hf_retention() {  # <label>
     local label="$1"
+    local band
+    band="$(bare_band)"
     H_RC=0
     HF_RAW="$(python3 scripts/e2e/lib/png_stats.py --hf-retention "$SHOT" \
-        --inside "$INSIDE" --control "$CONTROL" \
+        --inside "$band" --control "$CONTROL" \
         --pad-pt "$PAD_L" --pad-bottom "$PAD_B" --panel-w-pt "$PANEL_W" --label "$label" 2>&1)" || H_RC=$?
     H_CLASS="$(field "$HF_RAW" class)"
     H_REASON="$(field "$HF_RAW" reason)"

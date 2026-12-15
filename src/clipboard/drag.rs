@@ -793,6 +793,12 @@ fn finish_drag() {
     crate::e2e_state::record("clipboard_picker_moved");
 }
 
+/// The visible frame of the screen the picker is on, for the GUI smoke's drag target: the release
+/// clamps the panel into it, so the smoke picks a direction that stays inside.
+pub(super) fn e2e_picker_visible_frame() -> Option<NSRect> {
+    picker_visible_frame()
+}
+
 /// Drive one complete grab of a blank region, from `from` to `to`, exactly as the mouse handlers do:
 /// the threshold, the window move, the release clamp and the anchor all run for real, on the real
 /// windows.

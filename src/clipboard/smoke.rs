@@ -2087,8 +2087,35 @@ pub(crate) fn smoke_runner() -> bool {
             baseline.0 + grip.0 + grip.2 / 2.0,
             baseline.1 + grip.1 + grip.3 / 2.0,
         );
-        let dx = 90.0;
-        let dy = 60.0;
+        // The release clamps the panel inside the screen's visible frame so it stays reachable.
+        // The picker opens relative to the pointer, so a fixed +90/+60 can land past an edge on one
+        // cursor position and not on another: pick the direction with room to spare, so the drag
+        // measures "the panel follows the pointer" instead of the release clamp.
+        let visible = super::drag::e2e_picker_visible_frame()
+            .expect("the picker must have a visible frame to drag inside");
+        let panel_bottom_appkit = screen_height - (baseline.1 + baseline.3);
+        let right_room = visible.origin.x + visible.size.width - (baseline.0 + baseline.2);
+        let left_room = baseline.0 - visible.origin.x;
+        let up_room = visible.origin.y + visible.size.height - (panel_bottom_appkit + baseline.3);
+        let down_room = panel_bottom_appkit - visible.origin.y;
+        let dx = if right_room >= 90.0 {
+            90.0
+        } else if left_room >= 90.0 {
+            -90.0
+        } else {
+            0.0
+        };
+        let dy = if down_room >= 60.0 {
+            60.0
+        } else if up_room >= 60.0 {
+            -60.0
+        } else {
+            0.0
+        };
+        assert!(
+            dx != 0.0 && dy != 0.0,
+            "the picker has no room to drag ({right_room}/{left_room}pt horizontally, {up_room}/{down_room}pt vertically)"
+        );
         let to = NSPoint::new(from.x + dx, from.y - dy);
 
         // A blank press near the panel's LEFT edge must drag the panel too: the gesture is not tied to
