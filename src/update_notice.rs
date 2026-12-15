@@ -350,7 +350,12 @@ unsafe fn add_notification_request(title: &str, body: &str, identifier: &str) {
 // that callback, the old instance writes a marker when installation starts and the new
 // instance announces the update at startup.
 
-const PENDING_MARKER_KEY: &str = "update_notice_pending_from_version";
+/// The pre-0.3.3 marker; older builds read only this key with the source-build rule, so writes
+/// must not use it: an older build launching after the install was scheduled would otherwise
+/// mistake any newer build for its own update. Read-only for markers written by those builds.
+const LEGACY_PENDING_MARKER_KEY: &str = "update_notice_pending_from_version";
+const PENDING_MARKER_KEY: &str = "update_notice_pending_install_from";
+const PENDING_TARGET_MARKER_KEY: &str = "update_notice_pending_install_target";
 const PERMISSION_MIGRATION_SOURCE_VERSION_KEY: &str = "permission_migration_source_version";
 
 unsafe fn defaults_set_string(key: &str, value: &str) {
@@ -377,14 +382,34 @@ unsafe fn defaults_remove(key: &str) {
     release_obj(key_ns);
 }
 
-/// Announce-prep: the old instance records its CURRENT build version when installation
-/// starts.
-pub(crate) fn mark_install_started(from_version: &str) {
-    unsafe { defaults_set_string(PENDING_MARKER_KEY, from_version) };
+/// Announce-prep: the old instance records its CURRENT build version and the build the scheduled
+/// install targets when installation starts or is scheduled for quit.
+pub(crate) fn mark_install_started(from_version: &str, target_build: &str) {
+    unsafe {
+        defaults_set_string(PENDING_MARKER_KEY, from_version);
+        defaults_set_string(PENDING_TARGET_MARKER_KEY, target_build);
+    }
     log_debug!(
-        "[update-notice] install started; pending marker set (from {})",
-        from_version
+        "[update-notice] install started; pending marker set (from {}, target {})",
+        from_version,
+        target_build
     );
+}
+
+/// Whether a pending marker belongs to the build that just started: the build must have moved off
+/// the recorded source, and when the marker names the build the install targeted, the running build
+/// must be that one. A different build arrived some other way (a manual download or a reinstall),
+/// so its update was not this install's result. A marker without a target is from an older
+/// version and keeps the original source-only rule.
+fn pending_notice_belongs_to_build(
+    from_build: &str,
+    target_build: &str,
+    current_build: &str,
+) -> bool {
+    if from_build.is_empty() || current_build.is_empty() || current_build == from_build {
+        return false;
+    }
+    target_build.is_empty() || target_build == current_build
 }
 
 /// Preserve the semantic version that Sparkle is replacing so 0.2.3 can target the TCC
@@ -419,6 +444,35 @@ pub(crate) fn just_updated_via_sparkle() -> bool {
     JUST_UPDATED.load(Ordering::Relaxed)
 }
 
+/// Test-only read of the pending marker without consuming it.
+#[cfg(test)]
+pub(crate) fn pending_install_marker() -> String {
+    unsafe { defaults_get_string(PENDING_MARKER_KEY) }
+}
+
+/// Test-only read of the scheduled target build without consuming it.
+#[cfg(test)]
+pub(crate) fn pending_install_target() -> String {
+    unsafe { defaults_get_string(PENDING_TARGET_MARKER_KEY) }
+}
+
+/// Test-only read of the migration source version without consuming it.
+#[cfg(test)]
+pub(crate) fn permission_migration_source_version() -> String {
+    unsafe { defaults_get_string(PERMISSION_MIGRATION_SOURCE_VERSION_KEY) }
+}
+
+/// Test cleanup: drop all markers a test wrote.
+#[cfg(test)]
+pub(crate) fn clear_update_markers_for_test() {
+    unsafe {
+        defaults_remove(PENDING_MARKER_KEY);
+        defaults_remove(PENDING_TARGET_MARKER_KEY);
+        defaults_remove(LEGACY_PENDING_MARKER_KEY);
+        defaults_remove(PERMISSION_MIGRATION_SOURCE_VERSION_KEY);
+    }
+}
+
 /// At startup, announce the update when the marker exists AND the build version changed;
 /// the marker is always consumed.
 pub(crate) fn check_pending() {
@@ -426,17 +480,33 @@ pub(crate) fn check_pending() {
     if bundle_id.is_empty() {
         return;
     }
-    let from_version = unsafe { defaults_get_string(PENDING_MARKER_KEY) };
+    let mut from_version = unsafe { defaults_get_string(PENDING_MARKER_KEY) };
+    let mut target_build = unsafe { defaults_get_string(PENDING_TARGET_MARKER_KEY) };
+    if from_version.is_empty() {
+        // A marker written by an older build: it has no target and keeps the source-only rule.
+        from_version = unsafe { defaults_get_string(LEGACY_PENDING_MARKER_KEY) };
+        target_build.clear();
+    }
     if from_version.is_empty() {
         return;
     }
-    unsafe { defaults_remove(PENDING_MARKER_KEY) };
+    unsafe {
+        defaults_remove(PENDING_MARKER_KEY);
+        defaults_remove(PENDING_TARGET_MARKER_KEY);
+        defaults_remove(LEGACY_PENDING_MARKER_KEY);
+    }
     // The timestamped CFBundleVersion only proves a new build actually arrived; the version
     // shown to the user comes from CFBundleShortVersionString (e.g. 0.1.9) instead of the build.
     let current_build = unsafe { bundle_info_string("CFBundleVersion") };
-    if current_build.is_empty() || current_build == from_version {
-        // Install aborted or version unchanged: consume the marker quietly.
-        log_debug!("[update-notice] pending marker consumed without version change");
+    if !pending_notice_belongs_to_build(&from_version, &target_build, &current_build) {
+        // Install aborted, version unchanged, or a build other than the scheduled one arrived:
+        // consume the marker quietly.
+        log_debug!(
+            "[update-notice] pending marker consumed without a matching build change (from {}, target {}, running {})",
+            from_version,
+            target_build,
+            current_build
+        );
         return;
     }
     let app = unsafe {
@@ -579,5 +649,22 @@ pub(crate) fn post_update_installed(app: &str, version: &str) {
             3,
             std::ptr::addr_of!(AUTH_BLOCK),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pending_notice_belongs_to_build;
+
+    #[test]
+    fn a_pending_notice_only_matches_the_build_the_install_targeted() {
+        assert!(pending_notice_belongs_to_build("A", "B", "B"));
+        assert!(!pending_notice_belongs_to_build("A", "B", "A"));
+        assert!(!pending_notice_belongs_to_build("A", "B", "C"));
+        assert!(!pending_notice_belongs_to_build("A", "B", ""));
+        assert!(!pending_notice_belongs_to_build("", "B", "B"));
+        // Older markers carry no target and keep the original source-only rule.
+        assert!(pending_notice_belongs_to_build("A", "", "B"));
+        assert!(!pending_notice_belongs_to_build("A", "", "A"));
     }
 }

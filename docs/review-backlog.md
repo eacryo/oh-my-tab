@@ -883,3 +883,11 @@ Gate: `scripts/gate.sh --offline` -> 75 (INCOMPLETE), six headless tiers PASSED.
 - **未认证通道上的根目录版本可被伪造，挡住真实配置的恢复**（finder-external-volumes 代码审查 round 10，2026-12-14，MEDIUM，**延后**：需要认证 IPC，属独立设计）。分布式通知通道对本机任何进程开放，`State` 里的宿主编号与根目录版本都只是自报数值：一个进程可以借用活动宿主的实例串（在通道上可见）发一条版本极高的 `State`，扩展接受后就会拒绝真实宿主随后发回的较低版本，关闭外置卷开关也就无法生效。当前已做的缓解只覆盖**归属**（pid/bundle 校验、启动顺序、静默后让位、Quit 不永久退役），不覆盖**版本**：版本比较本身没有可信参照。真正的修法是把根目录同步移到带代码签名校验的 XPC 连接（或让扩展只信经由宿主签名的一条通道），这属于新的传输层设计，不是本轮范围。
   **为什么延后：** 修复需要替换传输层与身份模型；在没有认证通道前，任何版本启发式（如「重复 N 次后接受较低版本」）都只是提高成本，不能消除。产品行为在无攻击者时完全正常，已由 M1 与实机回报覆盖。
   **重新审视的触发条件：** 需要把 Finder 桥迁移到 XPC/Mach service 时；或决定给本机通道加签名校验时；或用户报告外置卷开关在运行中失效时（先确认是否可复现的非对抗场景）。
+
+- **自动更新通知标记的回调测试拿不到真实的来源版本**（auto-update-notice 代码审查 round 3，2026-12-15，MEDIUM，**延后**：测试仪器）。`the_install_on_quit_callback_records_the_pending_update_notice` 走已注册的 `willInstallUpdateOnQuit` 选择器，但 `cargo test` 可执行文件没有 Info.plist，`bundle_info_string` 返回空串，删掉来源构建号或迁移来源版本的写入它仍可能通过。
+  **为什么延后：** 是测试强度的长尾，不是产品行为；同一路径已用真实 dev 包做过端到端验证（N2 排程后写入 from/target，N3 启动打出 pending marker matched 并投递通知）。
+  **重新审视的触发条件：** 下次改动 `update_notice` 的标记读写或 `on_will_install_update_on_quit`；或在测试里给 bundle-info 提供隔离的注入点时。
+
+- **通知标记的回调测试未释放它 alloc/init 的 Objective-C 对象**（auto-update-notice 代码审查 round 3，2026-12-15，LOW，**延后**：仅限测试进程）。假 appcast item 与 delegate 由裸指针持有，假 `versionString` 返回的 NSString 也没释放。
+  **为什么延后：** 泄漏只存在于测试进程，进程退出即回收，不影响产品。
+  **重新审视的触发条件：** 下次改动这条测试的假对象时。

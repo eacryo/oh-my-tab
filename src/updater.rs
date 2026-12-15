@@ -2853,7 +2853,11 @@ extern "C" fn show_installing_update(
             // Installation starts: record the current version as the pending marker; the new
             // instance announces via update_notice at startup (the Sparkle
             // showUpdateInstalledAndRelaunched callback is unreachable for automatic installs).
-            crate::update_notice::mark_install_started(&bundle_info_string("CFBundleVersion"));
+            let target_build = UPDATE_UI_STATE.lock().unwrap().prompt_target_build.clone();
+            crate::update_notice::mark_install_started(
+                &bundle_info_string("CFBundleVersion"),
+                &target_build,
+            );
             crate::update_notice::mark_permission_migration_source(&bundle_info_string(
                 "CFBundleShortVersionString",
             ));
@@ -3448,9 +3452,22 @@ extern "C" fn on_will_install_update_on_quit(
     _immediate_install: *mut AnyObject,
 ) -> Bool {
     callback_guard::value("updater_will_install_update_on_quit", Bool::NO, || unsafe {
-        crate::finder_menu::recovery::note_install_scheduled(&update_item_build(item));
+        note_install_on_quit(
+            &update_item_build(item),
+            &bundle_info_string("CFBundleVersion"),
+            &bundle_info_string("CFBundleShortVersionString"),
+        );
         Bool::NO
     })
+}
+
+/// Record an install Sparkle will perform after this process quits, following an automatic
+/// background download. The user-driver's install callback never runs on this path, so without
+/// these markers the new build finds no pending notice and never announces that it was updated.
+fn note_install_on_quit(target_build: &str, current_build: &str, current_short_version: &str) {
+    crate::finder_menu::recovery::note_install_scheduled(target_build);
+    crate::update_notice::mark_install_started(current_build, target_build);
+    crate::update_notice::mark_permission_migration_source(current_short_version);
 }
 
 extern "C" fn on_updater_did_abort(
@@ -3854,6 +3871,80 @@ mod tests {
     /// frame by the host/window ratio, so `make_release_notes_view` must build and measure the text
     /// view at that installed width rather than at `RELEASE_NOTES_LAYOUT_WIDTH`. The assertions bind
     /// the builder's width helper to `scale_frame`'s result, so reverting the helper to the fixed
+    /// Sparkle schedules an automatic install for quit through the updater delegate; the markers
+    /// that make the new build announce the update must carry the source, target and migration
+    /// source in the right roles. This drives the registered Objective-C selector itself, so a
+    /// dropped call or swapped arguments fail here.
+    #[test]
+    fn the_install_on_quit_callback_records_the_pending_update_notice() {
+        use objc2::runtime::Bool;
+        unsafe {
+            extern "C" fn fake_version_string(
+                _this: *mut AnyObject,
+                _cmd: objc2::runtime::Sel,
+            ) -> *mut AnyObject {
+                crate::callback_guard::value(
+                    "test_fake_version_string",
+                    std::ptr::null_mut(),
+                    || crate::ffi::make_nsstring("99999999999999"),
+                )
+            }
+            static ITEM_CLASS: std::sync::OnceLock<crate::ffi::StaticClass> =
+                std::sync::OnceLock::new();
+            let item_class = crate::ffi::StaticClass::register_once(
+                &ITEM_CLASS,
+                c"OhMyTabTestAppcastItem",
+                || {
+                    crate::ffi::build_class(
+                        c"OhMyTabTestAppcastItem",
+                        objc2::class!(NSObject),
+                        |builder| unsafe {
+                            builder.add_method::<AnyObject, _>(
+                                objc2::sel!(versionString),
+                                fake_version_string
+                                    as unsafe extern "C" fn(
+                                        *mut AnyObject,
+                                        objc2::runtime::Sel,
+                                    )
+                                        -> *mut AnyObject,
+                            );
+                        },
+                    )
+                },
+            );
+            crate::update_notice::clear_update_markers_for_test();
+            // The recorded roles from the delegate's point of view: the item names the target build
+            // this process is replacing, and the running bundle supplies the source build.
+            let item: *mut AnyObject = objc2::msg_send![item_class.0 as *mut AnyObject, alloc];
+            let item: *mut AnyObject = objc2::msg_send![item, init];
+            assert!(!item.is_null());
+            let delegate_class = super::updater_delegate_class();
+            let delegate: *mut AnyObject = objc2::msg_send![delegate_class, alloc];
+            let delegate: *mut AnyObject = objc2::msg_send![delegate, init];
+            assert!(!delegate.is_null());
+            let handled: Bool = objc2::msg_send![
+                delegate,
+                updater: std::ptr::null_mut::<AnyObject>(),
+                willInstallUpdateOnQuit: item,
+                immediateInstallationBlock: std::ptr::null_mut::<AnyObject>()
+            ];
+            assert!(!handled.as_bool());
+            assert_eq!(
+                crate::update_notice::pending_install_marker(),
+                crate::ffi::bundle_info_string("CFBundleVersion")
+            );
+            assert_eq!(
+                crate::update_notice::pending_install_target(),
+                "99999999999999"
+            );
+            assert_eq!(
+                crate::update_notice::permission_migration_source_version(),
+                crate::ffi::bundle_info_string("CFBundleShortVersionString")
+            );
+            crate::update_notice::clear_update_markers_for_test();
+        }
+    }
+
     /// The inline routing rule, all four combinations. Registering the host is not enough: a settings
     /// window that has been built and then closed (or one that was only prewarmed) must not capture update
     /// prompts into a hidden view -- they belong in their own window until the About page is really on
