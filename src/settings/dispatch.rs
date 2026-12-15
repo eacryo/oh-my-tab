@@ -2200,6 +2200,10 @@ pub(super) unsafe fn update_conditional_rows(ui: &SettingsUi) {
     // Every described group is hidden when its page is built, so a group that is not settled here
     // is invisible the first time its page opens.
     update_dock_preview_controls_enabled(ui);
+    // The Finder Menu page's options sit under its master switch and are bound only after the page
+    // hooks have run, so without this call a page built with the menu off shows its children live
+    // until the master is toggled. Same rule as the Dock page's freeze above.
+    update_finder_menu_controls_enabled(ui);
 }
 
 /// Show the glass-style sub-option only while Liquid Glass is the selected material. It is the only
