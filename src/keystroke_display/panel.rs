@@ -1410,7 +1410,13 @@ pub(super) fn smoke_runner() -> bool {
     {
         let mut config = crate::config::CONFIG.write().unwrap();
         config.keystroke_display.show_settings_button = true;
+        // The smoke child runs with an isolated config whose default has the feature off, and the
+        // input queue drops every event while the service is inactive. The preview security check
+        // drives that real queue, so turn the feature on the way a user's config would; the check
+        // below restores the gear and the position it changes, not this precondition.
+        config.keystroke_display.enabled = true;
     }
+    crate::keystroke_display::start();
     unsafe { drop_cached_panel() };
     let smoke_now = Instant::now();
     // Exercise the multi-key cell path (one keycap per key) before the single-label checks.
@@ -2625,7 +2631,13 @@ fn smoke_preview_keeps_security_state() -> bool {
     super::STATE.with(|state| {
         *state.borrow_mut() = super::StateMachine::default();
     });
-    previewing && paused_while_previewing && still_previewing && resumed
+    let ok = previewing && paused_while_previewing && still_previewing && resumed;
+    if !ok {
+        crate::log_info!(
+            "[smoke-keystroke-display-panel] preview security previewing={previewing} paused={paused_while_previewing} still_previewing={still_previewing} resumed={resumed}"
+        );
+    }
+    ok
 }
 
 /// The view that carries a keycap's labels. On Liquid Glass the container's direct child is the

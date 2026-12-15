@@ -4941,9 +4941,14 @@ pub(crate) fn smoke_runner() -> Result<u32, SmokeFailure> {
     pump(Duration::from_millis(120));
     // Put the tooltip back on screen before the disable check: the earlier assertion took it down
     // by moving the pointer away, so a teardown that forgot the tooltip would go unnoticed.
-    panel::tick(t0 + Duration::from_secs(3), title_center);
+    // The tooltip rest timer starts at the first tick that lands on the title and measures real
+    // time from there, so the two ticks have to span the delay themselves. A fixed timestamp from
+    // the start of the smoke is already in the past once the earlier cases took longer than a few
+    // seconds, which made this check depend on how fast the machine ran the cases before it.
+    let t3 = Instant::now() + Duration::from_millis(60);
+    panel::tick(t3, title_center);
     panel::tick(
-        t0 + Duration::from_secs(3) + Duration::from_millis(100),
+        t3 + crate::dock_preview::decisions::TOOLTIP_DELAY + Duration::from_millis(40),
         title_center,
     );
     panel::flush_records();
