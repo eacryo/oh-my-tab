@@ -155,6 +155,9 @@ fn needs_in_place_control_sync(flags: &ChangeFlags) -> bool {
         || flags.gestures
         || flags.key_bindings
         || flags.finder_menu
+        // The About page's two update switches are described rows; a reload, import or defaults
+        // restore that moves them leaves the page showing the old state without this.
+        || flags.updates
         || flags.glass_tint
         || flags.quit_on_last_window_close
         || flags.dock_preview
@@ -1577,6 +1580,22 @@ mod tests {
                 && !flags.thumbnails
                 && !flags.clipboard_enabled
         );
+    }
+
+    /// A change to either update switch — a reload, an import or a defaults restore — has to
+    /// reach the two described rows on the About page; without `flags.updates` in the sync
+    /// predicate the open page keeps showing the old values.
+    #[test]
+    fn an_updates_field_change_refreshes_the_open_about_page() {
+        let old = Config::default();
+        let mut check = old.clone();
+        check.updates.automatically_check = !old.updates.automatically_check;
+        assert!(change_flags(&old, &check, ConfigChangeSource::Settings).updates);
+        assert!(change_needs_in_place_control_sync(&old, &check));
+        let mut download = old.clone();
+        download.updates.automatically_download = !old.updates.automatically_download;
+        assert!(change_flags(&old, &download, ConfigChangeSource::Settings).updates);
+        assert!(change_needs_in_place_control_sync(&old, &download));
     }
 
     /// Every Finder Menu field is detected on its own: the extension only learns about a change

@@ -1895,6 +1895,16 @@ pub(crate) fn settings_layout_smoke_runner() -> bool {
         log_info!("[smoke-settings-layout] opening settings");
         show_settings();
         log_info!("[smoke-settings-layout] settings opened");
+        // The About page's automatic-download switch must be frozen while automatic checks are off:
+        // Sparkle refuses automatic downloads without checks, so a live switch would store a
+        // preference that does nothing. Drive the real controls through the same freeze.
+        if !super::dispatch::about_auto_download_controls_follow_auto_check_smoke() {
+            log_info!(
+                "[smoke-settings-layout] the automatic-download switch does not follow the automatic-check switch"
+            );
+            hide_settings();
+            return false;
+        }
         if !clipboard_exclusion_rows_use_the_shared_row_height() {
             log_info!(
                 "[smoke-settings-layout] the clipboard exclusion rows do not use the shared row height"

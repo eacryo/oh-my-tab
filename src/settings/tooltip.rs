@@ -199,6 +199,16 @@ impl SettingsTooltip {
         }
     }
 
+    /// The refusal hint currently recorded for `view`, if any. The hint lives in this registry
+    /// rather than an AppKit property, so a smoke has to read it back here.
+    pub(super) unsafe fn disabled_tooltip_for(view: *mut AnyObject) -> Option<String> {
+        DISABLED_TOOLTIPS
+            .lock()
+            .unwrap()
+            .get(&(view as usize))
+            .cloned()
+    }
+
     /// Drop a view from the disabled-hint registries before it is destroyed.
     ///
     /// Both the hint map and the tracking-area map are keyed by the view's raw address and hold

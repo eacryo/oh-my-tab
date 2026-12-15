@@ -445,6 +445,67 @@ fn checked_ids<'a>(ids: impl IntoIterator<Item = &'a str>, states: &[bool]) -> V
         .collect()
 }
 
+/// Freeze the About page's automatic-download switch while automatic checks are off.
+///
+/// Sparkle only allows automatic downloads while automatic checks are on (its
+/// `allowsAutomaticUpdates` is tied to `automaticallyChecksForUpdates` unless the bundle overrides
+/// it), so a download switch that can be switched on alone would store a preference that does
+/// nothing. The switch keeps its value and is frozen with the reason as its tooltip.
+pub(super) unsafe fn update_about_controls_enabled(ui: &SettingsUi) {
+    let state: isize = msg_send![ui.update_auto_check, state];
+    let auto_check = state == 1;
+    let tooltip = if auto_check {
+        String::new()
+    } else {
+        t("settings.tooltip_update_auto_download_needs_check")
+    };
+    SettingsRow::set_enabled_with_tooltip(ui.update_auto_download, auto_check, &tooltip);
+}
+
+/// Smoke assertion for the About page's two update switches through the settings reload path:
+/// turning automatic checks off must refill the check switch, freeze the download switch and give
+/// it the refusal tooltip; turning checks back on must unfreeze it. Reads the real controls back.
+///
+/// It calls the in-place refresh directly instead of `apply_config_change`: the smoke isolates
+/// `config.toml` but not Sparkle's host user defaults, and the apply path would drive the real
+/// Sparkle setters against them. The change predicate that routes apply to this refresh is asserted
+/// in the M1 test `an_updates_field_change_refreshes_the_open_about_page`.
+pub(super) unsafe fn about_auto_download_controls_follow_auto_check_smoke() -> bool {
+    let old = crate::config::CONFIG.read().unwrap().clone();
+    let mut off = old.clone();
+    off.updates.automatically_check = false;
+    off.updates.automatically_download = true;
+    *crate::config::CONFIG.write().unwrap() = off.clone();
+    crate::settings::refresh_switcher_keystroke_and_mouse_controls_from_config();
+    let frozen = with_settings_ui(|ui| {
+        let Some(ui) = ui.as_ref() else {
+            return false;
+        };
+        if ui.update_auto_check.is_null() || ui.update_auto_download.is_null() {
+            return false;
+        }
+        let check: isize = msg_send![ui.update_auto_check, state];
+        let enabled: bool = msg_send![ui.update_auto_download, isEnabled];
+        let tooltip =
+            super::tooltip::SettingsTooltip::disabled_tooltip_for(ui.update_auto_download);
+        check == 0 && !enabled && tooltip.is_some_and(|tip| !tip.is_empty())
+    });
+    *crate::config::CONFIG.write().unwrap() = old.clone();
+    crate::settings::refresh_switcher_keystroke_and_mouse_controls_from_config();
+    let want = old.updates.automatically_check;
+    let restored = with_settings_ui(|ui| {
+        let Some(ui) = ui.as_ref() else {
+            return false;
+        };
+        let check: isize = msg_send![ui.update_auto_check, state];
+        let enabled: bool = msg_send![ui.update_auto_download, isEnabled];
+        let tooltip =
+            super::tooltip::SettingsTooltip::disabled_tooltip_for(ui.update_auto_download);
+        check == if want { 1 } else { 0 } && enabled == want && tooltip.is_some() == !want
+    });
+    frozen && restored
+}
+
 /// Freeze the Finder Menu options below the master switch, and keep each terminal row gated by
 /// whether that app is installed. The page build also calls this after creating the rows.
 pub(super) unsafe fn update_finder_menu_controls_enabled(ui: &SettingsUi) {
@@ -825,6 +886,10 @@ unsafe fn refresh_dependent_control_visibility(field: ControlField) {
                 // The page's options are meaningless while the menu is off, like every other
                 // master switch on this page family.
                 update_finder_menu_controls_enabled(ui);
+            }
+            ControlField::UpdateAutoCheck => {
+                // Sparkle refuses automatic downloads while automatic checks are off.
+                update_about_controls_enabled(ui);
             }
             _ => {}
         }
@@ -2204,6 +2269,8 @@ pub(super) unsafe fn update_conditional_rows(ui: &SettingsUi) {
     // hooks have run, so without this call a page built with the menu off shows its children live
     // until the master is toggled. Same rule as the Dock page's freeze above.
     update_finder_menu_controls_enabled(ui);
+    // The About page's automatic-download switch follows its automatic-check switch the same way.
+    update_about_controls_enabled(ui);
 }
 
 /// Show the glass-style sub-option only while Liquid Glass is the selected material. It is the only
@@ -2475,6 +2542,9 @@ pub(crate) fn refresh_switcher_keystroke_and_mouse_controls_from_config() {
             // master-switch freeze has no described value, so it is settled here. The extension's
             // status line is process state, not config, and has no field to refill.
             update_finder_menu_controls_enabled(u);
+            // The About page's automatic-download switch follows the automatic-check switch the
+            // refill above has just written; settling it before the refill would read the old state.
+            update_about_controls_enabled(u);
             // The display mode may have just changed: recompute the thumbnail-only pair.
             update_display_mode_dependent_visibility(u);
             // The Dock page's peek switch is frozen under its previews switch; a reload that flipped
